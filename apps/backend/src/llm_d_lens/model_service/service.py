@@ -10,6 +10,7 @@ from llm_d_lens.auth.contracts import Principal, ResourceRef
 from llm_d_lens.auth.policy import authorize
 from llm_d_lens.auth.service import default_service as default_auth_service
 from llm_d_lens.core.exceptions import ForbiddenError, NotFoundError
+from llm_d_lens.db.dao.base import read_only_scope
 from llm_d_lens.db.dao.model_service_group import ModelServiceGroupDao, ModelServiceGroupDaoError
 from llm_d_lens.db.dao.model_service_member import ModelServiceMemberDao, ModelServiceMemberDaoError
 from llm_d_lens.db.dao.usage_record import UsageRecordDao
@@ -412,33 +413,34 @@ class ModelService:
         from llm_d_lens.deploy.application import deployment_run_manager  # noqa: PLC0415
 
         allowed = visible_cluster_ids(principal)
-        cluster_names = {cluster.id: cluster.name for cluster in list_clusters()}
         items: list[PublishableDeployment] = []
-        for execution in deployment_run_manager.store.list_executions():
-            try:
-                target = resolve_execution_target(execution.execution_id)
-            except ExecutionTargetError:
-                continue
-            if allowed is not None and target.cluster_id not in allowed:
-                continue
-            if target.endpoint_kind != "llm-d-epp":
-                continue
-            items.append(
-                PublishableDeployment(
-                    execution_id=target.execution_id,
-                    name=target.name,
-                    display_name=target.display_name,
-                    model=target.model,
-                    cluster_id=target.cluster_id,
-                    cluster_name=cluster_names.get(target.cluster_id, ""),
-                    namespace=target.namespace,
-                    service=target.service,
-                    port=target.port,
-                    endpoint_kind=target.endpoint_kind,
-                    model_ref=target.model_ref,
-                    status=target.status,
+        with read_only_scope():
+            cluster_names = {cluster.id: cluster.name for cluster in list_clusters()}
+            for execution in deployment_run_manager.store.list_executions():
+                try:
+                    target = resolve_execution_target(execution.execution_id)
+                except ExecutionTargetError:
+                    continue
+                if allowed is not None and target.cluster_id not in allowed:
+                    continue
+                if target.endpoint_kind != "llm-d-epp":
+                    continue
+                items.append(
+                    PublishableDeployment(
+                        execution_id=target.execution_id,
+                        name=target.name,
+                        display_name=target.display_name,
+                        model=target.model,
+                        cluster_id=target.cluster_id,
+                        cluster_name=cluster_names.get(target.cluster_id, ""),
+                        namespace=target.namespace,
+                        service=target.service,
+                        port=target.port,
+                        endpoint_kind=target.endpoint_kind,
+                        model_ref=target.model_ref,
+                        status=target.status,
+                    )
                 )
-            )
         return items
 
     def update_member(
@@ -555,7 +557,7 @@ class ModelService:
     def authorized_members(self, group: ModelServiceGroup, principal) -> list[ModelServiceMember]:
         if not self.group_authorized(group, principal):
             return []
-        published = self.members.list_by_group(group.id)
+        published = self.members.list_by_group(group.id, status="active")
         return [
             member
             for member in published
@@ -568,17 +570,29 @@ class ModelService:
         Consumers require inference cluster scope and an explicit model grant.
         Operators retain non-self-scoped inference within their binding's scope.
         """
-        user = self._auth.user_dao.get(user_id)
-        if user is None or user.status != "active":
-            return []
-        principal = self._auth.principal_for(user)
-        visible: list[ModelServiceGroup] = []
-        for group in self.groups.list():
-            if group.status != "active":
-                continue
-            if self.authorized_members(group, principal):
-                visible.append(group)
-        return visible
+        with read_only_scope():
+            user = self._auth.user_dao.get(user_id)
+            if user is None or user.status != "active":
+                return []
+            principal = self._auth.principal_for(user)
+            authorized_groups = [
+                group
+                for group in self.groups.list()
+                if group.status == "active" and self.group_authorized(group, principal)
+            ]
+            if not authorized_groups:
+                return []
+            members_by_group: dict[str, list[ModelServiceMember]] = {}
+            for member in self.members.list_by_groups([group.id for group in authorized_groups], status="active"):
+                members_by_group.setdefault(member.group_id, []).append(member)
+            return [
+                group
+                for group in authorized_groups
+                if any(
+                    member.cluster_id == group.cluster_id and member.status == "active" and member.weight > 0
+                    for member in members_by_group.get(group.id, ())
+                )
+            ]
 
     def list_model_entries_for_user(self, user_id: str) -> list[dict]:
         """One model entry per model service the caller may call.
@@ -592,44 +606,46 @@ class ModelService:
         """
         from llm_d_lens.cluster.registry import list_clusters  # noqa: PLC0415
 
-        user = self._auth.user_dao.get(user_id)
-        if user is None or user.status != "active":
-            return []
-        principal = self._auth.principal_for(user)
-        cluster_names = {cluster.id: cluster.name for cluster in list_clusters()}
+        with read_only_scope():
+            groups = self.list_models_for_user(user_id)
+            if not groups:
+                return []
+            cluster_names = {cluster.id: cluster.name for cluster in list_clusters()}
         entries: list[dict] = []
-        for group in self.groups.list():
-            if group.status != "active":
-                continue
-            if not self.authorized_members(group, principal):
-                continue
+        for group in groups:
             payload = group.api_payload()
             payload["clusterName"] = cluster_names.get(group.cluster_id, "")
             entries.append(payload)
         return entries
 
+    def list_models_for_token(self, raw_token: str, *, ip: str | None = None) -> list[ModelServiceGroup] | None:
+        """Validate ``raw_token`` and list callable model groups in one read scope, then touch if stale."""
+        with read_only_scope():
+            record = self.tokens.validate(raw_token, ip=ip, touch=False)
+            if record is None:
+                return None
+            groups = self.list_models_for_user(record.user_id)
+        self.tokens.touch_if_stale(record, ip=ip)
+        return groups
+
     def authorize_request(self, request: AuthorizeRequest, *, cluster_id: str | None = None) -> AuthorizeResult:
-        token = self.tokens.validate(request.token, ip=request.client_ip)
-        if token is None:
-            raise ModelServiceUnauthorizedError("token is missing, expired or revoked")
-        user, principal = self._principal_for_token(token)
-        # A model service is scoped to one cluster, so the request's cluster
-        # selects the group. Decision D2: never reveal that a model exists but is
-        # forbidden.
-        groups = [
-            group
-            for group in self.groups.list()
-            if group.name == request.model
-            and group.status == "active"
-            and (cluster_id is None or group.cluster_id == cluster_id)
-        ]
-        group = None
-        candidates: list = []
-        for candidate in groups:
-            accessible = self.authorized_members(candidate, principal)
-            if accessible:
-                group, candidates = candidate, accessible
-                break
+        with read_only_scope():
+            token = self.tokens.validate(request.token, ip=request.client_ip, touch=False)
+            if token is None:
+                raise ModelServiceUnauthorizedError("token is missing, expired or revoked")
+            user, principal = self._principal_for_token(token)
+            # A model service is scoped to one cluster, so the request's cluster
+            # selects the group. Decision D2: never reveal that a model exists but is
+            # forbidden.
+            groups = self.groups.list_active_by_name(request.model, cluster_id=cluster_id)
+            group = None
+            candidates: list = []
+            for candidate in groups:
+                accessible = self.authorized_members(candidate, principal)
+                if accessible:
+                    group, candidates = candidate, accessible
+                    break
+        self.tokens.touch_if_stale(token, ip=request.client_ip)
         if group is None:
             raise ModelServiceNotFoundError(f"no model service for '{request.model}'")
         selected = select_member(candidates, group.selection_policy, user_id=user.id, group_id=group.id)
@@ -672,32 +688,37 @@ class ModelService:
         from llm_d_lens.auth.access import effective_cluster_filter  # noqa: PLC0415
 
         reachable_cluster_ids = effective_cluster_filter(principal, cluster_ids)
-        records = self.usage.list_range(
-            since=since,
-            until=until,
-            user_ids=user_ids,
-            group_ids=group_ids,
-            cluster_ids=reachable_cluster_ids,
-        )
-        # Cascading facets: users/models are scoped to the selected (or all
-        # reachable) clusters; the cluster facet itself always lists every
-        # reachable cluster, regardless of the current cluster selection.
-        facets = self.usage.list_range(since=since, until=until, cluster_ids=reachable_cluster_ids)
-        cluster_facets = (
-            facets
-            if not cluster_ids
-            else self.usage.list_range(since=since, until=until, cluster_ids=effective_cluster_filter(principal, None))
-        )
         user_labels: dict[str, str] = {}
         cluster_labels: dict[str, str] = {}
-        for record in [*records, *facets, *cluster_facets]:
-            if record.user_id and record.user_id not in user_labels:
-                user = self._auth.user_dao.get(record.user_id)
-                user_labels[record.user_id] = (user.username if user is not None else "") or record.user_id
-        if any(record.cluster_id for record in [*records, *facets, *cluster_facets]):
-            from llm_d_lens.cluster.registry import list_clusters  # noqa: PLC0415
+        with read_only_scope():
+            records = self.usage.list_range(
+                since=since,
+                until=until,
+                user_ids=user_ids,
+                group_ids=group_ids,
+                cluster_ids=reachable_cluster_ids,
+            )
+            # Cascading facets: users/models are scoped to the selected (or all
+            # reachable) clusters; the cluster facet itself always lists every
+            # reachable cluster, regardless of the current cluster selection.
+            facets = self.usage.list_range(since=since, until=until, cluster_ids=reachable_cluster_ids)
+            cluster_facets = (
+                facets
+                if not cluster_ids
+                else self.usage.list_range(
+                    since=since,
+                    until=until,
+                    cluster_ids=effective_cluster_filter(principal, None),
+                )
+            )
+            for record in [*records, *facets, *cluster_facets]:
+                if record.user_id and record.user_id not in user_labels:
+                    user = self._auth.user_dao.get(record.user_id)
+                    user_labels[record.user_id] = (user.username if user is not None else "") or record.user_id
+            if any(record.cluster_id for record in [*records, *facets, *cluster_facets]):
+                from llm_d_lens.cluster.registry import list_clusters  # noqa: PLC0415
 
-            cluster_labels = {cluster.id: (cluster.name or cluster.id) for cluster in list_clusters()}
+                cluster_labels = {cluster.id: (cluster.name or cluster.id) for cluster in list_clusters()}
         return build_usage_analytics(
             records,
             facets,
