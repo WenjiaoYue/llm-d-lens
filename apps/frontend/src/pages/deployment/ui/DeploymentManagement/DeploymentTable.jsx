@@ -167,7 +167,7 @@ function RowActions({ item, busy, connecting, canScale, onInspect, onViewPodsLog
                         {!item.pending && (
                             <RowActionItem
                                 icon={<Pencil size={14} />}
-                                label="Edit name and description"
+                                label="Edit deployment"
                                 onClick={() => select(() => onEdit(item))}
                                 disabled={busy}
                             />

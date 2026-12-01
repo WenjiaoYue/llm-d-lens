@@ -4,6 +4,8 @@ import { Badge, Button, EmptyState, LoadingState, Modal, ModulePage, Panel, Sele
 import { downloadBlob } from '../../../shared/lib/download';
 import { cn } from '../../../shared/lib/cn';
 import { FormError } from '../../../shared/ui/FormError';
+import { Toast } from '../../../shared/ui/Toast';
+import { useNotice } from '../../../shared/lib/useNotice';
 import { requestJson } from '../../../shared/api/httpClient';
 import { usePolling } from '../../../shared/lib/usePolling';
 import { historicalBenchmarkLabel, publicRagMatchSummary, retrievalBranchSummaries } from '../lib/agenticPresentation';
@@ -32,6 +34,7 @@ import {
     verifyDeploymentBootstrap,
 } from '../api/agenticDeploymentBackend';
 import { catalogCapability, deploymentEditorSnapshot, deploymentPlanManifest, renderDeploymentPlan, requirementCapability } from '../model/inference-designer/deploymentPlanning';
+import { deploymentCapacityContext } from '../model/inference-designer/sliceLayout';
 import { defaultInferenceEndpoint } from '../model/inference-designer/compositionDeployment';
 import { PLANNING_STEPS, planningTimeline, rememberPlanningDurations } from '../model/planningSteps';
 
@@ -278,6 +281,7 @@ export function DeploymentWorkflow({ draft, mode = 'agentic', embedded = false, 
     const permitted = can('deployment:run:create');
     const [run, setRun] = useState(null), [requirements, setRequirements] = useState(() => ({ ...defaultRequirements(), objective: draft?.initialObjective || 'balanced', ...draft?.initialRequirements }));
     const [busy, setBusy] = useState(false), [building, setBuilding] = useState(false), [error, setError] = useState(''), [events, setEvents] = useState([]);
+    const [applyNotice, setApplyNotice] = useNotice(5000);
     const [reviewTab, setReviewTab] = useState('summary'), [logOpen, setLogOpen] = useState(false);
     const [providers, setProviders] = useState([]), [provider, setProvider] = useState(draft?.initialProvider || '');
     const [focus, setFocus] = useState('');
@@ -433,13 +437,21 @@ export function DeploymentWorkflow({ draft, mode = 'agentic', embedded = false, 
     const choose = async id => { try { if (await mutate('select', { candidate_id: id }, true)) setWorkspaceView('review'); } catch { /* mutate presents the error. */ } };
     const renderSource = async ({ draft: editedDraft, compare = false } = {}) => {
         const version = ++requestVersion.current;
-        setBusy(true); setError('');
+        setBusy(true); setError(''); setApplyNotice('');
         try {
             const value = await renderDeploymentPlan(run, { editedDraft, compare, profileId });
-            if (mounted.current && version === requestVersion.current) { accept(value, true); setEditing(false); }
+            if (mounted.current && version === requestVersion.current) {
+                accept(value, true);
+                setEditing(false);
+                if (editedDraft) setApplyNotice({ tone: 'success', title: 'Changes applied', message: 'Configuration updated and resource checks passed.' });
+            }
             return value;
         } catch (failure) {
-            if (mounted.current && version === requestVersion.current) { setError(failure.message); if (failure.profiles) setSourceProfiles(failure.profiles); }
+            if (mounted.current && version === requestVersion.current) {
+                setError(failure.message);
+                if (editedDraft) setApplyNotice({ tone: 'danger', title: 'Apply failed', message: failure.message });
+                if (failure.profiles) setSourceProfiles(failure.profiles);
+            }
             throw failure;
         } finally { if (mounted.current && version === requestVersion.current) setBusy(false); }
     };
@@ -858,7 +870,7 @@ export function DeploymentWorkflow({ draft, mode = 'agentic', embedded = false, 
                         <div className={flowSmall ? 'relative mb-3 h-44 w-72 overflow-hidden rounded-xl border border-theme-border bg-theme-card shadow-lg ring-1 ring-[color-mix(in_srgb,var(--brand-accent)_25%,transparent)] lg:absolute lg:right-0 lg:top-0 lg:z-10 lg:mb-0' : undefined}>
                             <div inert={flowSmall} style={flowSmall ? { width: '400%', transform: 'scale(0.25)', transformOrigin: 'top left' } : undefined}>
                                 <Suspense fallback={<LoadingState label="Loading deployment designer" />}><InferenceDesigner key={`${run.id}:${run.revision}:${plan.configuration?.checksum}`} initialDraft={deploymentEditorSnapshot(run).draft} initialResult={deploymentEditorSnapshot(run).result} clusterName={draft.clusterName || draft.clusterId} disabled={locked} onReview={renderSource} onEditingChange={setEditing} focus={focus} onFocusOpened={() => setFocus('')}
-                                    configuredCount={enabled.length} onToggleRequirement={toggleOptimization} toggleRequest={flowToggle} onToggleHandled={() => setFlowToggle(null)} flowOverlay={pip && !flowSmall ? table(true) : null} review={{ open: Boolean(approval), tab: reviewTab, onTab: setReviewTab, onClose: () => { setApproval(null); setAdminHandoff(null); }, overview: summary, footer: reviewFooter }} /></Suspense>
+                                    configuredCount={enabled.length} onToggleRequirement={toggleOptimization} toggleRequest={flowToggle} onToggleHandled={() => setFlowToggle(null)} flowOverlay={pip && !flowSmall ? table(true) : null} capacityContext={deploymentCapacityContext(run)} review={{ open: Boolean(approval), tab: reviewTab, onTab: setReviewTab, onClose: () => { setApproval(null); setAdminHandoff(null); }, overview: summary, footer: reviewFooter }} /></Suspense>
                             </div>
                             {flowSmall && <button type="button" className="group absolute inset-0 flex cursor-zoom-in items-start justify-between bg-gradient-to-b from-[var(--bg-card)] via-transparent to-transparent p-2 text-left" aria-label="Show serving flow in the center" title="Show serving flow" onClick={() => setPrimaryPanel('flow')}>
                                 <span className="inline-flex items-center gap-1.5 rounded-md bg-theme-card/90 px-2 py-1 text-xs font-semibold shadow-sm">Serving flow</span>
@@ -925,6 +937,7 @@ export function DeploymentWorkflow({ draft, mode = 'agentic', embedded = false, 
             </div>}
         </Modal>
         {logsDeployment && <DeploymentPodsLogsModal deployment={logsDeployment} onClose={() => setLogsDeployment(null)} />}
+        <Toast message={applyNotice?.message} title={applyNotice?.title} tone={applyNotice?.tone} onDismiss={() => setApplyNotice('')} />
     </section>;
     return embedded ? content : <ModulePage>{content}</ModulePage>;
 }

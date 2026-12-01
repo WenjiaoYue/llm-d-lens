@@ -1913,3 +1913,210 @@ async def test_get_execution_pod_logs_403_graceful_messages(monkeypatch):
     assert "cleaned up" in res_cleaned["logs"]
     assert "Forbidden" not in res_cleaned["logs"]
     assert "403" not in res_cleaned["logs"]
+
+
+@pytest.mark.asyncio
+async def test_execution_runtime_config_get_dry_run_and_rolling_update(monkeypatch):
+    from llm_d_lens.deploy import executions
+    from llm_d_lens.deploy.contracts import (
+        DeploymentRuntimeConfigUpdateRequest,
+        DeploymentStatus,
+        EnvVarItem,
+        WorkloadRuntimeUpdate,
+    )
+    from llm_d_lens.infrastructure.process import CommandResult
+
+    live_deployment = {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {"name": "vllm-decode", "namespace": "ns-edit", "labels": {"llm-d.ai/role": "decode"}},
+        "spec": {
+            "replicas": 1,
+            "template": {
+                "metadata": {"labels": {"llm-d.ai/role": "decode"}},
+                "spec": {
+                    "containers": [
+                        {
+                            "name": "modelserver",
+                            "args": ["--model", "Qwen/Qwen3-8B", "--tensor-parallel-size", "1", "--max-model-len=40960"],
+                            "env": [
+                                {"name": "VLLM_LOGGING_LEVEL", "value": "INFO"},
+                                {"name": "HF_TOKEN", "valueFrom": {"secretKeyRef": {"name": "hf", "key": "token"}}},
+                            ],
+                            "resources": {
+                                "limits": {"gpu.intel.com/xe": "1"},
+                                "requests": {"gpu.intel.com/xe": "1"},
+                            },
+                        }
+                    ]
+                },
+            },
+        },
+    }
+
+    fake_execution = SimpleNamespace(
+        id="exec-rt-1",
+        status=DeploymentStatus.READY,
+        namespace="ns-edit",
+        provenance={"cluster_ref": {"id": "cluster-1"}},
+    )
+    saved_provenance: list[dict] = []
+    kubectl_calls: list[list[str]] = []
+
+    class _FakeStore:
+        def get_execution(self, eid):
+            return fake_execution if eid == "exec-rt-1" else None
+
+        def update_execution_provenance(self, _eid, prov):
+            saved_provenance.append(prov)
+            fake_execution.provenance = prov
+
+    async def fake_kubectl(args, **_kw):
+        kubectl_calls.append(list(args))
+        if args[0] == "get":
+            return CommandResult(("kubectl",), 0, json.dumps({"items": [live_deployment]}), "")
+        if args[0] == "patch":
+            return CommandResult(("kubectl",), 0, "deployment.apps/vllm-decode patched", "")
+        return CommandResult(("kubectl",), 1, "", "unexpected")
+
+    monkeypatch.setattr(executions, "_get_store", lambda: _FakeStore())
+    monkeypatch.setattr(executions, "_execution_manifest_documents", lambda _e: [])
+    monkeypatch.setattr(executions, "run_kubectl", fake_kubectl)
+    monkeypatch.setattr(
+        executions,
+        "get_execution_context",
+        lambda _eid: SimpleNamespace(api_payload=lambda: {"execution_id": "exec-rt-1", "status": "ready"}),
+    )
+
+    cfg = await executions.get_deployment_runtime_config("exec-rt-1")
+    assert cfg["source"] == "live"
+    assert len(cfg["workloads"]) == 1
+    assert cfg["workloads"][0]["tensor_parallel_size"] == 1
+    assert cfg["workloads"][0]["env"] == [{"name": "VLLM_LOGGING_LEVEL", "value": "INFO"}]
+    assert cfg["workloads"][0]["protected_env_names"] == ["HF_TOKEN"]
+
+    req = DeploymentRuntimeConfigUpdateRequest(
+        dry_run=True,
+        workloads=[
+            WorkloadRuntimeUpdate(
+                role="decode",
+                replicas=2,
+                tensor_parallel_size=2,
+                args=["--model", "Qwen/Qwen3-8B", "--tensor-parallel-size", "1", "--max-model-len=16384"],
+                env=[EnvVarItem(name="VLLM_LOGGING_LEVEL", value="DEBUG")],
+            )
+        ],
+    )
+    preview = await executions.update_deployment_runtime_config("exec-rt-1", req, actor="user-1")
+    assert preview["dry_run"] is True
+    assert preview["has_changes"] is True
+    assert "--- current" in preview["diff"]
+    assert "+  replicas: 2" in preview["diff"]
+    assert "+    VLLM_LOGGING_LEVEL: DEBUG" in preview["diff"]
+    assert not any(call[0] == "patch" for call in kubectl_calls)
+
+    apply_req = req.model_copy(update={"dry_run": False})
+    applied = await executions.update_deployment_runtime_config("exec-rt-1", apply_req, actor="user-1")
+    assert applied["dry_run"] is False
+    assert applied["has_changes"] is True
+    patch_calls = [call for call in kubectl_calls if call[0] == "patch"]
+    assert len(patch_calls) == 1
+    patch_ops = json.loads(patch_calls[0][patch_calls[0].index("--patch") + 1])
+    env_op = next(op for op in patch_ops if op["path"].endswith("/env"))
+    assert env_op["value"] == [
+        {"name": "VLLM_LOGGING_LEVEL", "value": "DEBUG"},
+        {"name": "HF_TOKEN", "valueFrom": {"secretKeyRef": {"name": "hf", "key": "token"}}},
+    ]
+    res_op = next(op for op in patch_ops if op["path"].endswith("/resources"))
+    assert res_op["value"]["limits"]["gpu.intel.com/xe"] == "2"
+    assert saved_provenance and saved_provenance[-1]["runtime_update"]["roles"] == ["decode"]
+
+
+@pytest.mark.asyncio
+async def test_execution_runtime_config_patches_disaggregatedset_lwt_paths(monkeypatch):
+    from llm_d_lens.deploy import executions
+    from llm_d_lens.deploy.contracts import (
+        DeploymentRuntimeConfigUpdateRequest,
+        DeploymentStatus,
+        EnvVarItem,
+        WorkloadRuntimeUpdate,
+    )
+    from llm_d_lens.infrastructure.process import CommandResult
+
+    disagg = {
+        "apiVersion": "leaderworkerset.x-k8s.io/v1alpha1",
+        "kind": "DisaggregatedSet",
+        "metadata": {"name": "pd-disagg-xpu", "namespace": "ns-pd"},
+        "spec": {
+            "slices": 1,
+            "roles": [
+                {
+                    "name": "prefill",
+                    "spec": {
+                        "replicas": 1,
+                        "leaderWorkerTemplate": {
+                            "size": 1,
+                            "workerTemplate": {
+                                "spec": {
+                                    "containers": [
+                                        {
+                                            "name": "modelserver",
+                                            "args": ["--tensor-parallel-size=2"],
+                                            "env": [{"name": "UCX_TLS", "value": "tcp"}],
+                                        }
+                                    ]
+                                }
+                            },
+                        },
+                    },
+                }
+            ],
+        },
+    }
+    fake_execution = SimpleNamespace(
+        id="exec-pd-1",
+        status=DeploymentStatus.READY,
+        namespace="ns-pd",
+        provenance={"cluster_ref": {"id": "cluster-1"}},
+    )
+    kubectl_calls: list[list[str]] = []
+
+    class _FakeStore:
+        def get_execution(self, eid):
+            return fake_execution if eid == "exec-pd-1" else None
+
+        def update_execution_provenance(self, _eid, prov):
+            fake_execution.provenance = prov
+
+    async def fake_kubectl(args, **_kw):
+        kubectl_calls.append(list(args))
+        if args[0] == "get" and args[1] == "disaggregatedset":
+            return CommandResult(("kubectl",), 0, json.dumps(disagg), "")
+        if args[0] == "get":
+            return CommandResult(("kubectl",), 0, json.dumps({"items": []}), "")
+        if args[0] == "patch":
+            return CommandResult(("kubectl",), 0, "disaggregatedset/pd-disagg-xpu patched", "")
+        return CommandResult(("kubectl",), 1, "", "unexpected")
+
+    monkeypatch.setattr(executions, "_get_store", lambda: _FakeStore())
+    monkeypatch.setattr(executions, "_execution_manifest_documents", lambda _e: [disagg])
+    monkeypatch.setattr(executions, "run_kubectl", fake_kubectl)
+    monkeypatch.setattr(
+        executions,
+        "get_execution_context",
+        lambda _eid: SimpleNamespace(api_payload=lambda: {"execution_id": "exec-pd-1", "status": "ready"}),
+    )
+
+    req = DeploymentRuntimeConfigUpdateRequest(
+        dry_run=False,
+        workloads=[WorkloadRuntimeUpdate(role="prefill", env=[EnvVarItem(name="UCX_TLS", value="shm,tcp")])],
+    )
+    applied = await executions.update_deployment_runtime_config("exec-pd-1", req, actor="user-1")
+    assert applied["has_changes"] is True
+    patch_calls = [call for call in kubectl_calls if call[0] == "patch"]
+    assert len(patch_calls) == 1
+    ops = json.loads(patch_calls[0][patch_calls[0].index("--patch") + 1])
+    paths = [op["path"] for op in ops]
+    assert "/spec/roles/0/spec/replicas" in paths
+    assert "/spec/roles/0/spec/leaderWorkerTemplate/workerTemplate/spec/containers/0/args" in paths
+    assert "/spec/roles/0/spec/leaderWorkerTemplate/workerTemplate/spec/containers/0/env" in paths
