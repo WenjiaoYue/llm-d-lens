@@ -41,6 +41,7 @@ from llm_d_lens.deploy.contracts import (
     DeploymentMetadataUpdateRequest,
     DeploymentRunCreateRequest,
     DeploymentRunStatus,
+    DeploymentRuntimeConfigUpdateRequest,
     DeploymentScaleRequest,
     DeploymentStatus,
 )
@@ -53,9 +54,11 @@ from llm_d_lens.deploy.executions import (
     ensure_execution_endpoint,
     execution_deployment_plan,
     find_execution_context,
+    get_deployment_runtime_config,
     list_execution_contexts,
     scale_deployment_execution,
     serving_metadata,
+    update_deployment_runtime_config,
     update_execution_metadata,
     verify_execution_cleanup,
 )
@@ -1436,6 +1439,82 @@ async def scale_execution(
         request.decode_replicas,
     )
     return context.api_payload()
+
+
+@router.get(
+    "/executions/{execution_id}/runtime-config",
+    summary="Read live editable runtime parameters, environment variables, and topology for a deployment.",
+    description=(
+        "Inspect the live model-server Deployment or DisaggregatedSet workloads for a ready or failed deployment "
+        "and return editable startup args, literal environment variables, replicas, and tensor parallel size per role. "
+        "Secret and fieldRef valueFrom environment variables are reported by name only and never exposed."
+    ),
+    operation_id="get_deployment_execution_runtime_config",
+)
+async def get_execution_runtime_config(execution_id: str, http_request: Request = None):
+    """Return editable runtime parameters and topology for a live deployment execution."""
+    principal = current_principal(http_request)
+    existing = find_execution_context(execution_id)
+    if existing is not None:
+        _require_execution_permission(principal, existing, "deployment:run:read")
+    try:
+        return await get_deployment_runtime_config(execution_id)
+    except DeploymentExecutionNotFoundError as error:
+        return problem(404, "Deployment not found", str(error), "deployment_not_found")
+    except DeploymentScaleError as error:
+        return problem(
+            error.status_code,
+            "Deployment runtime config unavailable",
+            redact_kubectl_error(str(error)),
+            error.code,
+            expose_detail=True,
+        )
+
+
+@router.patch(
+    "/executions/{execution_id}/runtime-config",
+    summary="Preview diff or apply a rolling runtime configuration update to a live deployment.",
+    description=(
+        "Update startup arguments, literal environment variables, replica counts, or tensor parallelism on a live "
+        "ready or failed deployment. Set dry_run=true to compute a unified diff preview without patching Kubernetes; "
+        "set dry_run=false to patch the live Kubernetes Deployment or DisaggregatedSet and trigger a rolling update. "
+        "Protected secret/valueFrom environment variables are preserved automatically."
+    ),
+    operation_id="update_deployment_execution_runtime_config",
+)
+async def patch_execution_runtime_config(
+    execution_id: str,
+    request: DeploymentRuntimeConfigUpdateRequest,
+    http_request: Request = None,
+):
+    """Preview diff or patch live model-server workloads to trigger a Kubernetes rolling update."""
+    principal = current_principal(http_request)
+    existing = find_execution_context(execution_id)
+    if existing is not None:
+        _require_execution_permission(principal, existing, "deployment:execution:update")
+    try:
+        result = await update_deployment_runtime_config(
+            execution_id,
+            request,
+            actor=principal.user_id if principal else None,
+        )
+    except DeploymentExecutionNotFoundError as error:
+        return problem(404, "Deployment not found", str(error), "deployment_not_found")
+    except DeploymentScaleError as error:
+        return problem(
+            error.status_code,
+            "Deployment runtime update failed",
+            redact_kubectl_error(str(error)),
+            error.code,
+            expose_detail=True,
+        )
+    if not request.dry_run and result.get("has_changes"):
+        logger.info(
+            "event=deployment_runtime_updated execution_id=%s roles=%s",
+            execution_id,
+            ",".join(sorted({item["role"] for item in result.get("changes") or []})),
+        )
+    return result
 
 
 @router.delete(
