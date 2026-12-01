@@ -143,12 +143,7 @@ class WorkloadRuntimeUpdate(BaseModel):
 
     @model_validator(mode="after")
     def require_at_least_one_change(self) -> WorkloadRuntimeUpdate:
-        if (
-            self.replicas is None
-            and self.tensor_parallel_size is None
-            and self.args is None
-            and self.env is None
-        ):
+        if self.replicas is None and self.tensor_parallel_size is None and self.args is None and self.env is None:
             raise ValueError("at least one of replicas, tensor_parallel_size, args, or env is required")
         return self
 

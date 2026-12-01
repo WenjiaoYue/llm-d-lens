@@ -1492,7 +1492,10 @@ async def update_deployment_runtime_config(
                         parsed_tp = _parse_int_flag(new_args, ("--tensor-parallel-size", "-tp"))
                         if parsed_tp is not None and parsed_tp >= 1:
                             target["tensor_parallel_size"] = parsed_tp
-                if patch.tensor_parallel_size is not None and patch.tensor_parallel_size != target["tensor_parallel_size"]:
+                if (
+                    patch.tensor_parallel_size is not None
+                    and patch.tensor_parallel_size != target["tensor_parallel_size"]
+                ):
                     role_diff["fields"].append(
                         {
                             "field": "tensor_parallel_size",
@@ -1521,7 +1524,8 @@ async def update_deployment_runtime_config(
                             )
                         if item.name in target["protected_env_names"]:
                             raise DeploymentScaleError(
-                                f"Environment variable '{item.name}' is managed by a secret or field reference and cannot be overwritten.",
+                                f"Environment variable '{item.name}' is managed by a secret "
+                                "or field reference and cannot be overwritten.",
                                 code="deployment_runtime_update_invalid",
                                 status_code=422,
                             )

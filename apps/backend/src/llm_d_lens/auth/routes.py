@@ -273,7 +273,9 @@ ROUTE_PERMISSIONS: tuple[RoutePermission, ...] = (
     ),
     RoutePermission("PATCH", "/api/v1/deployments/executions/{execution_id}", "deployment:execution:update"),
     RoutePermission("GET", "/api/v1/deployments/executions/{execution_id}/runtime-config", "deployment:run:read"),
-    RoutePermission("PATCH", "/api/v1/deployments/executions/{execution_id}/runtime-config", "deployment:execution:update"),
+    RoutePermission(
+        "PATCH", "/api/v1/deployments/executions/{execution_id}/runtime-config", "deployment:execution:update"
+    ),
     RoutePermission("POST", "/api/v1/deployments/executions/{execution_id}/scale", "deployment:execution:scale"),
     RoutePermission("POST", "/api/v1/deployments/executions/{execution_id}/endpoint", "deployment:execution:connect"),
     RoutePermission("GET", "/api/v1/deployments/executions/{execution_id}/pods", "deployment:run:read"),

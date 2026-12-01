@@ -1938,7 +1938,13 @@ async def test_execution_runtime_config_get_dry_run_and_rolling_update(monkeypat
                     "containers": [
                         {
                             "name": "modelserver",
-                            "args": ["--model", "Qwen/Qwen3-8B", "--tensor-parallel-size", "1", "--max-model-len=40960"],
+                            "args": [
+                                "--model",
+                                "Qwen/Qwen3-8B",
+                                "--tensor-parallel-size",
+                                "1",
+                                "--max-model-len=40960",
+                            ],
                             "env": [
                                 {"name": "VLLM_LOGGING_LEVEL", "value": "INFO"},
                                 {"name": "HF_TOKEN", "valueFrom": {"secretKeyRef": {"name": "hf", "key": "token"}}},
