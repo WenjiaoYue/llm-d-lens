@@ -993,6 +993,8 @@ async def collect_benchmark_observability(
     start: str,
     end: str,
     cluster_id: str | None = None,
+    *,
+    apply_clock_offset: bool = True,
 ) -> dict:
     """Collect deployment runtime metrics over an exact benchmark traffic window."""
     _context, namespace, cluster_id = _deployment_target(execution_id, cluster_id)
@@ -1113,6 +1115,27 @@ async def collect_benchmark_observability(
         "network_transmit_bytes_per_second": (
             f'sum(rate(container_network_transmit_bytes_total{{namespace="{safe_ns}", pod!=""}}[30s]))'
         ),
+        "vllm_queue_time_mean_ms": (
+            f"(sum(rate(vllm:request_queue_time_seconds_sum{matcher}[30s])) / "
+            f"clamp_min(sum(rate(vllm:request_queue_time_seconds_count{matcher}[30s])), 1e-9)) * 1000"
+        ),
+        "vllm_queue_time_p95_ms": (
+            f"histogram_quantile(0.95, sum(rate(vllm:request_queue_time_seconds_bucket{matcher}[30s])) by (le)) * 1000"
+        ),
+        "vllm_prefill_time_mean_ms": (
+            f"(sum(rate(vllm:request_prefill_time_seconds_sum{matcher}[30s])) / "
+            f"clamp_min(sum(rate(vllm:request_prefill_time_seconds_count{matcher}[30s])), 1e-9)) * 1000"
+        ),
+        "vllm_prefill_time_p95_ms": (
+            f"histogram_quantile(0.95, sum(rate(vllm:request_prefill_time_seconds_bucket{matcher}[30s])) by (le)) * 1000"
+        ),
+        "vllm_decode_time_mean_ms": (
+            f"(sum(rate(vllm:request_decode_time_seconds_sum{matcher}[30s])) / "
+            f"clamp_min(sum(rate(vllm:request_decode_time_seconds_count{matcher}[30s])), 1e-9)) * 1000"
+        ),
+        "vllm_decode_time_p95_ms": (
+            f"histogram_quantile(0.95, sum(rate(vllm:request_decode_time_seconds_bucket{matcher}[30s])) by (le)) * 1000"
+        ),
     }
     # Engine-side token accounting (vLLM v1). Missing exporter series stay
     # unavailable; router cached-token estimates must never substitute here.
@@ -1165,6 +1188,18 @@ async def collect_benchmark_observability(
         "network_transmit_bytes_per_second": (
             f'sum(rate(container_network_transmit_bytes_total{{namespace="{safe_ns}", pod!=""}}[30s])) by (pod)'
         ),
+        "vllm_queue_time_mean_ms": (
+            f"(sum(rate(vllm:request_queue_time_seconds_sum{matcher}[30s])) by (pod) / "
+            f"clamp_min(sum(rate(vllm:request_queue_time_seconds_count{matcher}[30s])) by (pod), 1e-9)) * 1000"
+        ),
+        "vllm_prefill_time_mean_ms": (
+            f"(sum(rate(vllm:request_prefill_time_seconds_sum{matcher}[30s])) by (pod) / "
+            f"clamp_min(sum(rate(vllm:request_prefill_time_seconds_count{matcher}[30s])) by (pod), 1e-9)) * 1000"
+        ),
+        "vllm_decode_time_mean_ms": (
+            f"(sum(rate(vllm:request_decode_time_seconds_sum{matcher}[30s])) by (pod) / "
+            f"clamp_min(sum(rate(vllm:request_decode_time_seconds_count{matcher}[30s])) by (pod), 1e-9)) * 1000"
+        ),
     }
     router_queries = {
         "request_rate_rps": f"sum(rate(llm_d_epp_request_total{matcher}[30s]))",
@@ -1179,6 +1214,9 @@ async def collect_benchmark_observability(
         "plugin_latency_p95_ms": (
             f"histogram_quantile(0.95, "
             f"sum(rate(llm_d_epp_plugin_duration_seconds_bucket{matcher}[30s])) by (le)) * 1000"
+        ),
+        "request_ttft_p95_ms": (
+            f"histogram_quantile(0.95, sum(rate(llm_d_epp_request_ttft_seconds_bucket{matcher}[30s])) by (le)) * 1000"
         ),
         "pd_decision_rate_rps": (
             f'sum(rate(llm_d_epp_disagg_decision_total{{namespace="{safe_ns}", '
@@ -1253,7 +1291,7 @@ async def collect_benchmark_observability(
         device_total_queries = _device_queries(profiles, safe_ns)
         device_pod_queries = _device_queries(profiles, safe_ns, by="pod")
         clock_offset = await _prometheus_clock_offset(client)
-        offset = clock_offset if clock_offset is not None else 0.0
+        offset = (clock_offset if clock_offset is not None else 0.0) if apply_clock_offset else 0.0
         query_start = (started + timedelta(seconds=offset)).isoformat()
         query_end = (finished + timedelta(seconds=offset)).isoformat()
 
@@ -1685,6 +1723,7 @@ async def collect_benchmark_observability(
         "clock_alignment": {
             "status": "measured" if clock_offset is not None else "unavailable",
             "offset_seconds": clock_offset,
+            "applied": apply_clock_offset,
             "query_window": {"start": query_start, "end": query_end},
         },
         "flow_status": "available" if flow_available else "unavailable",

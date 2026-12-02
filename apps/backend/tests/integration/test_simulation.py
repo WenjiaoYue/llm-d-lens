@@ -1894,7 +1894,7 @@ def test_incluster_image_defaults_aiperf_to_official_image(monkeypatch):
 
     monkeypatch.delenv("SIMULATION_INCLUSTER_IMAGE", raising=False)
     monkeypatch.delenv("SIMULATION_AIPERF_INCLUSTER_IMAGE", raising=False)
-    assert incluster.incluster_image("aiperf") == "nvcr.io/nvidia/ai-dynamo/aiperf:0.12.0"
+    assert incluster.incluster_image("aiperf") == "nvcr.io/nvidia/ai-dynamo/aiperf:0.14.0"
     assert incluster.incluster_image("trace-replayer") == "python:3.12-slim"
     assert incluster.incluster_image(None) == "python:3.12-slim"
 

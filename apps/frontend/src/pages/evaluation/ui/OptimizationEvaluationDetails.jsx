@@ -30,9 +30,9 @@ import SliceOptimizationResults from "./SliceOptimizationResults.jsx";
 import { sliceOptimizationGroups } from "../model/configuration";
 import { storeEvaluationIntent } from "../model/transfer";
 import { Layers } from "lucide-react";
-import { buildResultReport } from "./benchmark-results/resultReport.js";
+import { buildHtmlResultReport, buildResultReport } from "./benchmark-results/resultReport.js";
 import { resolveExplorerGuide } from "./benchmark-results/resultExplorer.js";
-import { Activity, AlertTriangle, ArrowLeft, ChevronDown, ChevronLeft, ChevronRight, Cpu, Download, FileText, Gauge, RefreshCw, RotateCcw, Send, Server, Square, Terminal, Trash2 } from "lucide-react";
+import { Activity, AlertTriangle, ArrowLeft, ChevronDown, ChevronLeft, ChevronRight, Copy, Cpu, Download, FileText, Gauge, RefreshCw, RotateCcw, Send, Server, Sparkles, Square, Terminal, Trash2 } from "lucide-react";
 
 import { evaluationReportFilename } from "../../../shared/lib/evaluationReport";
 import { guideResultProfile } from "./benchmark-results/guideProfiles";
@@ -586,6 +586,40 @@ export default function OptimizationEvaluationDetails({ onNavigate }) {
         const markdown = buildResultReport(details, guideType);
         downloadBlob(new Blob([markdown], { type: "text/markdown;charset=utf-8" }), evaluationReportFilename(details));
     };
+    const downloadHtmlReport = () => {
+        if (!details) return;
+        const html = buildHtmlResultReport(details, guideType);
+        const filename = evaluationReportFilename(details).replace(/\.md$/i, "") + ".html";
+        downloadBlob(new Blob([html], { type: "text/html;charset=utf-8" }), filename);
+    };
+    const cloneEvaluation = () => {
+        if (!details) return;
+        const entries = Array.isArray(details.cases) ? details.cases : [];
+        const candidateEntries = entries.filter((e) => (e.case || e).kind !== "baseline");
+        const firstCase = (candidateEntries[0] || entries[0])?.case || details.evaluation || details.workflow || {};
+        const artifactIds = [...new Set(candidateEntries.map((e) => (e.case || e).configuration_artifact_id).filter(Boolean))];
+        const config = firstCase.configuration || firstCase.deployment_configuration?.content || {};
+        const runtime = config.runtime || {};
+        const model = typeof config.model === "string" ? config.model : (config.model?.name || details.workflow?.model || "");
+        storeEvaluationIntent({
+            entrySource: "evaluation-setup",
+            operation: "create-evaluation",
+            initial_step: artifactIds.length ? "configurations" : undefined,
+            return_target: "optimization-evaluate-new",
+            name: `${details.workflow?.name || "Evaluation"} (copy)`,
+            cluster_id: details.workflow?.cluster_id || "",
+            selected_artifact_ids: artifactIds,
+            workloads: [{ guide: config.guide || firstCase.deployment_configuration?.provider_ref || guideType, model }],
+            runtime: {
+                model_server: runtime.modelServer || "vllm",
+                storage_volume_id: runtime.storageVolumeId || "",
+                image: runtime.image || "",
+            },
+            cloned_benchmark: firstCase.benchmark || details.workflow?.benchmark || null,
+            cloned_sla_targets: firstCase.sla_targets || details.evaluation?.sla_targets || null,
+        });
+        onNavigate("optimization-evaluate-new");
+    };
     const toggleLogs = (item) => {
         const key = `${item.deploymentRunId}:${item.id}`;
         setExpandedLogs((current) => ({ ...current, [key]: !current[key] }));
@@ -710,9 +744,11 @@ export default function OptimizationEvaluationDetails({ onNavigate }) {
                 <div className="min-w-0">{details && <><div className="flex flex-wrap items-center gap-3 text-xs"><span data-status={details.workflow.status} className={`evaluation-status-label rounded-full border px-2.5 py-1 ${evaluationStatusTone(details.workflow.status)}`}>{details.workflow.status}</span><span className="text-slate-400">{details.cases?.length ?? cases.length} cases</span><span className="text-slate-500">{guideProfile.label}</span></div><dl className="mt-3 flex flex-wrap gap-x-5 gap-y-1 text-[11px] text-slate-500"><div className="flex min-w-0 gap-2"><dt>Task ID</dt><dd className="break-all font-mono text-slate-400">{details.workflow.id}</dd></div><div className="flex gap-2"><dt>Created</dt><dd className="text-slate-400">{details.workflow.created_at || '—'}</dd></div></dl></>}</div>
             </div>
             <div className="flex flex-wrap items-center gap-2">
+                <button title="Clone this evaluation into the wizard" disabled={!details} onClick={cloneEvaluation} className="details-header-action inline-flex h-9 items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-3 text-xs font-semibold text-slate-200 hover:border-cyan-400 hover:text-cyan-200 disabled:opacity-40"><Copy className="h-4 w-4" /> Clone</button>
+                <button title="Download self-contained HTML report" disabled={!details} onClick={downloadHtmlReport} className="details-header-action inline-flex h-9 items-center gap-2 rounded-lg border border-violet-500/40 bg-violet-500/10 px-3 text-xs font-semibold text-violet-200 hover:border-violet-400 disabled:opacity-40"><FileText className="h-4 w-4" /> HTML Report</button>
                 <button title="Download the complete benchmark report" disabled={!details} onClick={downloadReport} className="details-header-action inline-flex h-9 items-center gap-2 rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-3 text-xs font-semibold text-cyan-100 hover:border-cyan-300 disabled:opacity-40"><Download className="h-4 w-4" /> Download Report</button>
                 <button title="Send benchmark results to Simulate & TCO" disabled={!benchmarks.length} onClick={sendToSimulate} className="details-header-action inline-flex h-9 items-center gap-2 rounded-lg border border-emerald-500/40 bg-emerald-500/5 px-3 text-xs text-emerald-200 hover:border-emerald-400 disabled:opacity-40"><Send className="h-4 w-4" /> Send to Simulate &amp; TCO</button>
-                <button title="Refresh deployment status and details" onClick={() => loadDetails({ refreshDeployments: true })} className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-slate-700 bg-slate-900 text-slate-300 hover:border-cyan-500 hover:text-cyan-200"><RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} /></button>
+                <button title="Refresh deployment status and details" onClick={() => loadDetails({ refreshDeployments: true })} className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-slate-700 bg-slate-900 text-slate-300 hover:border-cyan-500 hover:text-cyan-200"><RefreshCw className={`h-4 w-4 ${loading ? "animate-pulse" : ""}`} /></button>
             </div>
         </header>
         {details?.workflow?.endpoint_used && <div className="border-b border-theme-border p-4 text-[10px] text-slate-400">
@@ -730,6 +766,7 @@ export default function OptimizationEvaluationDetails({ onNavigate }) {
         </Panel>
         <nav aria-label="Benchmark detail sections" className="sticky top-0 z-30 -mt-4 flex gap-0 overflow-x-auto rounded-b-xl border border-theme-border bg-theme-card p-1">{[
             ["overview", "Benchmark results", <Gauge key="overview-icon" className="h-3.5 w-3.5" />],
+            ["bottlenecks", "Bottlenecks & AI", <Sparkles key="bottlenecks-icon" className="h-3.5 w-3.5" />],
             ["compare", "Compare", <Gauge key="compare-icon" className="h-3.5 w-3.5" />],
             ["slices", "Slice optimization", <Layers key="slices-icon" className="h-3.5 w-3.5" />],
             ["live", hasLiveDeployment ? "Live monitoring" : "Recorded monitoring", <Activity key="live-icon" className="h-3.5 w-3.5" />],

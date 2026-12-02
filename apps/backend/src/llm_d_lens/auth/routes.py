@@ -308,6 +308,7 @@ ROUTE_PERMISSIONS: tuple[RoutePermission, ...] = (
     # --- deployment resource sharing ---
     # --- evaluate ---
     RoutePermission("GET", "/api/v1/evaluate/benchmark-defaults", "evaluate:run:read"),
+    RoutePermission("GET", "/api/v1/evaluate/scenarios", "evaluate:run:read"),
     RoutePermission("POST", "/api/v1/evaluate/timing-estimate", "evaluate:run:read"),
     RoutePermission("POST", "/api/v1/evaluate/evaluations", "evaluate:workflow:create"),
     RoutePermission("POST", "/api/v1/evaluate/evaluations/{workflow_id}/confirm", "evaluate:workflow:create"),
@@ -315,6 +316,7 @@ ROUTE_PERMISSIONS: tuple[RoutePermission, ...] = (
     RoutePermission("POST", "/api/v1/evaluate/runs", "evaluate:run:create"),
     RoutePermission("DELETE", "/api/v1/evaluate/runs/{run_id}", "evaluate:run:delete"),
     RoutePermission("GET", "/api/v1/evaluate/runs/{run_id}", "evaluate:run:read"),
+    RoutePermission("POST", "/api/v1/evaluate/runs/{run_id}/ai-diagnosis", "evaluate:run:read"),
     RoutePermission("POST", "/api/v1/evaluate/runs/{run_id}/cancel", "evaluate:run:cancel"),
     RoutePermission("GET", "/api/v1/evaluate/runs/{run_id}/artifacts", "evaluate:run:read"),
     RoutePermission("GET", "/api/v1/evaluate/runs/{run_id}/artifacts/{name}", "evaluate:run:read"),
@@ -322,6 +324,7 @@ ROUTE_PERMISSIONS: tuple[RoutePermission, ...] = (
     RoutePermission("POST", "/api/v1/evaluate/workflow-runs", "evaluate:workflow:create"),
     RoutePermission("DELETE", "/api/v1/evaluate/workflow-runs/{workflow_id}", "evaluate:run:delete"),
     RoutePermission("GET", "/api/v1/evaluate/workflow-runs/{workflow_id}", "evaluate:run:read"),
+    RoutePermission("POST", "/api/v1/evaluate/workflow-runs/{workflow_id}/ai-diagnosis", "evaluate:run:read"),
     RoutePermission("POST", "/api/v1/evaluate/workflow-runs/{workflow_id}/cancel", "evaluate:run:cancel"),
     RoutePermission(
         "POST", "/api/v1/evaluate/workflow-runs/{workflow_id}/cases/{case_id}/cancel", "evaluate:run:cancel"

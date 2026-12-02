@@ -46,7 +46,7 @@ _AIPERF_IMAGE_ENV_VAR = "SIMULATION_AIPERF_INCLUSTER_IMAGE"
 # already installed (at ``/opt/aiperf/venv/bin/aiperf``, already on ``PATH``),
 # so in-cluster aiperf runs use it directly instead of ``pip install``-ing
 # aiperf on top of a bare Python image on every pod launch.
-_DEFAULT_AIPERF_INCLUSTER_IMAGE = "nvcr.io/nvidia/ai-dynamo/aiperf:0.12.0"
+_DEFAULT_AIPERF_INCLUSTER_IMAGE = "nvcr.io/nvidia/ai-dynamo/aiperf:0.14.0"
 _POD_LABEL = "llm-d-lens-simulation-runner"
 _POD_STARTUP_TIMEOUT_SECONDS = 120
 _POD_STARTUP_POLL_SECONDS = 2
@@ -105,7 +105,7 @@ def _pod_exec_command(executable: str, args: Sequence[str], *, executable_copied
         full_cmd = shlex.join(["aiperf", *arg_list])
         bootstrap += (
             "if ! command -v aiperf >/dev/null 2>&1; then "
-            "  pip install --no-cache-dir --disable-pip-version-check aiperf==0.12.0 "
+            "  pip install --no-cache-dir --disable-pip-version-check aiperf==0.14.0 "
             "|| pip install --no-cache-dir aiperf; "
             "fi; "
         )

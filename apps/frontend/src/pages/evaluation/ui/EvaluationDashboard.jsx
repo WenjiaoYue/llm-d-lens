@@ -48,7 +48,7 @@ import { Modal } from "../../../shared/ui/Modal";
 import { ModuleHeader } from "../../../shared/ui/ModuleHeader";
 import { ModulePage } from "../../../shared/ui/ModulePage";
 import { Button, RefreshButton } from "../../../shared/ui/Button";
-import { Input } from "../../../shared/ui/FormControls";
+import { Input, Select } from "../../../shared/ui/FormControls";
 import { StatCard, StatCardRow } from "../../../shared/ui/StatCard";
 import { useAuth } from "../../auth";
 import { usePolling } from "../../../shared/lib/usePolling";
@@ -148,6 +148,16 @@ report:
             description: "One exact token shape across increasing closed-loop concurrency.",
             scenarios: [
                 { id: "throughput_sweep", name: "Concurrency sweep", isl: 128, osl: 64, concurrencyStages: [{ concurrency: 1, num_requests: 32 }, { concurrency: 16, num_requests: 96 }, { concurrency: 64, num_requests: 192 }, { concurrency: 128, num_requests: 256 }], throughput_min_tps: 0 },
+            ],
+        },
+        {
+            id: "coding_and_rag",
+            name: "Coding & RAG",
+            description: "Repository code generation, 8K RAG QA, and long-CoT reasoning.",
+            scenarios: [
+                { id: "coding_completion", name: "Code generation", isl: 4096, osl: 384, concurrency: 8, requests: 48, ttft_ms: 1000, tpot_ms: 25 },
+                { id: "rag_synthesis", name: "RAG synthesis", isl: 8192, osl: 384, concurrency: 4, requests: 24, ttft_ms: 2500, tpot_ms: 40 },
+                { id: "reasoning_cot", name: "Deep reasoning", isl: 512, osl: 2048, concurrency: 8, requests: 24, ttft_ms: 1000, tpot_ms: 45 },
             ],
         },
     ];
@@ -437,9 +447,23 @@ export default function EvaluationDashboard({ onNavigate }) {
         modes: ["Deploy + benchmark", "Existing endpoint"],
         workloads: [...new Set(tasks.map(taskWorkload))].sort(),
     }), [tasks]);
+    const [sortBy, setSortBy] = useState("newest");
+    const taskPeakMetric = (task, selector, preferLower = false) => {
+        const items = task.kind === "workflow" && Array.isArray(task.cases) ? task.cases : [task];
+        const vals = items.flatMap((item) => {
+            const stages = item.rate_stage_results?.length
+                ? item.rate_stage_results
+                : item.matrix_results?.length
+                    ? item.matrix_results.flatMap((p) => p.stage_metrics?.length ? p.stage_metrics : [p])
+                    : [item];
+            return stages.map((s) => selector(s.metrics || item.metrics || {})).filter((v) => typeof v === "number" && Number.isFinite(v));
+        });
+        if (!vals.length) return null;
+        return preferLower ? Math.min(...vals) : Math.max(...vals);
+    };
     const filteredTasks = useMemo(() => {
         const query = searchInput.trim().toLowerCase();
-        return tasks.filter((task) => {
+        const base = tasks.filter((task) => {
             const normalizedStatus = ACTIVE_EVALUATION_STATUSES.has(task.status) ? "running" : task.status;
             const taskMode = task.kind === "workflow" ? "Deploy + benchmark" : "Existing endpoint";
             if (statusFilter && normalizedStatus !== statusFilter) return false;
@@ -448,7 +472,22 @@ export default function EvaluationDashboard({ onNavigate }) {
             if (query && ![task.name, task.model, task.id, taskMode, taskWorkload(task), task.harness].some((value) => String(value || "").toLowerCase().includes(query))) return false;
             return true;
         });
-    }, [tasks, statusFilter, modeFilters, workloadFilters, searchInput]);
+        if (sortBy === "newest") return base;
+        return [...base].sort((a, b) => {
+            if (sortBy === "throughput") {
+                return (taskPeakMetric(b, m => m.throughput_tps) ?? -1) - (taskPeakMetric(a, m => m.throughput_tps) ?? -1);
+            }
+            if (sortBy === "capacity") {
+                const cap = (t) => taskPeakMetric(t, m => m.operating_points?.recommended_load ?? m.maximum_stable_qps ?? m.maximum_stable_concurrency);
+                return (cap(b) ?? -1) - (cap(a) ?? -1);
+            }
+            if (sortBy === "ttft") {
+                return (taskPeakMetric(a, m => m.latency_distributions?.ttft?.p95_ms, true) ?? Infinity)
+                    - (taskPeakMetric(b, m => m.latency_distributions?.ttft?.p95_ms, true) ?? Infinity);
+            }
+            return 0;
+        });
+    }, [tasks, statusFilter, modeFilters, workloadFilters, searchInput, sortBy]);
     const taskPageCount = Math.max(1, Math.ceil(filteredTasks.length / taskPageSize));
     const pagedTasks = useMemo(() => filteredTasks.slice((taskPage - 1) * taskPageSize, taskPage * taskPageSize), [filteredTasks, taskPage, taskPageSize]);
     useEffect(() => { setTaskPage(1); }, [statusFilter, modeFilters, workloadFilters, searchInput, taskPageSize]);
@@ -1061,8 +1100,16 @@ export default function EvaluationDashboard({ onNavigate }) {
                     <div className="w-full shrink-0 sm:w-52">
                         <MultiSelectDropdown label="Workload" options={filterOptions.workloads} selected={workloadFilters} onChange={(value) => toggleFilter(setWorkloadFilters, value)} />
                     </div>
-                    {Boolean(statusFilter || searchInput || modeFilters.size || workloadFilters.size) && (
-                        <Button variant="secondary" size="sm" onClick={clearFilters}>Clear Filters</Button>
+                    <div className="w-full shrink-0 sm:w-44">
+                        <Select aria-label="Sort evaluations" value={sortBy} onChange={(event) => setSortBy(event.target.value)} className="h-9 text-xs">
+                            <option value="newest">Sort: Newest</option>
+                            <option value="throughput">Sort: Highest TPS</option>
+                            <option value="capacity">Sort: Best SLO load</option>
+                            <option value="ttft">Sort: Lowest TTFT P95</option>
+                        </Select>
+                    </div>
+                    {Boolean(statusFilter || searchInput || modeFilters.size || workloadFilters.size || sortBy !== "newest") && (
+                        <Button variant="secondary" size="sm" onClick={() => { clearFilters(); setSortBy("newest"); }}>Clear Filters</Button>
                     )}
                 </div>
                 {loading && !tasks.length ? <div className="space-y-2">{[0, 1, 2].map((item) => <div key={item} className="h-32 animate-pulse rounded-lg border border-slate-800 bg-slate-900/50" />)}</div> : filteredTasks.length ? <><div className="flex flex-col gap-2">{pagedTasks.map((task) => <TaskCard key={`${task.kind}-${task.id}`} task={task} onOpen={() => onNavigate("optimization-evaluation-details", { evaluationId: task.id, runKind: task.kind })} onAction={action} />)}</div><div className="flex flex-col gap-3 border-t border-slate-800/60 px-2 pt-4 sm:flex-row sm:items-center sm:justify-between"><div className="flex items-center gap-2 text-[10px] text-slate-500"><span>Showing {(taskPage - 1) * taskPageSize + 1}–{Math.min(taskPage * taskPageSize, filteredTasks.length)} of {filteredTasks.length}</span><select aria-label="Tasks per page" value={taskPageSize} onChange={(event) => setTaskPageSize(Number(event.target.value))} className="h-8 rounded-lg border border-slate-800 bg-slate-950 px-2 text-[10px] text-slate-300 outline-none focus:border-cyan-500/40"><option value={5}>5 / page</option><option value={10}>10 / page</option><option value={20}>20 / page</option></select></div><div className="flex items-center gap-1"><PaginationControls page={taskPage - 1} totalPages={taskPageCount} onPageChange={(page) => setTaskPage(page + 1)} /></div></div></> : <div className="rounded-2xl border border-slate-800 bg-slate-900/80 px-6 py-12 text-center"><CircleDashed className="mx-auto h-7 w-7 text-slate-600" /><h3 className="mt-3 text-sm font-semibold">No matching evaluation tasks</h3><p className="mt-2 text-xs text-slate-500">Adjust filters or create a new task.</p></div>}

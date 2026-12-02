@@ -40,7 +40,7 @@ import {
 } from "../../deployment/api/agenticDeploymentBackend";
 import { listModelNames } from "../../model-service";
 import { loadGuideCatalog } from "../../optimization";
-import { createBenchmarkRun, createEvaluation, confirmEvaluationPlans, evaluationPlanReview } from "../model/client";
+import { createBenchmarkRun, createEvaluation, confirmEvaluationPlans, evaluationPlanReview, listBenchmarkScenarios } from "../model/client";
 import {
     applyRecommendedWorkload, benchmarkWorkloadMode, configurationSummary,
 } from "../model/capabilities";
@@ -402,7 +402,7 @@ export default function EvaluationTaskWizard({ onNavigate }) {
     const [yamlText, setYamlText] = useState("");
     const [yamlLoading, setYamlLoading] = useState(false);
     const [yamlSaving, setYamlSaving] = useState(false);
-    const [optimizationSelections, setOptimizationSelections] = useState({});
+    const [optimizationSelections, setOptimizationSelections] = useState(() => returningIntent?.optimization_selections || {});
     const [sharedModel, setSharedModel] = useState(returningIntent?.workloads?.[0]?.model || "Qwen/Qwen3-0.6B");
     const [storageVolumeId, setStorageVolumeId] = useState(returningIntent?.runtime?.storage_volume_id || "");
     const modelSource = storageVolumeId ? "auto-cache" : "huggingface";
@@ -434,9 +434,20 @@ export default function EvaluationTaskWizard({ onNavigate }) {
     const [storageReloadToken, setStorageReloadToken] = useState(0);
     const [cachedModelIds, setCachedModelIds] = useState([]);
     const [cachedModelsLoading, setCachedModelsLoading] = useState(false);
-    const [customBenchmark, setCustomBenchmark] = useState(null);
-    const [slaTargets, setSlaTargets] = useState({ success_rate_min_percent: 99, ttft_ms: "", ttft_percentile: "p99", tpot_ms: "", tpot_percentile: "p99" });
-    const [workloadMode, setWorkloadMode] = useState("profile");
+    const [customBenchmark, setCustomBenchmark] = useState(() => returningIntent?.cloned_benchmark ? structuredClone(returningIntent.cloned_benchmark) : null);
+    const [slaTargets, setSlaTargets] = useState(() => ({
+        success_rate_min_percent: 99,
+        ttft_ms: "",
+        ttft_percentile: "p99",
+        tpot_ms: "",
+        tpot_percentile: "p99",
+        e2e_ms: "",
+        e2e_percentile: "p99",
+        ...(returningIntent?.cloned_sla_targets || {}),
+    }));
+    const [workloadMode, setWorkloadMode] = useState(() => returningIntent?.cloned_benchmark ? benchmarkWorkloadMode(returningIntent.cloned_benchmark) : "profile");
+    const [scenarioCatalog, setScenarioCatalog] = useState(null);
+    const [suiteScenarios, setSuiteScenarios] = useState(() => Array.isArray(returningIntent?.cloned_scenarios) ? structuredClone(returningIntent.cloned_scenarios) : []);
     const preserveDeployment = false;
     const [configurationEditor, setConfigurationEditor] = useState(null);
     const [existingConfigurationsOpen, setExistingConfigurationsOpen] = useState(false);
@@ -724,7 +735,7 @@ export default function EvaluationTaskWizard({ onNavigate }) {
     const modelOptions = [...new Set([...MODELS.map((item) => item.repository), ...cachedModelIds])].filter(Boolean).sort();
     const recommendedBenchmark = benchmarkFor(provider);
     const effectiveBenchmark = customBenchmark || recommendedBenchmark;
-    const tests = [benchmarkScenario(effectiveBenchmark, slaTargets)];
+    const tests = suiteScenarios.length ? suiteScenarios : [benchmarkScenario(effectiveBenchmark, slaTargets)];
     const benchmarkErrors = [
         ...(targetMode === 'configurations' && selectedArtifacts.length > MAX_EVALUATION_CONFIGURATIONS ? [`An Evaluation supports at most ${MAX_EVALUATION_CONFIGURATIONS} configurations. Remove configurations before continuing.`] : []),
         ...benchmarkIssues(effectiveBenchmark, slaTargets, configurationContextLimit(selectedArtifacts)),
@@ -737,8 +748,19 @@ export default function EvaluationTaskWizard({ onNavigate }) {
     });
     const runCount = targetMode === "existing" ? tests.length : selectedArtifacts.reduce((sum, artifact) => sum + selectionFor(artifact).length, 0) * tests.length;
     const artifactSummaries = configurationPage.pagedItems.map((item) => configurationSummary(item, providers.get(item.deployable_configuration?.provider_ref)));
+    const preservedCloneRef = useRef(Boolean(returningIntent?.cloned_benchmark));
 
     useEffect(() => {
+        let active = true;
+        listBenchmarkScenarios().then((payload) => { if (active) setScenarioCatalog(payload); }).catch(() => null);
+        return () => { active = false; };
+    }, []);
+
+    useEffect(() => {
+        if (preservedCloneRef.current) {
+            preservedCloneRef.current = false;
+            return;
+        }
         setCustomBenchmark(null);
         setWorkloadMode("profile");
         const nextGuide = catalog.find((item) => item.id === template);
@@ -1376,7 +1398,7 @@ export default function EvaluationTaskWizard({ onNavigate }) {
             const current = baseBenchmark || previous || recommendedBenchmark;
             return ({
             ...current,
-            workload: mode === "matrix" || mode === "shared-prefix" ? "sanity_random.yaml" : current.workload,
+            workload: ["matrix", "shared-prefix", "dataset"].includes(mode) ? "sanity_random.yaml" : current.workload,
             matrix: mode === "matrix" ? current?.matrix?.length ? current.matrix : baseBenchmark?.matrix?.length ? baseBenchmark.matrix : [{ isl: 1024, osl: 128 }] : [],
             concurrency_stages: mode === "matrix" ? current?.concurrency_stages?.length ? current.concurrency_stages : baseBenchmark?.concurrency_stages?.length ? baseBenchmark.concurrency_stages : [{ concurrency: 1, num_requests: 32 }] : [],
             shared_prefix: mode === "shared-prefix" ? current?.shared_prefix || baseBenchmark?.shared_prefix || {
@@ -1384,8 +1406,30 @@ export default function EvaluationTaskWizard({ onNavigate }) {
                 question_len: 256, output_len: 256, enable_multi_turn_chat: false,
                 stages: [{ rate: 1, duration: 60 }],
             } : null,
+            dataset_source: mode === "dataset" ? current?.dataset_source || {
+                kind: "sharegpt", dataset_name: "sharegpt", duration_seconds: 60, concurrency: 4,
+            } : null,
             workload_yaml: mode === "yaml" ? current?.workload_yaml || "load:\n  type: constant\n  stages:\n    - rate: 1\n      duration: 30\napi:\n  type: completion\n  streaming: true\ndata:\n  type: random\n  input_distribution: {min: 1024, max: 1024, mean: 1024, std_dev: 0}\n  output_distribution: {min: 128, max: 128, mean: 128, std_dev: 0}\n" : null,
         }); });
+    };
+
+    const addSuiteScenario = () => {
+        const idx = suiteScenarios.length + 1;
+        const presetLabel = effectiveBenchmark.scenario_preset
+            ? (scenarioCatalog?.scenarios || []).find(s => s.id === effectiveBenchmark.scenario_preset)?.name || effectiveBenchmark.scenario_preset
+            : workloadMode === 'dataset'
+                ? (effectiveBenchmark.dataset_source?.dataset_name || 'Dataset')
+                : `Scenario ${idx}`;
+        const id = `${(effectiveBenchmark.scenario_preset || workloadMode || 'scenario').replace(/[^A-Za-z0-9_-]/g, '-')}-${idx}-${shortUuid().slice(0, 4)}`;
+        const entry = benchmarkScenario(structuredClone(effectiveBenchmark), structuredClone(slaTargets), {
+            id,
+            name: `${presetLabel} #${idx}`,
+        });
+        setSuiteScenarios((current) => [...current, entry]);
+    };
+
+    const removeSuiteScenario = (scenarioId) => {
+        setSuiteScenarios((current) => current.filter((item) => item.id !== scenarioId));
     };
 
     const create = async () => {
@@ -1408,17 +1452,19 @@ export default function EvaluationTaskWizard({ onNavigate }) {
                     ...test.benchmark,
                     deployment_execution_id: null,
                     model_service_group_id: resolvedTargetId,
-                    wait_timeout_seconds: effectiveBenchmark.wait_timeout_seconds,
+                    wait_timeout_seconds: test.benchmark?.wait_timeout_seconds ?? effectiveBenchmark.wait_timeout_seconds,
                     harness_memory_gib: Number(test.benchmark?.harness_memory_gib ?? effectiveBenchmark.harness_memory_gib ?? 32),
-                    sla_targets: benchmarkScenario(effectiveBenchmark, slaTargets).sla_targets,
+                    sla_targets: test.sla_targets || benchmarkScenario(effectiveBenchmark, slaTargets).sla_targets,
                     harness: test.benchmark?.harness || effectiveBenchmark.harness,
                     workload: test.benchmark?.workload || effectiveBenchmark.workload,
                     parallelism: Number(test.benchmark?.parallelism ?? effectiveBenchmark.parallelism ?? 1),
-                    matrix: test.benchmark?.matrix || effectiveBenchmark.matrix || [],
-                    concurrency_stages: test.benchmark?.concurrency_stages || effectiveBenchmark.concurrency_stages || [],
+                    matrix: test.benchmark?.matrix || [],
+                    concurrency_stages: test.benchmark?.concurrency_stages || [],
                     warmup_requests: Number(test.benchmark?.warmup_requests ?? effectiveBenchmark.warmup_requests ?? 2),
-                    shared_prefix: test.benchmark?.shared_prefix || effectiveBenchmark?.shared_prefix || undefined,
-                    workload_yaml: test.benchmark?.workload_yaml || effectiveBenchmark?.workload_yaml || null,
+                    shared_prefix: test.benchmark?.shared_prefix || undefined,
+                    dataset_source: test.benchmark?.dataset_source || undefined,
+                    auto_tune: test.benchmark?.auto_tune || undefined,
+                    workload_yaml: test.benchmark?.workload_yaml || null,
                     api_key: apiToken.trim() || null,
                 })));
                 window.dispatchEvent(new CustomEvent("prism:evaluation-created", { detail: { benchmarkRuns: createdRuns } }));
@@ -1613,6 +1659,10 @@ export default function EvaluationTaskWizard({ onNavigate }) {
                     issues={benchmarkErrors} recommendedBenchmark={recommendedBenchmark}
                     fullBenchmark={provider?.evaluation?.full_workload?.shared_prefix}
                     sliceSweep={sliceSweepSelected}
+                    scenarioCatalog={scenarioCatalog}
+                    suiteScenarios={suiteScenarios}
+                    onAddSuiteScenario={addSuiteScenario}
+                    onRemoveSuiteScenario={removeSuiteScenario}
                 />}
 
                 {!deployOnPublish && step === 3 && <EvaluationPlan

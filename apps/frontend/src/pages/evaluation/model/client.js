@@ -28,6 +28,19 @@ export function evaluationApi(path, options = {}) {
 
 export const listEvaluationWorkflows = () => evaluationApi("/api/v1/evaluate/workflow-runs");
 export const listBenchmarkRuns = () => evaluationApi("/api/v1/evaluate/runs");
+export const listBenchmarkScenarios = () => evaluationApi("/api/v1/evaluate/scenarios");
+export const listEvaluationAIProviders = async () => {
+    const payload = await evaluationApi("/api/v1/ai-providers");
+    return Array.isArray(payload?.items) ? payload.items : [];
+};
+
+export function diagnoseEvaluationWithAI({ id, kind = "workflow" }, body) {
+    const collection = kind === "benchmark" ? "runs" : "workflow-runs";
+    return evaluationApi(`/api/v1/evaluate/${collection}/${encodeURIComponent(id)}/ai-diagnosis`, {
+        method: "POST",
+        body: JSON.stringify(body || {}),
+    });
+}
 
 export function createEvaluation(request) {
     const { target_namespaces: targetNamespaces, ...rest } = request || {};

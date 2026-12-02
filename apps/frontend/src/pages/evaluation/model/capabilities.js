@@ -30,6 +30,7 @@ export function applyRecommendedWorkload(current, provider) {
 }
 
 export function benchmarkWorkloadMode(benchmark) {
+    if (benchmark?.dataset_source) return "dataset";
     if (benchmark?.shared_prefix) return "shared-prefix";
     if (benchmark?.matrix?.length) return "matrix";
     if (benchmark?.workload_yaml) return "yaml";
