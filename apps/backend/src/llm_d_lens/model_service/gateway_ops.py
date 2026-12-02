@@ -47,8 +47,17 @@ from llm_d_lens.db.dao.model_service_gateway_operation import GatewayOperationDa
 from llm_d_lens.db.dao.model_service_group import ModelServiceGroupDao
 from llm_d_lens.db.dao.model_service_member import ModelServiceMemberDao
 from llm_d_lens.infrastructure.kubernetes import (
+    BASELINE_CONTROL_PLANE_TOLERATIONS,
+    ClusterUnschedulableError,
     PortForwardError,
+    common_cluster_static_tolerations,
+    ensure_cluster_schedulable,
     ensure_port_forward,
+    extract_helm_upgrade_target,
+    merge_tolerations,
+    recover_pending_helm_release,
+    render_helm_pending_recovery_function,
+    render_node_schedulability_preflight_function,
     scoped_runner,
     stop_port_forward_for,
 )
@@ -221,6 +230,7 @@ _ALLOWED_APPLY_KINDS = frozenset(
         "EnvoyProxy",
         "ClientTrafficPolicy",
         "SecurityPolicy",
+        "AgentgatewayParameters",
         "AgentgatewayPolicy",
         "DestinationRule",
         "DaemonSet",
@@ -1122,6 +1132,68 @@ class GatewayOpsService:
     async def _kubectl(self, cluster_id: str, args: list[str], *, input: str | None = None, timeout: float = 60):  # noqa: A002
         return await self._run(cluster_id, ["kubectl", *args], input=input, timeout=timeout)
 
+    async def _cluster_static_tolerations(self, cluster_id: str) -> list[dict[str, Any]]:
+        """Best-effort inspect cluster nodes and return shared static non-condition tolerations."""
+        try:
+            result = await self._kubectl(cluster_id, ["get", "nodes", "-o", "json"], timeout=15)
+        except (FileNotFoundError, TimeoutError, OSError):
+            return []
+        if getattr(result, "returncode", 1) != 0:
+            return []
+        try:
+            payload = json.loads(getattr(result, "stdout", "") or "{}")
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return []
+        items = payload.get("items") if isinstance(payload, Mapping) else None
+        if not isinstance(items, list) or not items:
+            return []
+        return common_cluster_static_tolerations(items, include_control_plane_baseline=False)
+
+    @staticmethod
+    def _prepare_provider_helm_argv(
+        argv: list[str],
+        cluster_static_tolerations: Sequence[Mapping[str, Any]],
+    ) -> tuple[list[str], str | None]:
+        """Inject controller tolerations via a temp ``-f`` values file for ``aieg`` and ``agentgateway``."""
+        helm_target = extract_helm_upgrade_target(argv)
+        if helm_target is None:
+            return argv, None
+        release, _namespace = helm_target
+        if release not in {"aieg", "agentgateway"}:
+            return argv, None
+        controller_tolerations = merge_tolerations(
+            BASELINE_CONTROL_PLANE_TOLERATIONS,
+            cluster_static_tolerations,
+            strip_kubelet_conditions=True,
+        )
+        values_doc: dict[str, Any] = {"controller": {"tolerations": controller_tolerations}}
+        rewritten = list(argv)
+        if release == "agentgateway":
+            values_doc["inferenceExtension"] = {"enabled": True}
+            filtered: list[str] = []
+            idx = 0
+            while idx < len(rewritten):
+                if (
+                    rewritten[idx] == "--set"  # noqa: S105 - CLI flag, not a credential
+                    and idx + 1 < len(rewritten)
+                    and rewritten[idx + 1] == "inferenceExtension.enabled=true"
+                ):
+                    idx += 2
+                    continue
+                filtered.append(rewritten[idx])
+                idx += 1
+            rewritten = filtered
+        handle = tempfile.NamedTemporaryFile(  # noqa: SIM115 - kept for helm -f
+            mode="w", suffix=f"-{release}-values.yaml", delete=False, prefix="lens-"
+        )
+        values_path = handle.name
+        try:
+            yaml.safe_dump(values_doc, handle, sort_keys=False)
+        finally:
+            handle.close()
+        rewritten.extend(["-f", values_path])
+        return rewritten, values_path
+
     async def _apply_documents(self, cluster_id: str, documents: list[str]):
         """Apply YAML documents, retrying once after dropping stale discovery."""
         manifest = "---\n".join(documents)
@@ -1144,31 +1216,72 @@ class GatewayOpsService:
 
         Envoy Gateway stores it on the ``EnvoyProxy`` (``envoyService.type``); Istio
         stores it on the ``ConfigMap`` referenced by ``infrastructure.parametersRef``
-        (``data.service``). Lets the automatic NodePort fallback for clusters without
-        a LoadBalancer survive reconciles that do not repeat it.
+        (``data.service``); Agentgateway stores it on ``AgentgatewayParameters``
+        (``spec.service.spec.type``). Lets the automatic NodePort fallback for
+        clusters without a LoadBalancer survive reconciles that do not repeat it.
         """
+        if provider not in {"istio", "agentgateway", "envoy-ai-gateway"}:
+            return None
+        try:
+            safe_namespace = _validate_dns1123_label(namespace, "namespace")
+            safe_name = _validate_dns1123_subdomain(name, "name")
+        except GatewayValidationError:
+            return None
         try:
             ref = await self._kubectl(
                 cluster_id,
-                ["get", "gateway", name, "-n", namespace, "-o", "jsonpath={.spec.infrastructure.parametersRef.name}"],
+                [
+                    "get",
+                    "gateway",
+                    safe_name,
+                    "-n",
+                    safe_namespace,
+                    "-o",
+                    "jsonpath={.spec.infrastructure.parametersRef.name}",
+                ],
                 timeout=15,
             )
         except (FileNotFoundError, TimeoutError, OSError):
             return None
-        target = (ref.stdout or "").strip() if ref.returncode == 0 else ""
-        if not target:
+        raw_target = (ref.stdout or "").strip() if ref.returncode == 0 else ""
+        if not raw_target:
             return None
+        try:
+            target = _validate_dns1123_subdomain(raw_target, "parametersRef.name")
+        except GatewayValidationError:
+            return None
+        allowed_types = frozenset({"LoadBalancer", "NodePort", "ClusterIP"})
         if provider == "istio":
             try:
                 config = await self._kubectl(
                     cluster_id,
-                    ["get", "configmap", target, "-n", namespace, "-o", "jsonpath={.data.service}"],
+                    ["get", "configmap", target, "-n", safe_namespace, "-o", "jsonpath={.data.service}"],
                     timeout=15,
                 )
             except (FileNotFoundError, TimeoutError, OSError):
                 return None
             match = re.search(r"type:\s*([A-Za-z]+)", config.stdout or "") if config.returncode == 0 else None
-            return match.group(1) if match else None
+            service_type = match.group(1) if match else None
+            return service_type if service_type in allowed_types else None
+        if provider == "agentgateway":
+            try:
+                params = await self._kubectl(
+                    cluster_id,
+                    [
+                        "get",
+                        "agentgatewayparameters",
+                        target,
+                        "-n",
+                        safe_namespace,
+                        "-o",
+                        "jsonpath={.spec.service.spec.type}",
+                    ],
+                    timeout=15,
+                )
+            except (FileNotFoundError, TimeoutError, OSError):
+                return None
+            service_type = (params.stdout or "").strip() if params.returncode == 0 else ""
+            return service_type if service_type in allowed_types else None
         try:
             service = await self._kubectl(
                 cluster_id,
@@ -1177,7 +1290,7 @@ class GatewayOpsService:
                     "envoyproxy",
                     target,
                     "-n",
-                    namespace,
+                    safe_namespace,
                     "-o",
                     "jsonpath={.spec.provider.kubernetes.envoyService.type}",
                 ],
@@ -1185,7 +1298,8 @@ class GatewayOpsService:
             )
         except (FileNotFoundError, TimeoutError, OSError):
             return None
-        return (service.stdout or "").strip() or None if service.returncode == 0 else None
+        service_type = (service.stdout or "").strip() if service.returncode == 0 else ""
+        return service_type if service_type in allowed_types else None
 
     async def _gateway_address_unassigned(self, cluster_id: str, namespace: str, name: str) -> bool:
         """True when the Gateway is not Programmed specifically for lack of an address."""
@@ -2130,6 +2244,11 @@ class GatewayOpsService:
                 ),
             )
         authz_tls_insecure = authz_tls_insecure_enabled()
+        try:
+            await ensure_cluster_schedulable(runner=self._runner_factory(cluster_id), cluster_id=cluster_id)
+        except ClusterUnschedulableError as error:
+            return self._finish(operation, ok=False, message=error.report.summary)
+        cluster_static_tolerations = await self._cluster_static_tolerations(cluster_id)
         if install_prerequisites:
             # Apply the pinned Gateway API / Gateway API Inference Extension CRDs
             # before the provider, so their versions follow the stack profile.
@@ -2149,32 +2268,45 @@ class GatewayOpsService:
                 except Exception as error:  # noqa: BLE001 - report download failures
                     return self._finish(operation, ok=False, message=f"could not obtain istioctl {version}: {error}")
                 install_commands = [(istioctl, *command[1:]) for command in install_commands]
-            for argv in install_commands:
-                argv = list(argv)
-                await self._log(on_log, f"$ {' '.join(argv)}")
+            for raw_argv in install_commands:
+                base_argv = list(raw_argv)
+                helm_target = extract_helm_upgrade_target(base_argv)
+                argv, temp_values_path = self._prepare_provider_helm_argv(base_argv, cluster_static_tolerations)
                 try:
-                    result = await self._run(cluster_id, list(argv), timeout=900)
-                except (FileNotFoundError, TimeoutError, OSError) as error:
-                    return self._finish(operation, ok=False, message=f"{argv[0]} unavailable: {error}")
-                except Exception as error:  # noqa: BLE001 - runner-specific
-                    return self._finish(operation, ok=False, message=str(error))
-                if result.returncode != 0:
-                    if _should_handoff_on_forbidden(cluster_id, caps) and _is_forbidden_error(result):
-                        self._invalidate_capability_cache(cluster_id)
-                        return await self._finish_remediation_handoff(
-                            operation,
-                            cluster_id,
-                            mode="gateway_repair",
-                            message="Orchestration administrator gateway repair required",
-                            provider=provider,
-                            actor=actor,
+                    if helm_target is not None:
+                        await recover_pending_helm_release(
+                            self._runner_factory(cluster_id),
+                            helm_target[0],
+                            helm_target[1],
                         )
-                    return self._finish(
-                        operation,
-                        ok=False,
-                        message=(result.stderr or result.stdout or f"{argv[0]} install failed").strip(),
-                    )
-                await self._log(on_log, f"done: {spec.display_name}")
+                    await self._log(on_log, f"$ {' '.join(argv)}")
+                    try:
+                        result = await self._run(cluster_id, list(argv), timeout=900)
+                    except (FileNotFoundError, TimeoutError, OSError) as error:
+                        return self._finish(operation, ok=False, message=f"{argv[0]} unavailable: {error}")
+                    except Exception as error:  # noqa: BLE001 - runner-specific
+                        return self._finish(operation, ok=False, message=str(error))
+                    if result.returncode != 0:
+                        if _should_handoff_on_forbidden(cluster_id, caps) and _is_forbidden_error(result):
+                            self._invalidate_capability_cache(cluster_id)
+                            return await self._finish_remediation_handoff(
+                                operation,
+                                cluster_id,
+                                mode="gateway_repair",
+                                message="Orchestration administrator gateway repair required",
+                                provider=provider,
+                                actor=actor,
+                            )
+                        return self._finish(
+                            operation,
+                            ok=False,
+                            message=(result.stderr or result.stdout or f"{argv[0]} install failed").strip(),
+                        )
+                    await self._log(on_log, f"done: {spec.display_name}")
+                finally:
+                    if temp_values_path:
+                        with suppress(OSError):
+                            os.unlink(temp_values_path)
         service_type = (os.environ.get("LENS_GATEWAY_SERVICE_TYPE") or "").strip() or None
         if service_type is None:
             service_type = await self._existing_gateway_service_type(cluster_id, namespace, name, provider)
@@ -2203,6 +2335,7 @@ class GatewayOpsService:
                 provider=provider,
                 service_type=st,
                 service_port=service_port,
+                tolerations=cluster_static_tolerations or None,
                 authz_host=authz_host,
                 authz_port=authz_port,
                 authz_cluster_id=cluster_id,
@@ -2426,7 +2559,7 @@ class GatewayOpsService:
             policy_kinds = {
                 "istio": ",envoyfilter,destinationrule,authorizationpolicy",
                 "envoy-ai-gateway": ",envoyproxy,clienttrafficpolicy,securitypolicy",
-                "agentgateway": ",agentgatewaypolicy",
+                "agentgateway": ",agentgatewaypolicy,agentgatewayparameters",
                 "gke": "",
             }
             first = await self._kubectl(
@@ -2508,6 +2641,11 @@ class GatewayOpsService:
                 provider=provider,
                 actor=actor,
             )
+        try:
+            await ensure_cluster_schedulable(runner=self._runner_factory(cluster_id), cluster_id=cluster_id)
+        except ClusterUnschedulableError as error:
+            return self._finish(operation, ok=False, message=error.report.summary)
+        cluster_static_tolerations = await self._cluster_static_tolerations(cluster_id)
         chart_provider = provider if provider in ("istio", "gke") else "none"
         values_dict: dict[str, Any] = {
             "payloadProcessor": {"name": name},
@@ -2547,6 +2685,7 @@ class GatewayOpsService:
             argv += ["--version", version]
         argv += ["-f", values_path]
         try:
+            await recover_pending_helm_release(self._runner_factory(cluster_id), name, namespace)
             await self._log(on_log, f"$ {' '.join(argv)}")
             try:
                 result = await self._run(cluster_id, argv, timeout=900)
@@ -2585,10 +2724,16 @@ class GatewayOpsService:
             # stays in the Service endpoints, silently failing every gateway request.
             # TCP probes on the gRPC port let kubelet restart it and remove it from
             # the Service when it stops listening.
+            ipp_tolerations = merge_tolerations(
+                BASELINE_CONTROL_PLANE_TOLERATIONS,
+                cluster_static_tolerations,
+                strip_kubelet_conditions=True,
+            )
             probe_patch = {
                 "spec": {
                     "template": {
                         "spec": {
+                            "tolerations": ipp_tolerations,
                             "containers": [
                                 {
                                     "name": "payload-processor",
@@ -2605,7 +2750,7 @@ class GatewayOpsService:
                                         "failureThreshold": 3,
                                     },
                                 }
-                            ]
+                            ],
                         }
                     }
                 }
@@ -3797,6 +3942,10 @@ class GatewayOpsService:
             "trap on_err ERR",
             "trap on_exit EXIT",
             "",
+            *render_node_schedulability_preflight_function(),
+            "",
+            *render_helm_pending_recovery_function(),
+            "",
         ]
         if epp_targets:
             jsonpath_args = "'{.spec.template.spec.containers[*].args}'"
@@ -3910,6 +4059,10 @@ class GatewayOpsService:
         if epp_targets:
             lines.append("")
 
+        if apply_docs or ipp_release is not None:
+            lines.append("check_cluster_schedulability")
+            lines.append("")
+
         # 2. Apply Gateway / Route / ConfigMap / ReferenceGrant / InferenceModelRewrite manifests
         if apply_docs:
             rendered_yaml = _validate_multiline_yaml(
@@ -3944,6 +4097,7 @@ class GatewayOpsService:
             if ipp_release.get("version"):
                 helm_parts.extend(["--version", shlex.quote(ipp_release["version"])])
             helm_parts.extend(["-f", '"$TMP_DIR/ipp-values.yaml"'])
+            lines.append(f"recover_pending_helm_release {shlex.quote(ipp_release['name'])} {shlex.quote(gw_ns)}")
             lines.append(" ".join(helm_parts))
             if ipp_release.get("restart"):
                 lines.append(
@@ -3954,6 +4108,7 @@ class GatewayOpsService:
                     "spec": {
                         "template": {
                             "spec": {
+                                "tolerations": [dict(t) for t in BASELINE_CONTROL_PLANE_TOLERATIONS],
                                 "containers": [
                                     {
                                         "name": "payload-processor",
@@ -3970,7 +4125,7 @@ class GatewayOpsService:
                                             "failureThreshold": 3,
                                         },
                                     }
-                                ]
+                                ],
                             }
                         }
                     }
@@ -4071,6 +4226,7 @@ class GatewayOpsService:
                 provider=gw_provider,
                 service_type=service_type,
                 service_port=int(service_port) if service_port is not None else None,
+                tolerations=BASELINE_CONTROL_PLANE_TOLERATIONS if service_type else None,
                 authz_host=authz_host,
                 authz_port=authz_port,
                 authz_cluster_id=safe_cluster_id,

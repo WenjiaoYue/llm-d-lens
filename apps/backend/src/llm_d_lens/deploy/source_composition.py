@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import logging
 import math
@@ -13,9 +14,10 @@ import tarfile
 import tempfile
 import time
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from pathlib import Path, PurePosixPath
+from typing import Any
 
 import yaml
 
@@ -25,10 +27,19 @@ from llm_d_lens.deploy.data_plane import PLAINTEXT_EPP_VALUES_PATH
 from llm_d_lens.deploy.providers.hardware_profile import resolve_cluster_vllm_image
 from llm_d_lens.hardware.registry import all_profiles
 from llm_d_lens.hardware.resolver import resolve_by_device_class, resolve_by_resource
-from llm_d_lens.infrastructure.kubernetes import run_kubectl
+from llm_d_lens.infrastructure.kubernetes import (
+    CONTROL_PLANE_TAINT_KEYS,
+    common_cluster_static_tolerations,
+    evaluate_cluster_schedulability,
+    extract_node_conditions,
+    extract_node_taints,
+    is_kubelet_condition_taint,
+    merge_tolerations,
+    run_kubectl,
+)
 from llm_d_lens.infrastructure.storage.paths import storage_path
 
-from .guide_planning import GuideError
+from .guide_planning import GuideError, quantity_number
 from .guide_runtime import apply_runtime_overrides, configure_model_server, runtime_overrides
 from .guide_sources import require_internal_permission, validate_planning_session
 from .source_catalog import DEFINITION, authorized_inventory, checksum, command, documents, source_facts, source_file
@@ -1165,7 +1176,162 @@ def resource_references(parsed: list[dict]) -> list[dict]:
     return list(external.values())
 
 
-async def check_target(request, body: dict, parsed: list[dict]) -> dict:
+def _all_dra_claims_verified(
+    parsed: list[dict],
+    device_class_to_profile: Mapping[str, str],
+    dra_profiles: set[str],
+) -> bool:
+    """Return True when every DRA claim request across workload pods maps to a verified profile."""
+    for workload in workload_roles(parsed):
+        namespace = workload["document"].get("metadata", {}).get("namespace", "default")
+        pods = [workload["pod"]]
+        leader = workload["spec"].get("leaderWorkerTemplate", {}).get("leaderTemplate")
+        if leader:
+            pods.append(leader.get("spec", {}))
+        for pod in pods:
+            for claim in pod_claim_templates(parsed, pod, namespace):
+                for request in claim["spec"]["spec"]["devices"]["requests"]:
+                    dc_name = request["exactly"].get("deviceClassName", "")
+                    if device_class_to_profile.get(dc_name) not in dra_profiles:
+                        return False
+    return True
+
+
+def _composition_workload_pods(parsed: list[dict]) -> list[tuple[dict, dict]]:
+    """Return ``(document, pod_spec)`` pairs for all workload pod specs in ``parsed``."""
+    pods: list[tuple[dict, dict]] = []
+    for document in parsed:
+        if not isinstance(document, dict):
+            continue
+        kind = document.get("kind")
+        spec = document.get("spec")
+        if not isinstance(spec, dict):
+            continue
+        if kind in {"Deployment", "StatefulSet"}:
+            pod = (spec.get("template") or {}).get("spec")
+            if isinstance(pod, dict):
+                pods.append((document, pod))
+        elif kind == "LeaderWorkerSet":
+            template = spec.get("leaderWorkerTemplate")
+            if isinstance(template, dict):
+                for key in ("workerTemplate", "leaderTemplate"):
+                    pod = (template.get(key) or {}).get("spec")
+                    if isinstance(pod, dict):
+                        pods.append((document, pod))
+        elif kind == "DisaggregatedSet":
+            for role in spec.get("roles") or []:
+                if not isinstance(role, dict):
+                    continue
+                template = (role.get("spec") or {}).get("leaderWorkerTemplate")
+                if isinstance(template, dict):
+                    for key in ("workerTemplate", "leaderTemplate"):
+                        pod = (template.get(key) or {}).get("spec")
+                        if isinstance(pod, dict):
+                            pods.append((document, pod))
+    return pods
+
+
+def _prefer_non_control_plane_healthy_nodes(nodes: list[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    healthy: list[Mapping[str, Any]] = []
+    for node in nodes:
+        conds = extract_node_conditions(node)
+        if not conds["ready"] or conds["unschedulable"]:
+            continue
+        if any(conds[f] for f in ("diskPressure", "memoryPressure", "pidPressure", "networkUnavailable")):
+            continue
+        taints = extract_node_taints(node)
+        if any(is_kubelet_condition_taint(t["key"]) for t in taints):
+            continue
+        healthy.append(node)
+    non_cp = [
+        node
+        for node in healthy
+        if not any(
+            t["key"] in CONTROL_PLANE_TAINT_KEYS and t["effect"] in {"NoSchedule", "NoExecute"}
+            for t in extract_node_taints(node)
+        )
+    ]
+    return non_cp if non_cp else healthy
+
+
+def _apply_cluster_static_tolerations(parsed: list[dict], node_items: Sequence[Mapping[str, Any]]) -> None:
+    """Merge common static non-condition tolerations from matching healthy cluster nodes."""
+    if not node_items:
+        return
+    for document, pod in _composition_workload_pods(parsed):
+        candidates = [node for node in node_items if isinstance(node, Mapping)]
+        node_name = pod.get("nodeName")
+        if node_name:
+            candidates = [n for n in candidates if (n.get("metadata") or {}).get("name") == node_name]
+        node_selector = pod.get("nodeSelector")
+        if isinstance(node_selector, Mapping) and node_selector:
+            candidates = [
+                n
+                for n in candidates
+                if all(((n.get("metadata") or {}).get("labels") or {}).get(k) == v for k, v in node_selector.items())
+            ]
+
+        req_resources = {
+            str(key)
+            for container in [*(pod.get("containers") or []), *(pod.get("initContainers") or [])]
+            if isinstance(container, Mapping)
+            for group in ("limits", "requests")
+            for key, value in ((container.get("resources") or {}).get(group) or {}).items()
+            if resolve_by_resource(key) and quantity_number(value) > 0
+        }
+        if req_resources:
+            candidates = [
+                n
+                for n in candidates
+                if all(
+                    quantity_number(((n.get("status") or {}).get("allocatable") or {}).get(key)) > 0
+                    for key in req_resources
+                )
+            ]
+        elif pod.get("resourceClaims"):
+            namespace = (document.get("metadata") or {}).get("namespace", "default")
+            dra_profiles = {
+                profile.id: profile
+                for claim in pod_claim_templates(parsed, pod, namespace)
+                for req in ((claim.get("spec") or {}).get("spec") or {}).get("devices", {}).get("requests", [])
+                if (dc_name := (req.get("exactly") or {}).get("deviceClassName"))
+                and (profile := resolve_by_device_class(dc_name)) is not None
+            }
+            if dra_profiles:
+                labeled = [
+                    n
+                    for n in candidates
+                    if any(
+                        profile.node_label_selector
+                        and all(
+                            ((n.get("metadata") or {}).get("labels") or {}).get(k) == v
+                            for k, v in profile.node_label_selector.items()
+                        )
+                        for profile in dra_profiles.values()
+                    )
+                ]
+                if labeled:
+                    candidates = labeled
+
+        candidates = _prefer_non_control_plane_healthy_nodes(candidates)
+        auto_tolerations = common_cluster_static_tolerations(candidates, include_control_plane_baseline=False)
+        if not auto_tolerations:
+            continue
+        raw_existing = pod.get("tolerations")
+        existing = raw_existing if isinstance(raw_existing, list) else []
+        baseline_existing = merge_tolerations(existing)
+        merged = merge_tolerations(existing, auto_tolerations)
+        if len(merged) > len(baseline_existing):
+            pod["tolerations"] = merged
+
+
+async def check_target(
+    request,
+    body: dict,
+    parsed: list[dict],
+    *,
+    prefetched_nodes: Any | None = None,
+) -> dict:
     demand, warnings = accelerator_demand(parsed)
     intent = body.get("deploymentIntent") or {}
     budget = intent.get("maxDevices")
@@ -1186,6 +1352,7 @@ async def check_target(request, body: dict, parsed: list[dict]) -> dict:
         prometheus_inventory_nodes_and_pods,
     )
 
+    forbidden_device_classes: list[str] = []
     for ref in resource_references(parsed):
         args = ["get", ref["kind"], ref["name"]]
         if ref["namespace"] is not None:
@@ -1200,29 +1367,42 @@ async def check_target(request, body: dict, parsed: list[dict]) -> dict:
                 raise GuideError("Cluster kubeconfig is unauthorized (401).", 401)
             location = f" in {ref['namespace']}" if ref["namespace"] is not None else ""
             if is_forbidden_result(result):
-                warnings.append(f"Could not verify external {ref['kind']}/{ref['name']}{location} (403 Forbidden).")
+                if ref["kind"] == "DeviceClass" and ref["namespace"] is None:
+                    forbidden_device_classes.append(ref["name"])
+                else:
+                    warnings.append(f"Could not verify external {ref['kind']}/{ref['name']}{location} (403 Forbidden).")
                 continue
             raise GuideError(f"Required {ref['kind']}/{ref['name']} is unavailable{location}.")
     available = defaultdict(float)
-    nodes = await run_kubectl(["get", "nodes", "-o", "json"], timeout=20, cluster_id=session_id)
+    nodes = (
+        prefetched_nodes
+        if prefetched_nodes is not None
+        else await run_kubectl(["get", "nodes", "-o", "json"], timeout=20, cluster_id=session_id)
+    )
     pods = await run_kubectl(["get", "pods", "--all-namespaces", "-o", "json"], timeout=20, cluster_id=session_id)
     for response in (nodes, pods):
         if not response.ok and is_unauthorized_result(response):
             raise GuideError("Cluster kubeconfig is unauthorized (401).", 401)
     inventory_source = "kubernetes"
-    if not nodes.ok or not pods.ok:
-        if (not nodes.ok and is_forbidden_result(nodes)) or (not pods.ok and is_forbidden_result(pods)):
+    failing = [response for response in (nodes, pods) if not response.ok]
+    if failing:
+        if all(is_forbidden_result(response) for response in failing):
             try:
                 node_items, pod_items = await prometheus_inventory_nodes_and_pods(session.server_id)
-            except ClusterInventoryForbiddenError as error:
-                raise GuideError("Could not verify current cluster device availability.", 403) from error
-            inventory_source = "prometheus"
-            warnings.append("Node capacity derived from Prometheus metrics (cluster-wide Kubernetes read restricted).")
+                inventory_source = "prometheus"
+            except ClusterInventoryForbiddenError:
+                inventory_source = "unavailable"
+                node_items, pod_items = [], []
         else:
             raise GuideError("Could not verify current cluster device availability.", 502)
     else:
         node_items = json.loads(nodes.stdout).get("items", [])
         pod_items = json.loads(pods.stdout).get("items", [])
+    if inventory_source == "kubernetes" and node_items:
+        schedulability_report = evaluate_cluster_schedulability(node_items)
+        if not schedulability_report.has_schedulable_node:
+            raise GuideError(schedulability_report.summary)
+    unmodeled: list[str] = []
     constrained = any(
         workload["kind"] == "DisaggregatedSet"
         or workload["pod"].get("nodeSelector")
@@ -1233,12 +1413,34 @@ async def check_target(request, body: dict, parsed: list[dict]) -> dict:
     if constrained:
         from .placement_preflight import placement_preflight
 
-        placement = placement_preflight(parsed, node_items, pod_items, inventory_source=inventory_source)
+        placement = placement_preflight(
+            parsed,
+            node_items,
+            pod_items,
+            complete=inventory_source != "unavailable",
+            inventory_source=inventory_source,
+        )
         if placement["status"] == "fail":
             raise GuideError(
                 "Placement validation failed: " + "; ".join(item["message"] for item in placement["errors"])
             )
-        warnings.extend(placement["unmodeled"])
+        for item in placement.get("warnings") or []:
+            message = item.get("message") if isinstance(item, dict) else str(item)
+            if message:
+                warnings.append(str(message))
+        unmodeled.extend(placement.get("unmodeled") or [])
+    if inventory_source == "prometheus" and not any("prometheus" in note.lower() for note in unmodeled):
+        unmodeled.append("Node capacity derived from Prometheus metrics (cluster-wide Kubernetes read restricted).")
+    elif inventory_source == "unavailable":
+        warnings.append(
+            "Cluster-wide node and device availability could not be verified because Kubernetes node/pod "
+            "listing is restricted (403) and Prometheus metrics are unavailable; scheduling capacity will "
+            "be enforced by Kubernetes at deploy time."
+        )
+        unmodeled.append(
+            "Cluster-wide device availability unverified "
+            "(Kubernetes node/pod listing restricted and Prometheus unavailable)."
+        )
     for node in node_items:
         if node.get("spec", {}).get("unschedulable") or not any(
             condition.get("type") == "Ready" and condition.get("status") == "True"
@@ -1253,13 +1455,23 @@ async def check_target(request, body: dict, parsed: list[dict]) -> dict:
             for key, value in pod_demand(pod.get("spec", {})).items():
                 available[key] -= value
     dra_profiles = {key.removeprefix("dra:") for key in demand if key.startswith("dra:")}
-    if dra_profiles:
+    overview: dict | None = None
+    if (dra_profiles and inventory_source != "unavailable") or forbidden_device_classes:
         from llm_d_lens.cluster import registry
         from llm_d_lens.cluster.service import build_overview
 
-        overview = await build_overview(registry.require_cluster(session.server_id))
-        hardware = overview.get("hardware") or {}
-        detected = {item["id"] for item in hardware.get("accelerators", []) if item.get("gpuCount", 0) > 0}
+        if dra_profiles and inventory_source != "unavailable":
+            overview = await build_overview(registry.require_cluster(session.server_id))
+        else:
+            try:
+                overview = await build_overview(registry.require_cluster(session.server_id))
+            except Exception:
+                logger.warning("Failed to fetch cluster overview for DeviceClass verification", exc_info=True)
+                overview = None
+    hardware = (overview or {}).get("hardware") or {}
+    detected = {item["id"] for item in hardware.get("accelerators", []) if (item.get("gpuCount") or 0) > 0}
+    dra_verified = False
+    if dra_profiles and inventory_source != "unavailable":
         if len(dra_profiles) != 1 or detected != dra_profiles:
             raise GuideError("DRA availability requires an unambiguous matching cluster hardware profile.")
         profile_id = next(iter(dra_profiles))
@@ -1270,10 +1482,34 @@ async def check_target(request, body: dict, parsed: list[dict]) -> dict:
             value for key, value in demand.items() if (owner := resolve_by_resource(key)) and owner.id == profile_id
         )
         available[f"dra:{profile_id}"] = max(0, free - shared)
-    for key, count in demand.items():
-        if count > available[key]:
-            raise GuideError(f"{key}: requires {count:g}; only {max(0, available[key]):g} currently available.")
-    return {"demand": demand, "available": dict(available), "warnings": warnings, "level": "device-count"}
+        dra_verified = True
+    device_class_to_profile = (
+        {device_class: profile.id for profile in all_profiles() for device_class in profile.device_classes}
+        if dra_verified or forbidden_device_classes
+        else {}
+    )
+    if forbidden_device_classes:
+        for dc_name in forbidden_device_classes:
+            profile_id = device_class_to_profile.get(dc_name)
+            if profile_id and profile_id in detected:
+                continue
+            warnings.append(f"Could not verify external DeviceClass/{dc_name} (403 Forbidden).")
+    if dra_verified and _all_dra_claims_verified(parsed, device_class_to_profile, dra_profiles):
+        unmodeled = [item for item in unmodeled if item != "DRA allocation"]
+    elif dra_profiles:
+        unmodeled.append("DRA allocation")
+    unmodeled = list(dict.fromkeys(unmodeled))
+    if inventory_source != "unavailable":
+        for key, count in demand.items():
+            if count > available[key]:
+                raise GuideError(f"{key}: requires {count:g}; only {max(0, available[key]):g} currently available.")
+    return {
+        "demand": demand,
+        "available": None if inventory_source == "unavailable" else dict(available),
+        "warnings": warnings,
+        "unmodeled": unmodeled,
+        "level": "unverified" if inventory_source == "unavailable" else "device-count",
+    }
 
 
 async def render_router(catalog: dict, body: dict) -> list[dict]:
@@ -1628,6 +1864,23 @@ async def compose(request, body: dict, shared: dict | None = None) -> dict:
     lap("slice_layout")
     validate_engine_parameters(parsed)
     parsed = apply_reviewed_placement(parsed, body.get("runtimeConfiguration") or {}, body.get("_placement"))
+    prefetched_nodes_response: Any | None = None
+    prefetched_node_items: list[dict[str, Any]] | None = None
+    session_id = body.get("clusterSessionId")
+    if session_id:
+        try:
+            prefetched_nodes_response = await run_kubectl(
+                ["get", "nodes", "-o", "json"], timeout=20, cluster_id=session_id
+            )
+            if getattr(prefetched_nodes_response, "ok", False) and getattr(prefetched_nodes_response, "stdout", ""):
+                payload = json.loads(prefetched_nodes_response.stdout)
+                items = payload.get("items") if isinstance(payload, Mapping) else None
+                if isinstance(items, list):
+                    prefetched_node_items = [dict(item) for item in items if isinstance(item, Mapping)]
+        except Exception:
+            logger.debug("Best-effort node discovery skipped during compose", exc_info=True)
+    if prefetched_node_items:
+        _apply_cluster_static_tolerations(parsed, prefetched_node_items)
     base_checksum = checksum(dump(parsed))
     if "finalConfiguration" in body and body["finalConfiguration"] is not None:
         edited = body["finalConfiguration"]
@@ -1666,12 +1919,16 @@ async def compose(request, body: dict, shared: dict | None = None) -> dict:
             and state in {"configured", "mixed"}
         ):
             raise GuideError(f"{identifier}: final YAML does not match the explicit optimization selection.")
-    hardware = await check_target(request, body, parsed)
+    if "prefetched_nodes" in inspect.signature(check_target).parameters:
+        hardware = await check_target(request, body, parsed, prefetched_nodes=prefetched_nodes_response)
+    else:
+        hardware = await check_target(request, body, parsed)
     lap("resource_check")
     content = dump(parsed)
     validation = {
         "errors": [],
         "warnings": hardware["warnings"],
+        "unmodeled": list(hardware.get("unmodeled") or []),
         "level": "rendered",
         "clusterValidated": False,
         "hardware": hardware,

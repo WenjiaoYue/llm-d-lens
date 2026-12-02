@@ -454,15 +454,20 @@ def cluster_profile(
     runtime_classes=None,
     *,
     device_classes_verified: bool = True,
+    runtime_classes_verified: bool = True,
 ) -> dict:
     node_profiles, totals = [], {"cpu": 0, "memoryGiB": 0, "accelerators": {}}
     for node in nodes.get("items", []):
-        allocatable = node.get("status", {}).get("allocatable", {})
+        status = node.get("status") or {}
+        spec = node.get("spec") or {}
+        allocatable = status.get("allocatable", {})
         node_profiles.append(
             {
                 "name": node.get("metadata", {}).get("name"),
                 "labels": node.get("metadata", {}).get("labels", {}),
-                "taints": node.get("spec", {}).get("taints", []),
+                "taints": spec.get("taints", []),
+                "conditions": status.get("conditions", []),
+                "unschedulable": bool(spec.get("unschedulable", False)),
                 "allocatable": allocatable,
             }
         )
@@ -520,6 +525,7 @@ def cluster_profile(
             {"name": item.get("metadata", {}).get("name"), "handler": item.get("handler")}
             for item in (runtime_classes or {}).get("items", [])
         ],
+        "runtimeClassesVerified": runtime_classes_verified is not False,
         "resourceSlices": slices,
         "preflightPassed": True,
     }
@@ -551,7 +557,7 @@ async def discover_local_cluster(request, session_id=None):
         (nodes, nodes_forbidden),
         (classes, classes_forbidden),
         (slices, slices_forbidden),
-        (runtimes, _),
+        (runtimes, runtimes_forbidden),
     ) = await asyncio.gather(
         *[
             query(argv)
@@ -640,6 +646,7 @@ async def discover_local_cluster(request, session_id=None):
             slices,
             runtimes,
             device_classes_verified=not classes_forbidden,
+            runtime_classes_verified=not runtimes_forbidden,
         )
         if version and nodes
         else None

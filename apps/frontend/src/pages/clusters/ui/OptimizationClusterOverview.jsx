@@ -5,13 +5,14 @@ import { usePolling } from '../../../shared/lib/usePolling';
 import { useResourceList } from '../../../shared/lib/useResourceList';
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Activity, AlertCircle, Boxes, ChevronDown, ChevronUp, Cpu, Gpu, HardDrive, MemoryStick, MoreVertical, Network, Pencil, Plus, Rocket, Server, Trash2, Webcam } from 'lucide-react';
+import { Activity, AlertCircle, AlertTriangle, Boxes, ChevronDown, ChevronUp, Cpu, Gpu, HardDrive, MemoryStick, MoreVertical, Network, Pencil, Plus, Rocket, Server, Trash2, Webcam } from 'lucide-react';
 import { Badge, Button, EmptyState, Input, Label, Modal, Panel, SectionLabel, Select, Textarea, ModuleHeader, ModulePage } from '../../../shared/ui';
 import { HelpTooltip } from '../../../shared/ui/FormControls';
 import { FormError } from '../../../shared/ui/FormError';
 import { CreateClusterWizard } from './CreateClusterWizard';
 import { EditClusterModal } from './EditClusterModal';
 import { deleteCluster, parseDeleteCleanupHandoff } from './clusterPermissionBackend';
+import { clusterOverviewRequestKey, isClusterStatusLoading } from './clusterPlan';
 import { CleanupHandoffPanel } from './PermissionHandoffPanel';
 import { storePendingModelMarketCluster } from '../../model-market';
 import { PermissionGate, useAuth } from '../../auth';
@@ -19,8 +20,13 @@ import { VIEW_PERMISSIONS } from '../../auth/permissions';
 import {
     clusterHealthIsAbnormal,
     describeMonitoringNotice,
+    describeNodeSchedulingNotice,
     monitoringCardDisplay,
     monitoringMetricStatus,
+    nodeConditionTaints,
+    nodeHealthStatus,
+    nodePressureConditions,
+    nodeStaticBlockingTaints,
 } from './ClusterMonitoringStack/preflightPresentation';
 
 function request(path, options = {}) {
@@ -229,6 +235,8 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
     const [selectedId, setSelectedId] = useState('');
     const [overview, setOverview] = useState(null);
     const [overviewByCluster, setOverviewByCluster] = useState({});
+    const [overviewGeneration, setOverviewGeneration] = useState(0);
+    const [settledOverviewKey, setSettledOverviewKey] = useState('');
     const [expandedNodeName, setExpandedNodeName] = useState(null);
     const [error, setError] = useState('');
     const [showCreate, setShowCreate] = useState(false);
@@ -246,6 +254,8 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
     const [maintenanceConfirm, setMaintenanceConfirm] = useState(null);
 
     const preferredClusterId = useRef(initialClusterId || '');
+    const foregroundReloadTokenRef = useRef(0);
+    const previousSelectedIdRef = useRef('');
     const handledInitialAction = useRef(false);
     const handledEditAction = useRef(false);
     const fetchClusters = useCallback(async ({ signal }) => {
@@ -255,25 +265,48 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
     const selectAvailableCluster = useCallback((items) => {
         const preferredId = preferredClusterId.current;
         preferredClusterId.current = '';
+        const shouldReloadOverview = foregroundReloadTokenRef.current > 0;
+        foregroundReloadTokenRef.current = 0;
         const ready = items.filter((cluster) => cluster.ready);
         setSelectedId((current) => {
             if (current && ready.some((cluster) => cluster.id === current)) return current;
             if (preferredId && items.some((cluster) => cluster.id === preferredId)) return preferredId;
             return ready[0]?.id || '';
         });
+        if (shouldReloadOverview) {
+            setOverviewGeneration((current) => current + 1);
+        }
     }, []);
-    const { items: clusters, loading: clustersLoading, error: clusterListError, load: refreshClusters } = useResourceList(fetchClusters, {
+    const {
+        items: clusters,
+        loading: clustersLoading,
+        refreshing: clustersRefreshing,
+        error: clusterListError,
+        load: refreshClusters,
+    } = useResourceList(fetchClusters, {
         onLoaded: selectAvailableCluster,
         errorFallback: 'Failed to load clusters',
         retainOnError: true,
     });
     usePolling(() => refreshClusters({ quiet: true }));
 
+    const loadClusters = useCallback(async (preferredId = '') => {
+        preferredClusterId.current = preferredId;
+        const token = foregroundReloadTokenRef.current + 1;
+        foregroundReloadTokenRef.current = token;
+        try {
+            return await refreshClusters();
+        } finally {
+            if (foregroundReloadTokenRef.current === token) {
+                foregroundReloadTokenRef.current = 0;
+            }
+        }
+    }, [refreshClusters]);
+
     useEffect(() => {
         if (!initialClusterId) return;
-        preferredClusterId.current = initialClusterId;
-        refreshClusters();
-    }, [initialClusterId, refreshClusters]);
+        loadClusters(initialClusterId);
+    }, [initialClusterId, loadClusters]);
 
     useEffect(() => {
         if (initialAction !== 'create' || handledInitialAction.current || !can('cluster:cluster:create')) return;
@@ -289,30 +322,61 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
         setEditTarget(target);
     }, [clusters, initialAction, initialClusterId, can]);
 
-    const loadClusters = (preferredId = '') => {
-        preferredClusterId.current = preferredId;
-        return refreshClusters();
-    };
-
     useEffect(() => {
-        if (!selectedId) { setOverview(null); return undefined; }
+        if (!selectedId) {
+            previousSelectedIdRef.current = '';
+            setOverview(null);
+            setError('');
+            setSettledOverviewKey('');
+            return undefined;
+        }
+        const requestKey = clusterOverviewRequestKey(selectedId, overviewGeneration);
+        const controller = new AbortController();
         let cancelled = false;
+        let isInitialForeground = true;
+        let inFlight = false;
+
+        if (previousSelectedIdRef.current !== selectedId) {
+            previousSelectedIdRef.current = selectedId;
+            setOverview(null);
+        }
+        setError('');
+        setSettledOverviewKey('');
+
         const poll = async () => {
+            if (inFlight || cancelled) return;
+            inFlight = true;
+            const markSettled = isInitialForeground;
+            isInitialForeground = false;
             try {
-                const payload = await request(`/api/cluster/overview?clusterId=${encodeURIComponent(selectedId)}`);
-                if (!cancelled) {
+                const payload = await request(
+                    `/api/cluster/overview?clusterId=${encodeURIComponent(selectedId)}`,
+                    { signal: controller.signal },
+                );
+                if (!cancelled && !controller.signal.aborted) {
                     setOverview(payload);
                     setError('');
                     setOverviewByCluster((current) => ({ ...current, [selectedId]: payload }));
                 }
             } catch (nextError) {
-                if (!cancelled) setError(nextError.message);
+                if (!cancelled && !controller.signal.aborted && nextError?.name !== 'AbortError') {
+                    setError(nextError.message);
+                }
+            } finally {
+                inFlight = false;
+                if (markSettled && !cancelled && !controller.signal.aborted) {
+                    setSettledOverviewKey(requestKey);
+                }
             }
         };
         poll();
         const interval = window.setInterval(poll, 5000);
-        return () => { cancelled = true; window.clearInterval(interval); };
-    }, [selectedId]);
+        return () => {
+            cancelled = true;
+            controller.abort();
+            window.clearInterval(interval);
+        };
+    }, [selectedId, overviewGeneration]);
 
     // Every *other* registered cluster's overview is also polled (at a
     // slower cadence, since it's only needed for the sidebar's status dot,
@@ -479,11 +543,18 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
             setMaintenanceConfirm(null);
         }
     };
+    const healthySchedulableNodes = nodes.filter((node) => nodeHealthStatus(node) === 'ready').length;
+    const pressuredOrTaintedNodeCount = nodes.filter((node) => nodeHealthStatus(node) === 'degraded').length;
     const workersMetric = nodesTotal === 0
         ? { status: 'absent', label: 'No workers' }
-        : nodesReady === nodesTotal
-            ? { status: 'ready', label: 'Ready' }
-            : { status: 'degraded', label: 'Degraded' };
+        : healthySchedulableNodes === 0 && (pressuredOrTaintedNodeCount > 0 || nodes.some((node) => node.schedulingDisabled))
+            ? { status: 'failed', label: 'Unschedulable' }
+            : nodesReady < nodesTotal || pressuredOrTaintedNodeCount > 0
+                ? { status: 'degraded', label: 'Degraded' }
+                : { status: 'ready', label: 'Ready' };
+    const workersDetail = nodesTotal > 0 && healthySchedulableNodes < nodesTotal
+        ? `${healthySchedulableNodes}/${nodesTotal} schedulable`
+        : undefined;
     // Hardware totals from the backend (`hardware.cpuCores`, etc.) sum every
     // *registered* worker node's capacity, including ones currently
     // NotReady/offline -- i.e. the cluster's "planned" capacity. The
@@ -564,6 +635,7 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
         telemetrySource,
         prometheusReachable,
     });
+    const nodeSchedulingNotice = describeNodeSchedulingNotice(nodes);
 
     const hasClusterAbnormality = Boolean(clusterHealthIsAbnormal(overview));
 
@@ -583,8 +655,21 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
         return 'Ready';
     };
 
+    const clusterStatusLoading = isClusterStatusLoading({
+        clustersLoading,
+        clustersRefreshing,
+        selectedId,
+        overviewGeneration,
+        settledOverviewKey,
+    });
+
+    useEffect(() => {
+        if (clusterStatusLoading) setOpenActions(null);
+    }, [clusterStatusLoading]);
+
     return (
-        <ModulePage className="cluster-page">
+        <Fragment>
+        <ModulePage className="cluster-page" loading={clusterStatusLoading} loadingLabel="Loading cluster status…">
                 <ModuleHeader
                     icon={Network}
                     title="Clusters"
@@ -706,12 +791,12 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
                                                         }}
                                                         className="inline-flex items-center justify-center rounded-lg border border-slate-700/70 bg-slate-900/40 p-1.5 text-slate-300 hover:bg-slate-800/60 transition-colors"
                                                         aria-haspopup="menu"
-                                                        aria-expanded={openActions?.id === cluster.id}
+                                                        aria-expanded={!clusterStatusLoading && openActions?.id === cluster.id}
                                                         aria-label="Actions"
                                                     >
                                                         <MoreVertical size={15} />
                                                     </button>
-                                                    {openActions?.id === cluster.id && createPortal(
+                                                    {!clusterStatusLoading && openActions?.id === cluster.id && createPortal(
                                                         <>
                                                             <div className="fixed inset-0 z-[290]" onClick={() => setOpenActions(null)} />
                                                             <div
@@ -817,9 +902,39 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
                             </PermissionGate>
                         </div>
                     )}
+                    {nodeSchedulingNotice && (
+                        <div
+                            role={nodeSchedulingNotice.tone === 'danger' ? 'alert' : 'status'}
+                            className={cn(
+                                'flex items-start gap-2.5 rounded-2xl border px-5 py-4 text-sm',
+                                nodeSchedulingNotice.tone === 'danger'
+                                    ? 'border-red-500/35 bg-red-500/10 text-red-900 dark:text-red-200'
+                                    : 'border-amber-500/30 bg-amber-500/10 text-amber-900 dark:text-amber-200',
+                            )}
+                        >
+                            <AlertTriangle
+                                className={cn(
+                                    'mt-0.5 h-4 w-4 shrink-0',
+                                    nodeSchedulingNotice.tone === 'danger'
+                                        ? 'text-red-500 dark:text-red-400'
+                                        : 'text-amber-500 dark:text-amber-400',
+                                )}
+                                aria-hidden="true"
+                            />
+                            <div className="min-w-0 space-y-0.5">
+                                <p className="font-medium">{nodeSchedulingNotice.title}</p>
+                                <p className="text-xs opacity-90">{nodeSchedulingNotice.message}</p>
+                                {nodeSchedulingNotice.affectedNodes?.length > 0 && (
+                                    <p className="text-[11px] opacity-80">
+                                        Affected nodes: {nodeSchedulingNotice.affectedNodes.join('; ')}
+                                    </p>
+                                )}
+                            </div>
+                        </div>
+                    )}
                     <section className="flex flex-col gap-3">
                         <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
-                            <ClusterMetricCard icon={<Server size={13} />} title="Workers" value={nodesReady} unit={`/ ${nodesTotal}`} status={workersMetric} />
+                            <ClusterMetricCard icon={<Server size={13} />} title="Workers" value={nodesReady} unit={`/ ${nodesTotal}`} status={workersMetric} detail={workersDetail} />
                             <ClusterMetricCard icon={<Cpu size={13} />} title="CPU" value={cpuDisplay.value} unit={cpuDisplay.unit} status={cpuMetric} usagePercent={hardware.cpuUsagePercent} showUsageBar />
                             <ClusterMetricCard icon={<MemoryStick size={13} />} title="Memory" value={memoryDisplay.value} unit={memoryDisplay.unit} status={memoryMetric} usagePercent={hardware.memoryUsagePercent} showUsageBar />
                             <ClusterMetricCard icon={<Gpu size={13} />} title="Deployable GPU" value={gpuDisplay.value} unit={gpuDisplay.unit} status={gpuMetric} usagePercent={hardware.gpuUsagePercent} showUsageBar />
@@ -911,6 +1026,37 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
                                             const nodeGpus = getNodeGpus(node);
                                             const gpuCount = node.gpuCount || nodeGpus.length;
                                             const isMaintenance = Boolean(node.schedulingDisabled);
+                                            const pressureConditions = nodePressureConditions(node);
+                                            const conditionTaints = nodeConditionTaints(node);
+                                            const staticBlockingTaints = nodeStaticBlockingTaints(node);
+                                            const allTaints = Array.isArray(node.taints) && node.taints.length > 0
+                                                ? node.taints
+                                                : [...conditionTaints, ...staticBlockingTaints];
+                                            const formatTaint = (taint) => {
+                                                const kv = taint?.value ? `${taint.key}=${taint.value}` : String(taint?.key || '');
+                                                return taint?.effect ? `${kv}:${taint.effect}` : kv;
+                                            };
+                                            const fullTaintTooltip = allTaints.length > 0
+                                                ? `Taints: ${allTaints.map(formatTaint).join(', ')}`
+                                                : undefined;
+                                            const visibleBlockingTaints = [
+                                                ...conditionTaints.filter(
+                                                    (taint) =>
+                                                        (taint.effect === 'NoSchedule' || taint.effect === 'NoExecute')
+                                                        && !(isMaintenance && taint.key === 'node.kubernetes.io/unschedulable'),
+                                                ),
+                                                ...staticBlockingTaints,
+                                            ];
+                                            const healthStatus = nodeHealthStatus(node);
+                                            const healthLabel = healthStatus === 'failed'
+                                                ? 'Not ready'
+                                                : healthStatus === 'degraded'
+                                                    ? (pressureConditions.length > 0
+                                                        ? `Degraded (${pressureConditions.join(', ')})`
+                                                        : 'Degraded (condition taint)')
+                                                    : healthStatus === 'pending'
+                                                        ? 'Maintenance (cordoned)'
+                                                        : 'Ready';
                                             const gpuPanelId = `worker-gpus-${String(node.name || 'node').replace(/[^a-zA-Z0-9_-]/g, '_')}`;
                                             const toggleNodeExpanded = () => setExpandedNodeName((current) => (current === node.name ? null : node.name));
                                             const nodeFallbackModel = Object.values(node.gpuModelsByProfile || {})
@@ -939,7 +1085,7 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
                                                             )}
                                                         </td>
                                                         <td className="px-5 py-3">
-                                                            <div className="flex items-center gap-2">
+                                                            <div className="flex flex-wrap items-center gap-2">
                                                                 <button
                                                                     type="button"
                                                                     onClick={(event) => {
@@ -962,17 +1108,39 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
                                                                 <span
                                                                     className={cn(
                                                                         'h-1.5 w-1.5 shrink-0 rounded-full motion-safe:animate-pulse [animation-duration:2.4s]',
-                                                                        statusDotClass(node.ready ? 'ready' : 'failed'),
+                                                                        statusDotClass(healthStatus),
                                                                     )}
-                                                                    title={node.ready ? 'Ready' : 'Not ready'}
-                                                                    aria-label={node.ready ? 'Ready' : 'Not ready'}
+                                                                    title={healthLabel}
+                                                                    aria-label={healthLabel}
                                                                 />
                                                                 <span className="font-mono text-[15px] text-theme-text">{node.name}</span>
                                                                 {isMaintenance && (
-                                                                    <Badge tone="warning" size="xs" className="rounded-full">
+                                                                    <Badge tone="warning" size="xs" className="rounded-full" title={fullTaintTooltip}>
                                                                         Maintenance
                                                                     </Badge>
                                                                 )}
+                                                                {pressureConditions.map((condition) => (
+                                                                    <Badge
+                                                                        key={condition}
+                                                                        tone="danger"
+                                                                        size="xs"
+                                                                        className="rounded-full"
+                                                                        title={fullTaintTooltip || `${condition}=True`}
+                                                                    >
+                                                                        {condition}
+                                                                    </Badge>
+                                                                ))}
+                                                                {visibleBlockingTaints.map((taint, taintIdx) => (
+                                                                    <Badge
+                                                                        key={`${taint.key}-${taint.value}-${taint.effect}-${taintIdx}`}
+                                                                        tone="warning"
+                                                                        size="xs"
+                                                                        className="rounded-full"
+                                                                        title={fullTaintTooltip}
+                                                                    >
+                                                                        {formatTaint(taint)}
+                                                                    </Badge>
+                                                                ))}
                                                             </div>
                                                         </td>
                                                         <td className="px-5 py-3"><UtilizationBar capacity={`${formatCores(node.cpu)} cores`} value={node.cpuUsagePercent} /></td>
@@ -1211,6 +1379,7 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
                 </>}
                     </div>
                 </div>
+        </ModulePage>
 
         {showCreate && (
             <CreateClusterWizard
@@ -1297,6 +1466,6 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
                     </ul>
                 </div>
             </Modal>
-        </ModulePage>
+        </Fragment>
     );
 }

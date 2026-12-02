@@ -32,9 +32,13 @@ from llm_d_lens.cluster.settings import cluster_settings
 from llm_d_lens.hardware.registry import get_profile
 from llm_d_lens.infrastructure.hostos import current_host
 from llm_d_lens.infrastructure.kubernetes import (
+    KUBELET_PRESSURE_CONDITIONS,
     PortForwardError,
     ScopedCommandRunner,
     ensure_port_forward,
+    extract_node_conditions,
+    extract_node_taints,
+    is_kubelet_condition_taint,
     run_kubectl,
     scoped_runner,
 )
@@ -862,10 +866,47 @@ def _resolve_ksm_node(candidate: str, known_nodes: set[str] | None) -> str:
         return cleaned
     if cleaned in known_nodes:
         return cleaned
+    cleaned_lower = cleaned.lower()
+    ci_exact = [name for name in known_nodes if name.lower() == cleaned_lower]
+    if len(ci_exact) == 1:
+        return ci_exact[0]
+    if len(ci_exact) > 1:
+        return ""
     short = cleaned.split(".", 1)[0]
     matches = [name for name in known_nodes if name.split(".", 1)[0] == short]
     if len(matches) == 1:
         return matches[0]
+    if len(matches) > 1:
+        return ""
+    short_lower = short.lower()
+    ci_matches = [name for name in known_nodes if name.split(".", 1)[0].lower() == short_lower]
+    if len(ci_matches) == 1:
+        return ci_matches[0]
+    return ""
+
+
+def _resolve_node_from_label_keys(
+    labels: Mapping[str, Any],
+    candidate_keys: Sequence[str],
+    known_nodes: set[str] | None = None,
+) -> str:
+    """Resolve a node name from candidate label keys (exact keys first, then case-insensitive)."""
+    for key in candidate_keys:
+        raw = str(labels.get(key) or "").strip()
+        if raw:
+            resolved = _resolve_ksm_node(raw, known_nodes) if known_nodes else raw
+            if resolved:
+                return resolved
+    for key in candidate_keys:
+        key_lower = key.lower()
+        for label_key, label_val in labels.items():
+            if str(label_key).lower() != key_lower:
+                continue
+            raw = str(label_val or "").strip()
+            if raw:
+                resolved = _resolve_ksm_node(raw, known_nodes) if known_nodes else raw
+                if resolved:
+                    return resolved
     return ""
 
 
@@ -877,13 +918,9 @@ def _build_instance_to_node_map(
     for sample in samples:
         labels = sample.get("metric") or {}
         instance = str(labels.get("instance") or "")
-        raw_node = str(
-            labels.get("nodename") or labels.get("node") or labels.get("hostname") or labels.get("Hostname") or ""
-        )
-        if instance and raw_node:
-            resolved = _resolve_ksm_node(raw_node, known_nodes) if known_nodes else raw_node
-            if resolved:
-                mapping[instance] = resolved
+        resolved = _resolve_node_from_label_keys(labels, ("nodename", "node", "hostname", "Hostname"), known_nodes)
+        if instance and resolved:
+            mapping[instance] = resolved
     return mapping
 
 
@@ -898,12 +935,11 @@ def _resolve_node_from_exporter_labels(
     ip_to_node: Mapping[str, str] | None = None,
     known_nodes: set[str] | None = None,
 ) -> str:
-    for key in ("node", "kubernetes_node", "nodename", "hostname", "Hostname", "host"):
-        raw = str(labels.get(key) or "").strip()
-        if raw:
-            resolved = _resolve_ksm_node(raw, known_nodes) if known_nodes else raw
-            if resolved:
-                return resolved
+    resolved = _resolve_node_from_label_keys(
+        labels, ("node", "kubernetes_node", "nodename", "hostname", "Hostname", "host"), known_nodes
+    )
+    if resolved:
+        return resolved
     instance = str(labels.get("instance") or "").strip()
     if instance:
         if instance_to_node and instance in instance_to_node:
@@ -1170,12 +1206,9 @@ def _resolve_sample_node(
         if key not in candidate_keys:
             candidate_keys.append(key)
 
-    for key in candidate_keys:
-        raw = str(labels.get(key) or "").strip()
-        if raw:
-            resolved = _resolve_ksm_node(raw, known_nodes) if known_nodes else raw
-            if resolved:
-                return resolved
+    resolved = _resolve_node_from_label_keys(labels, candidate_keys, known_nodes)
+    if resolved:
+        return resolved
 
     if pci_to_node:
         pci_label = (telemetry.label_schema or {}).get("pci") if telemetry is not None else None
@@ -1579,12 +1612,66 @@ def synthesize_daemonsets_from_prometheus(
     ]
 
 
+_BLOCKING_TAINT_EFFECTS = frozenset({"NoSchedule", "NoExecute"})
+
+
+def _node_schedulability_fields(
+    *,
+    ready: bool,
+    scheduling_disabled: bool,
+    disk_pressure: bool = False,
+    memory_pressure: bool = False,
+    pid_pressure: bool = False,
+    network_unavailable: bool = False,
+    taints: Sequence[Mapping[str, Any]] = (),
+) -> dict[str, Any]:
+    """Build normalized pressure, taint, and schedulability fields for a NodeSummary."""
+    normalized_taints: list[dict[str, str]] = []
+    for item in taints:
+        key = str(item.get("key") or "").strip()
+        if not key:
+            continue
+        raw_value = item.get("value")
+        value = "" if raw_value is None else str(raw_value)
+        effect = str(item.get("effect") or "").strip()
+        normalized_taints.append({"key": key, "value": value, "effect": effect})
+
+    taint_keys = {t["key"] for t in normalized_taints}
+    disk_p = bool(disk_pressure or "node.kubernetes.io/disk-pressure" in taint_keys)
+    mem_p = bool(memory_pressure or "node.kubernetes.io/memory-pressure" in taint_keys)
+    pid_p = bool(pid_pressure or "node.kubernetes.io/pid-pressure" in taint_keys)
+    net_p = bool(network_unavailable or "node.kubernetes.io/network-unavailable" in taint_keys)
+    sched_disabled = bool(scheduling_disabled or "node.kubernetes.io/unschedulable" in taint_keys)
+
+    pressure_flags = (disk_p, mem_p, pid_p, net_p)
+    pressure_conditions = [
+        condition for condition, active in zip(KUBELET_PRESSURE_CONDITIONS, pressure_flags, strict=True) if active
+    ]
+    condition_taints = [dict(t) for t in normalized_taints if is_kubelet_condition_taint(t["key"])]
+    blocking_taints = [dict(t) for t in normalized_taints if t["effect"] in _BLOCKING_TAINT_EFFECTS]
+    schedulable = bool(ready and not sched_disabled and not pressure_conditions and not condition_taints)
+    return {
+        "ready": bool(ready),
+        "schedulingDisabled": sched_disabled,
+        "diskPressure": disk_p,
+        "memoryPressure": mem_p,
+        "pidPressure": pid_p,
+        "networkUnavailable": net_p,
+        "pressureConditions": pressure_conditions,
+        "taints": normalized_taints,
+        "conditionTaints": condition_taints,
+        "blockingTaints": blocking_taints,
+        "schedulable": schedulable,
+    }
+
+
 def synthesize_nodes_from_prometheus(
     *,
     kube_node_info: list[dict[str, Any]] = (),
     kube_node_role: list[dict[str, Any]] = (),
     kube_node_taint: list[dict[str, Any]] = (),
     kube_node_ready: list[dict[str, Any]] = (),
+    kube_node_pressure: Sequence[Mapping[str, Any]] = (),
     kube_node_unschedulable: list[dict[str, Any]] = (),
     kube_node_labels: list[dict[str, Any]] = (),
     kube_node_capacity: list[dict[str, Any]] = (),
@@ -1658,16 +1745,28 @@ def synthesize_nodes_from_prometheus(
             control_plane_roles.add(node)
 
     control_plane_tainted: set[str] = set()
+    taints_by_node: dict[str, list[dict[str, str]]] = {}
+    seen_taints_by_node: dict[str, set[tuple[str, str, str]]] = {}
     for sample in kube_node_taint:
+        # KSM exposes 0/1 gauge series; only value == 1.0 represents an active taint.
+        if _prometheus_sample_value(sample) != 1.0:
+            continue
         labels = sample.get("metric") or {}
         node = str(labels.get("node") or "").strip()
         key = str(labels.get("key") or "").strip()
+        if not node or not key:
+            continue
+        raw_value = labels.get("value")
+        value = "" if raw_value is None else str(raw_value)
         effect = str(labels.get("effect") or "").strip()
+        dedup_key = (key, value, effect)
+        seen_taints = seen_taints_by_node.setdefault(node, set())
+        if dedup_key not in seen_taints:
+            seen_taints.add(dedup_key)
+            taints_by_node.setdefault(node, []).append({"key": key, "value": value, "effect": effect})
         if (
-            node
-            and key in ("node-role.kubernetes.io/control-plane", "node-role.kubernetes.io/master")
+            key in ("node-role.kubernetes.io/control-plane", "node-role.kubernetes.io/master")
             and effect == "NoSchedule"
-            and _prometheus_sample_value(sample) == 1.0
         ):
             control_plane_tainted.add(node)
 
@@ -1678,6 +1777,20 @@ def synthesize_nodes_from_prometheus(
         val = _prometheus_sample_value(sample)
         if node and val is not None:
             ready_map[node] = val == 1.0
+
+    pressure_by_node: dict[str, set[str]] = {}
+    for sample in kube_node_pressure:
+        # KSM exposes 0/1 gauge series; only value == 1.0 represents an active pressure condition.
+        if _prometheus_sample_value(sample) != 1.0:
+            continue
+        labels = sample.get("metric") or {}
+        node = str(labels.get("node") or "").strip()
+        condition = str(labels.get("condition") or "").strip()
+        status = str(labels.get("status") or "").strip().lower()
+        if status and status != "true":
+            continue
+        if node and condition in KUBELET_PRESSURE_CONDITIONS:
+            pressure_by_node.setdefault(node, set()).add(condition)
 
     unschedulable_nodes: set[str] = set()
     for sample in kube_node_unschedulable:
@@ -1771,7 +1884,8 @@ def synthesize_nodes_from_prometheus(
     allocated_gpu_by_node: dict[str, int] = {}
     for sample in kube_pod_gpu_requests:
         labels = sample.get("metric") or {}
-        node = str(labels.get("node") or "").strip()
+        raw_node = str(labels.get("node") or "").strip()
+        node = _resolve_ksm_node(raw_node, all_node_names) if all_node_names else raw_node
         resource = str(labels.get("resource") or "").strip()
         val = _prometheus_sample_value(sample)
         if not node or not resource or val is None or val <= 0:
@@ -1892,13 +2006,22 @@ def synthesize_nodes_from_prometheus(
             "gpuByProfile": alloc_gpu_by_profile,
         }
 
+        node_pressures = pressure_by_node.get(node_name, set())
+        sched_fields = _node_schedulability_fields(
+            ready=ready_map.get(node_name, False),
+            scheduling_disabled=node_name in unschedulable_nodes,
+            disk_pressure="DiskPressure" in node_pressures,
+            memory_pressure="MemoryPressure" in node_pressures,
+            pid_pressure="PIDPressure" in node_pressures,
+            network_unavailable="NetworkUnavailable" in node_pressures,
+            taints=taints_by_node.get(node_name, ()),
+        )
         summary = {
             "name": node_name,
             "role": role_by_node[node_name],
             "version": node_meta[node_name]["version"],
             "osImage": node_meta[node_name]["osImage"],
-            "ready": ready_map.get(node_name, False),
-            "schedulingDisabled": node_name in unschedulable_nodes,
+            **sched_fields,
             "cpu": float(node_cap.get("cpu") or 0.0),
             "memoryBytes": int(node_cap.get("memory") or 0),
             "gpu": bool(ksm_label_profiles) or gpu_count > 0,
@@ -2012,8 +2135,12 @@ async def fetch_prometheus_node_inventory(
     static_queries: list[tuple[str, str]] = [
         ("kubeNodeInfo", "kube_node_info"),
         ("kubeNodeRole", "kube_node_role"),
-        ("kubeNodeTaint", 'kube_node_spec_taint{effect="NoSchedule"}'),
+        ("kubeNodeTaint", "kube_node_spec_taint"),
         ("kubeNodeReady", 'kube_node_status_condition{condition="Ready",status="true"}'),
+        (
+            "kubeNodePressure",
+            'kube_node_status_condition{condition=~"DiskPressure|MemoryPressure|PIDPressure|NetworkUnavailable",status="true"}',
+        ),
         ("kubeNodeUnschedulable", "kube_node_spec_unschedulable"),
         ("kubeNodeLabels", "kube_node_labels"),
         ("kubeNodeCapacity", "kube_node_status_capacity"),
@@ -2093,6 +2220,7 @@ async def fetch_prometheus_node_inventory(
         kube_node_role=static_results["kubeNodeRole"],
         kube_node_taint=static_results["kubeNodeTaint"],
         kube_node_ready=static_results["kubeNodeReady"],
+        kube_node_pressure=static_results["kubeNodePressure"],
         kube_node_unschedulable=static_results["kubeNodeUnschedulable"],
         kube_node_labels=static_results["kubeNodeLabels"],
         kube_node_capacity=static_results["kubeNodeCapacity"],
@@ -2765,15 +2893,24 @@ def _shared_gateway_cleanup_ops(
                     name=f"{gateway_name}-authz",
                 )
             )
-    elif provider == "agentgateway" and authz_host:
+    elif provider == "agentgateway":
         companions.append(
             _companion_op(
-                op_id="gateway.authz_policy",
-                title=f"Delete AgentgatewayPolicy {gateway_namespace}/{gateway_name}-authz",
-                kind="agentgatewaypolicy.agentgateway.dev",
-                name=f"{gateway_name}-authz",
+                op_id="gateway.agentgateway_params",
+                title=f"Delete AgentgatewayParameters {gateway_namespace}/{gateway_name}-params",
+                kind="agentgatewayparameters.agentgateway.dev",
+                name=f"{gateway_name}-params",
             )
         )
+        if authz_host:
+            companions.append(
+                _companion_op(
+                    op_id="gateway.authz_policy",
+                    title=f"Delete AgentgatewayPolicy {gateway_namespace}/{gateway_name}-authz",
+                    kind="agentgatewaypolicy.agentgateway.dev",
+                    name=f"{gateway_name}-authz",
+                )
+            )
     if authz_host:
         companions.extend(
             [
@@ -5840,16 +5977,25 @@ def _node_summary(
     # with NoSchedule, because workloads (incl. GPU jobs) still schedule on it.
     # This covers single-node/kind clusters where the control plane doubles as
     # the sole worker.
-    taints = (node.get("spec") or {}).get("taints") or []
+    taints = extract_node_taints(node)
     control_plane_no_schedule = any(
-        taint.get("key") in ("node-role.kubernetes.io/control-plane", "node-role.kubernetes.io/master")
-        and taint.get("effect") == "NoSchedule"
+        taint["key"] in ("node-role.kubernetes.io/control-plane", "node-role.kubernetes.io/master")
+        and taint["effect"] == "NoSchedule"
         for taint in taints
     )
     role = "control-plane" if (is_control_plane and control_plane_no_schedule) else "worker"
     status = node.get("status") or {}
     node_info = status.get("nodeInfo") or {}
-    conditions = status.get("conditions") or []
+    conds = extract_node_conditions(node)
+    sched_fields = _node_schedulability_fields(
+        ready=conds["ready"],
+        scheduling_disabled=conds["unschedulable"],
+        disk_pressure=conds["diskPressure"],
+        memory_pressure=conds["memoryPressure"],
+        pid_pressure=conds["pidPressure"],
+        network_unavailable=conds["networkUnavailable"],
+        taints=taints,
+    )
     capacity = status.get("capacity") or {}
     label_profiles = _node_label_profiles(labels)
     gpu_label = bool(label_profiles)
@@ -5878,13 +6024,10 @@ def _node_summary(
         "role": role,
         "version": str(node_info.get("kubeletVersion") or "unknown"),
         "osImage": str(node_info.get("osImage") or "unknown"),
-        "ready": any(
-            condition.get("type") == "Ready" and condition.get("status") == "True" for condition in conditions
-        ),
         # `spec.unschedulable` is the field `kubectl cordon`/`kubectl uncordon`
         # toggle; surfaced so the UI can show a "Maintenance" state distinct
         # from Ready/Not Ready.
-        "schedulingDisabled": bool((node.get("spec") or {}).get("unschedulable", False)),
+        **sched_fields,
         "cpu": _cpu_cores(capacity.get("cpu")),
         "memoryBytes": _memory_bytes(capacity.get("memory")),
         "gpu": gpu_label or gpu_count > 0,
