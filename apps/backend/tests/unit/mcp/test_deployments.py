@@ -1,5 +1,10 @@
 import pytest
 
+from llm_d_lens.deploy.placement_preflight import (
+    PREFLIGHT_UNMODELED_DISCLAIMER,
+    PREFLIGHT_UNMODELED_DRA,
+    PREFLIGHT_UNMODELED_VOLUME,
+)
 from llm_d_lens.mcp import deployment_refs
 from llm_d_lens.mcp.context import ToolContext
 from llm_d_lens.mcp.errors import ToolError
@@ -153,6 +158,309 @@ async def test_plan_reports_missing_capacity_as_warning(api, ctx):
     assert payload["resources"]["fits_now"] is False
 
 
+def rdma_plan(*, extra_constraint: str = "", extra_selector: str = "") -> dict:
+    """Guide plan fixture matching the real Intel XPU RDMA ResourceClaimTemplate shape."""
+    plan = load_plan()
+    constraint_block = f"      - matchAttribute: {extra_constraint}\n" if extra_constraint else ""
+    selector_block = (
+        f"          selectors:\n          - cel:\n              expression: '{extra_selector}'\n"
+        if extra_selector
+        else ""
+    )
+    replacement = (
+        "          deviceClassName: gpu.intel.com\n"
+        f"{selector_block}"
+        "        name: gpu\n"
+        "      - exactly:\n"
+        "          count: 1\n"
+        "          deviceClassName: dranet-rdma\n"
+        "          selectors:\n"
+        "          - cel:\n"
+        '              expression: device.attributes["dra.net"].rdma == true\n'
+        "        name: nic\n"
+        "      constraints:\n"
+        "      - matchAttribute: resource.kubernetes.io/pcieRoot\n"
+        f"{constraint_block}"
+    )
+    plan["plannedDeployment"]["content"] = plan["plannedDeployment"]["content"].replace(
+        "          deviceClassName: gpu.intel.com\n        name: intel\n", replacement
+    )
+    return plan
+
+
+def non_dra_plan() -> dict:
+    """Guide plan fixture without DRA ResourceClaimTemplate (e.g., extended nvidia.com/gpu)."""
+    plan = load_plan()
+    docs = [doc for doc in plan["plannedDeployment"]["content"].split("\n---\n") if "ResourceClaimTemplate" not in doc]
+    cleaned = "\n---\n".join(docs).replace(
+        "      resourceClaims:\n"
+        "      - name: intel-decode-claim\n"
+        "        resourceClaimTemplateName: optimized-baseline-xpu-vllm-intel-claim-template-decode\n",
+        "",
+    )
+    plan["plannedDeployment"]["content"] = cleaned
+    return plan
+
+
+@pytest.mark.asyncio
+async def test_plan_skips_whole_root_probe_for_non_rdma_workloads_and_checks_node_ceiling(api, ctx):
+    # 1. Default TP=1 non-RDMA manifest skips /placement/probe even on whole-root clusters (e.g., B60 gpusPerRoot=2)
+    plan_routes(api)
+    api.on(
+        "POST",
+        "/cluster/clusters/c1/placement/probe",
+        {
+            "fits": False,
+            "assignment": {},
+            "reasons": ["role decode requires tensorParallelSize divisible by 2 (gpusPerRoot)"],
+            "freeRoots": {"n1": 4},
+            "unusableNodes": [],
+        },
+    )
+    tp1, is_error = await call_tool(ctx, "deployment_plan", ARGS)
+    assert not is_error, tp1
+    assert tp1["resources"]["fits_now"] is True
+    assert "fit_reason" not in tp1["resources"]
+    assert "placement" not in tp1["resources"]
+    assert api.called("POST", "/cluster/clusters/c1/placement/probe") == []
+
+    # 2. Non-RDMA TP=4 within single-node max (8) skips whole-root probe and reports unverified fragmentation (None)
+    tp4, is_error = await call_tool(
+        ctx, "deployment_plan", {**ARGS, "configuration": {**FIELDS, "replicas": 1, "tensorParallelSize": 4}}
+    )
+    assert not is_error, tp4
+    assert tp4["resources"]["aggregate_capacity_fits"] is True
+    assert tp4["resources"]["fits_now"] is None
+    assert "fragmentation" in tp4["resources"]["fit_reason"]
+    assert api.called("POST", "/cluster/clusters/c1/placement/probe") == []
+
+    # 3. Any workload whose per-pod TP exceeds the largest ready, schedulable node (8) fails definitively (False)
+    tp16, is_error = await call_tool(
+        ctx, "deployment_plan", {**ARGS, "configuration": {**FIELDS, "replicas": 1, "tensorParallelSize": 16}}
+    )
+    assert not is_error, tp16
+    assert tp16["resources"]["aggregate_capacity_fits"] is True
+    assert tp16["resources"]["fits_now"] is False
+    assert "tensorParallelSize=16" in tp16["resources"]["fit_reason"]
+    assert any(w["code"] == "placement_does_not_fit" for w in tp16["validation"]["warnings"])
+
+
+@pytest.mark.asyncio
+async def test_plan_uses_placement_probe_for_node_level_fit_and_topology_guidance(api, ctx):
+    plan_routes(api)
+    api.on("POST", "/guide-planning/plan", rdma_plan())
+    api.on(
+        "POST",
+        "/cluster/clusters/c1/placement/probe",
+        {
+            "fits": False,
+            "assignment": {},
+            "reasons": ["role decode needs 2 whole PCIe roots on one node; max free on any node is 1"],
+            "freeRoots": {"n1": 1, "n2": 1},
+            "unusableNodes": [],
+        },
+    )
+    payload, is_error = await call_tool(
+        ctx,
+        "deployment_plan",
+        {**ARGS, "configuration": {**FIELDS, "replicas": 1, "tensorParallelSize": 4}},
+    )
+    assert not is_error, payload
+    assert payload["resources"]["gpus_total"] == 4 and payload["resources"]["accelerators_free"] == 26
+    assert payload["resources"]["fits_now"] is False
+    assert payload["resources"]["placement"]["fits"] is False
+    assert payload["resources"]["placement"]["free_roots"] == {"n1": 1, "n2": 1}
+    warning = next(w for w in payload["validation"]["warnings"] if w["code"] == "placement_does_not_fit")
+    assert "include=['nodes', 'topology']" in warning["message"]
+    assert "customPatches" in warning["message"]
+    assert "2 whole PCIe roots" in warning["message"]
+
+
+@pytest.mark.asyncio
+async def test_plan_unknown_constraints_guides_user_to_inspect_topology(api, ctx):
+    pd_routes(api)
+    payload, is_error = await call_tool(ctx, "deployment_plan", PD_ARGS)
+    assert not is_error, payload
+    assert payload["resources"]["fits_now"] is None
+    assert "DRA" in payload["resources"]["fit_reason"]
+    assert "include=['nodes', 'topology']" in payload["next"]
+    assert "placement_probe" in payload["next"]
+    assert "customPatches" in payload["next"]
+
+
+@pytest.mark.asyncio
+async def test_plan_fits_now_is_tri_state_across_probe_dra_constraints_and_preflight(api, ctx):
+    # 1. RDMA/pcieRoot manifest + probe 503 -> aggregate fits, fits_now is None with reason and warning
+    plan_routes(api)
+    api.on("POST", "/guide-planning/plan", rdma_plan())
+    api.on(
+        "POST",
+        "/cluster/clusters/c1/placement/probe",
+        LensApiError(503, {"detail": "cluster topology unreachable"}, "POST", "/cluster/clusters/c1/placement/probe"),
+    )
+    probe_err, is_error = await call_tool(
+        ctx, "deployment_plan", {**ARGS, "configuration": {**FIELDS, "replicas": 1, "tensorParallelSize": 2}}
+    )
+    assert not is_error, probe_err
+    assert probe_err["resources"]["aggregate_capacity_fits"] is True
+    assert probe_err["resources"]["fits_now"] is None
+    assert "503" in probe_err["resources"]["fit_reason"]
+    assert any(w["code"] == "placement_probe_unavailable" for w in probe_err["validation"]["warnings"])
+
+    # 2. RDMA/pcieRoot manifest (standard dra.net.rdma CEL + pcieRoot matchAttribute) + probe fits=True -> fits_now=True
+    api.on(
+        "POST",
+        "/cluster/clusters/c1/placement/probe",
+        {"fits": True, "assignment": {"decode": {"n1": 1}}, "reasons": [], "freeRoots": {"n1": 2}, "unusableNodes": []},
+    )
+    verified, is_error = await call_tool(
+        ctx, "deployment_plan", {**ARGS, "configuration": {**FIELDS, "replicas": 1, "tensorParallelSize": 2}}
+    )
+    assert not is_error, verified
+    assert verified["resources"]["fits_now"] is True
+    assert "fit_reason" not in verified["resources"]
+
+    # 3. RDMA manifest with extra unmodeled DRA constraint (e.g. same-NUMA) -> fits_now is None even if probe passes
+    api.on("POST", "/guide-planning/plan", rdma_plan(extra_constraint="resource.kubernetes.io/numaNode"))
+    numa_unverified, is_error = await call_tool(
+        ctx, "deployment_plan", {**ARGS, "configuration": {**FIELDS, "replicas": 1, "tensorParallelSize": 4}}
+    )
+    assert not is_error, numa_unverified
+    assert numa_unverified["resources"]["aggregate_capacity_fits"] is True
+    assert numa_unverified["resources"]["fits_now"] is None
+    assert "matchAttribute:resource.kubernetes.io/numaNode" in numa_unverified["resources"]["fit_reason"]
+
+    # 3b. Custom non-RDMA DRA CEL selector (e.g. productName) -> fits_now is None
+    api.on(
+        "POST",
+        "/guide-planning/plan",
+        rdma_plan(extra_selector='device.attributes["npu.rebellions.ai"].productName.startsWith("RBLN-CR")'),
+    )
+    cel_unverified, is_error = await call_tool(
+        ctx, "deployment_plan", {**ARGS, "configuration": {**FIELDS, "replicas": 1, "tensorParallelSize": 2}}
+    )
+    assert not is_error, cel_unverified
+    assert cel_unverified["resources"]["fits_now"] is None
+    assert "cel:" in cel_unverified["resources"]["fit_reason"]
+
+    # 4. Reviewed RDMA PD plan: real placement_preflight pass (disclaimer + DRA allocation + volume) -> fits_now=True!
+    passing_pd_plan = {
+        **PD_PLAN,
+        "preflight": {
+            "status": "pass",
+            "errors": [],
+            "warnings": [],
+            "unmodeled": [
+                PREFLIGHT_UNMODELED_DISCLAIMER,
+                PREFLIGHT_UNMODELED_DRA,
+                PREFLIGHT_UNMODELED_VOLUME,
+            ],
+        },
+    }
+    pd_routes(api, passing_pd_plan)
+    api.on("POST", "/guide-planning/plan", rdma_plan())
+    api.on(
+        "POST",
+        "/cluster/clusters/c1/placement/probe",
+        {"fits": True, "assignment": {"decode": {"n1": 1}}, "reasons": [], "freeRoots": {"n1": 2}, "unusableNodes": []},
+    )
+    pf_pass, is_error = await call_tool(
+        ctx,
+        "deployment_plan",
+        {**PD_ARGS, "configuration": {**FIELDS, "replicas": 1, "tensorParallelSize": 2}},
+    )
+    assert not is_error, pf_pass
+    assert pf_pass["resources"]["fits_now"] is True
+    assert "fit_reason" not in pf_pass["resources"]
+    assert "unmodeled constraints" not in pf_pass["next"]
+
+    # 4b. Reviewed non-DRA PD plan (e.g. nvidia.com/gpu TP=4): real preflight pass verifies per-node fit -> fits_now=True
+    nvidia_pd_plan = {
+        **PD_PLAN,
+        "preflight": {
+            "status": "pass",
+            "errors": [],
+            "warnings": [],
+            "unmodeled": [PREFLIGHT_UNMODELED_DISCLAIMER, PREFLIGHT_UNMODELED_VOLUME],
+        },
+    }
+    pd_routes(api, nvidia_pd_plan)
+    api.on("POST", "/guide-planning/plan", non_dra_plan())
+    pf_nvidia, is_error = await call_tool(
+        ctx,
+        "deployment_plan",
+        {**PD_ARGS, "configuration": {**FIELDS, "replicas": 1, "tensorParallelSize": 4}},
+    )
+    assert not is_error, pf_nvidia
+    assert pf_nvidia["resources"]["fits_now"] is True
+    assert "fit_reason" not in pf_nvidia["resources"]
+
+    # 4c. Reviewed PD plan: real unmodeled scheduling constraint (e.g. Pod affinity) downgrades pass to fits_now=None
+    affinity_pd_plan = {
+        **PD_PLAN,
+        "preflight": {
+            "status": "pass",
+            "errors": [],
+            "warnings": [],
+            "unmodeled": [PREFLIGHT_UNMODELED_DISCLAIMER, "Pod affinity and anti-affinity"],
+        },
+    }
+    pd_routes(api, affinity_pd_plan)
+    api.on("POST", "/guide-planning/plan", rdma_plan())
+    pf_affinity, is_error = await call_tool(
+        ctx,
+        "deployment_plan",
+        {**PD_ARGS, "configuration": {**FIELDS, "replicas": 1, "tensorParallelSize": 2}},
+    )
+    assert not is_error, pf_affinity
+    assert pf_affinity["resources"]["fits_now"] is None
+    assert "Pod affinity and anti-affinity" in pf_affinity["resources"]["fit_reason"]
+    assert "unmodeled constraints" in pf_affinity["next"]
+
+    # 5. Reviewed PD plan: preflight fail overrides probe fits=True to fits_now=False
+    failed = {**PD_PLAN, "preflight": {"status": "fail", "errors": [{"message": "no same-NUMA pair"}], "unmodeled": []}}
+    pd_routes(api, failed)
+    api.on("POST", "/guide-planning/plan", rdma_plan())
+    api.on(
+        "POST",
+        "/cluster/clusters/c1/placement/probe",
+        {"fits": True, "assignment": {"decode": {"n1": 1}}, "reasons": [], "freeRoots": {"n1": 2}, "unusableNodes": []},
+    )
+    pf_fail, is_error = await call_tool(ctx, "deployment_plan", PD_ARGS)
+    assert not is_error and pf_fail["status"] == "invalid"
+    assert pf_fail["resources"]["fits_now"] is False
+    assert "no same-NUMA pair" in pf_fail["resources"]["fit_reason"]
+
+    # 6. Reviewed PD plan: preflight unknown overrides probe fits=True to fits_now=None
+    pd_routes(api, PD_PLAN)
+    api.on("POST", "/guide-planning/plan", rdma_plan())
+    api.on(
+        "POST",
+        "/cluster/clusters/c1/placement/probe",
+        {"fits": True, "assignment": {"decode": {"n1": 1}}, "reasons": [], "freeRoots": {"n1": 2}, "unusableNodes": []},
+    )
+    pf_unknown, is_error = await call_tool(ctx, "deployment_plan", PD_ARGS)
+    assert not is_error, pf_unknown
+    assert pf_unknown["resources"]["fits_now"] is None
+    assert "DRA" in pf_unknown["resources"]["fit_reason"]
+
+    # 7. Reviewed RDMA PD plan: preflight unknown does NOT weaken a definitive probe fits=False
+    api.on(
+        "POST",
+        "/cluster/clusters/c1/placement/probe",
+        {
+            "fits": False,
+            "assignment": {},
+            "reasons": ["insufficient free roots"],
+            "freeRoots": {"n1": 0},
+            "unusableNodes": [],
+        },
+    )
+    pf_still_false, is_error = await call_tool(ctx, "deployment_plan", PD_ARGS)
+    assert not is_error, pf_still_false
+    assert pf_still_false["resources"]["fits_now"] is False
+
+
 @pytest.mark.asyncio
 async def test_plan_rejects_unsupported_accelerator_as_invalid_status(api, ctx):
     plan_routes(api)
@@ -219,6 +527,53 @@ async def test_plan_needs_the_model_in_a_model_cache_volume_and_records_it(api, 
     error = payload["validation"]["errors"][0]
     assert error["code"] == "model_not_cached" and "model_cache_create" in error["hint"]
     assert "modelPath" in error["hint"]
+
+
+@pytest.mark.asyncio
+async def test_plan_volume_rejection_marks_which_choices_already_cache_the_model(api, ctx):
+    plan_routes(api)
+    api.on(
+        "GET",
+        "/storage/volumes",
+        {
+            "items": [
+                {"id": "storage-workspace", "name": "ws", "status": "ready", "purposes": ["workspace"]},
+                {"id": "storage-empty", "name": "empty", "status": "ready", "purposes": ["model-cache"]},
+                {"id": "storage-cached", "name": "cached", "status": "ready", "purposes": ["model-cache"]},
+            ]
+        },
+    )
+    api.on(
+        "GET",
+        "/model-cache/entries",
+        {
+            "items": [
+                {
+                    "source": {"huggingface": {"repoId": "Qwen/Qwen3-0.6B"}},
+                    "status": "ready",
+                    "storageVolumeId": "storage-cached",
+                }
+            ]
+        },
+    )
+
+    wrong_purpose, is_error = await call_tool(
+        ctx, "deployment_plan", {**ARGS, "model_cache_volume_id": "storage-workspace"}
+    )
+    assert is_error, wrong_purpose
+    err = wrong_purpose["error"]
+    assert err["code"] == "invalid_argument"
+    assert [(c["volume_id"], c["model_cached"]) for c in err["choices"]] == [
+        ("storage-cached", True),
+        ("storage-empty", False),
+    ]
+    assert "model_cached=true" in err["hint"]
+
+    uncached, is_error = await call_tool(ctx, "deployment_plan", {**ARGS, "model_cache_volume_id": "storage-empty"})
+    assert not is_error and uncached["status"] == "invalid"
+    err2 = uncached["validation"]["errors"][0]
+    assert err2["code"] == "model_not_cached"
+    assert err2["choices"] == ["storage-cached"]
 
 
 @pytest.mark.asyncio
@@ -408,6 +763,139 @@ async def test_a_plan_id_is_refused_for_a_single_server_deployment(api, ctx):
     assert api.called("POST", "/deployments/runs") == []
 
 
+@pytest.mark.asyncio
+async def test_create_from_reviewed_plan_id_without_repeating_configuration_returns_namespace(api, ctx):
+    plan_routes(api)
+    api.on(
+        "GET",
+        "/deployments/plans/plan-1",
+        {
+            "id": "plan-1",
+            "digest": "sha256:abc",
+            "clusterId": "c1",
+            "status": "prepared",
+            "cases": [{"namespace": "llmd-pd-demo", "deploymentName": "pd-demo"}],
+            "preflight": {"status": "pass", "errors": [], "warnings": [], "unmodeled": []},
+        },
+    )
+    api.on("POST", "/deployments/runs", {"id": "run-pd", "status": "queued", "cases": []})
+
+    created, is_error = await call_tool(
+        ctx,
+        "deployment_create",
+        {"plan_id": "plan-1", "plan_digest": "sha256:abc", "acknowledge_unknown": True},
+    )
+    assert not is_error, created
+    assert created["deployment_id"] == "run-pd"
+    assert created["name"] == "pd-demo"
+    assert created["namespace"] == "llmd-pd-demo"
+    assert api.called("POST", "/guide-planning/plan") == []
+    assert api.called("POST", "/configurations/render") == []
+    (body,) = api.called("POST", "/deployments/runs")
+    assert body["configurations"] == []
+    assert body["prepared_plan_id"] == "plan-1"
+    assert body["expected_plan_digest"] == "sha256:abc"
+    assert body["acknowledge_unknown"] is True
+
+    missing_digest, is_error = await call_tool(ctx, "deployment_create", {"plan_id": "plan-1"})
+    assert is_error and missing_digest["error"]["field"] == "plan_digest"
+
+
+@pytest.mark.asyncio
+async def test_create_returns_namespace_when_run_response_includes_it(api, ctx):
+    plan_routes(api)
+    api.on(
+        "POST",
+        "/deployments/runs",
+        {
+            "id": "run-ns",
+            "status": "queued",
+            "provenance": {"target_namespace": "llmd-demo-ns"},
+            "cases": [],
+        },
+    )
+    created, is_error = await call_tool(ctx, "deployment_create", ARGS)
+    assert not is_error, created
+    assert created["namespace"] == "llmd-demo-ns"
+
+
+@pytest.mark.asyncio
+async def test_create_from_reviewed_plan_id_rejects_multi_case_plans(api, ctx):
+    plan_routes(api)
+    api.on(
+        "GET",
+        "/deployments/plans/plan-multi",
+        {
+            "id": "plan-multi",
+            "digest": "sha256:multi",
+            "clusterId": "c1",
+            "status": "prepared",
+            "cases": [
+                {"namespace": "llmd-case-1", "deploymentName": "case-1"},
+                {"namespace": "llmd-case-2", "deploymentName": "case-2"},
+            ],
+            "preflight": {"status": "pass", "errors": [], "warnings": [], "unmodeled": []},
+        },
+    )
+    payload, is_error = await call_tool(
+        ctx, "deployment_create", {"plan_id": "plan-multi", "plan_digest": "sha256:multi"}
+    )
+    assert is_error and payload["error"]["code"] == "invalid_argument"
+    assert payload["error"]["field"] == "plan_id"
+    assert api.called("POST", "/deployments/runs") == []
+
+
+@pytest.mark.asyncio
+async def test_create_rejects_queued_duplicate_run_and_maps_backend_409_race(api, ctx):
+    plan_routes(api)
+    api.on(
+        "GET",
+        "/deployments/runs",
+        [
+            {
+                "id": "run-queued-1",
+                "status": "queued",
+                "provenance": {"cluster_server_id": "c1", "deployment_name": "demo"},
+                "cases": [
+                    {
+                        "status": "queued",
+                        "execution_id": None,
+                        "create_request": {"provenance": {"deployment_name": "demo"}},
+                    }
+                ],
+            }
+        ],
+    )
+    queued_dup, is_error = await call_tool(ctx, "deployment_create", {**ARGS, "deployment_name": "demo"})
+    assert is_error and queued_dup["error"]["code"] == "conflict_state"
+    assert queued_dup["error"]["existing_deployment_id"] == "run-queued-1"
+    assert queued_dup["error"]["existing_status"] == "queued"
+    assert api.called("POST", "/deployments/runs") == []
+
+    # Simulate a concurrent race where pre-check passes but POST /deployments/runs returns 409
+    api.on("GET", "/deployments/runs", [])
+    api.on(
+        "POST",
+        "/deployments/runs",
+        LensApiError(
+            409,
+            {
+                "detail": "An active deployment named 'demo' already exists on cluster c1.",
+                "code": "duplicate_deployment_name",
+                "existing_deployment_id": "run-raced",
+                "existing_status": "queued",
+            },
+            "POST",
+            "/deployments/runs",
+        ),
+    )
+    raced, is_error = await call_tool(ctx, "deployment_create", {**ARGS, "deployment_name": "demo"})
+    assert is_error and raced["error"]["code"] == "conflict_state"
+    assert raced["error"]["field"] == "deployment_name"
+    assert raced["error"]["existing_deployment_id"] == "run-raced"
+    assert raced["error"]["existing_status"] == "queued"
+
+
 # create --------------------------------------------------------------------------------------------------------
 
 
@@ -500,6 +988,67 @@ async def test_create_with_an_uncertain_outcome_points_the_agent_to_the_listing(
 
 
 @pytest.mark.asyncio
+async def test_create_rejects_duplicate_active_deployment_name_and_allows_terminal_reuse(api, ctx):
+    plan_routes(api)
+    api.on("POST", "/deployments/runs", {"id": "run-new"})
+    api.on(
+        "GET",
+        "/deployments/executions",
+        {
+            "items": [
+                {
+                    "execution_id": "exec-live",
+                    "run_id": "run-live",
+                    "display_name": "qwen-bench",
+                    "status": "deploying",
+                    "cluster_id": "c1",
+                    "ownership": "self",
+                }
+            ]
+        },
+    )
+
+    plan, is_error = await call_tool(ctx, "deployment_plan", {**ARGS, "deployment_name": "qwen-bench"})
+    assert not is_error, plan
+    assert plan["status"] == "valid_with_warnings"
+    assert any(w["code"] == "duplicate_deployment_name" for w in plan["validation"]["warnings"])
+
+    blocked, is_error = await call_tool(ctx, "deployment_create", {**ARGS, "deployment_name": "qwen-bench"})
+    assert is_error and blocked["error"]["code"] == "conflict_state"
+    assert blocked["error"]["field"] == "deployment_name"
+    assert blocked["error"]["existing_deployment_id"] == "run-live"
+    assert blocked["error"]["existing_status"] == "starting"
+    assert api.called("POST", "/deployments/runs") == []
+
+    api.on(
+        "GET",
+        "/deployments/executions",
+        {
+            "items": [
+                {
+                    "execution_id": "exec-stopped",
+                    "run_id": "run-stopped",
+                    "display_name": "qwen-bench",
+                    "status": "stopped",
+                    "cluster_id": "c1",
+                    "ownership": "self",
+                },
+                {
+                    "execution_id": "exec-failed",
+                    "run_id": "run-failed",
+                    "display_name": "qwen-bench",
+                    "status": "failed",
+                    "cluster_id": "c1",
+                    "ownership": "self",
+                },
+            ]
+        },
+    )
+    created, is_error = await call_tool(ctx, "deployment_create", {**ARGS, "deployment_name": "qwen-bench"})
+    assert not is_error and created["deployment_id"] == "run-new", created
+
+
+@pytest.mark.asyncio
 async def test_create_from_a_deployment_copies_its_configuration_under_a_fresh_name(api, ctx):
     plan_routes(api)
     configuration = {"type": "baseline", "content": {"customParameters": [{"name": "advanced"}]}, "provenance": {}}
@@ -573,7 +1122,62 @@ async def test_get_deployment_reports_roles_endpoint_and_spec(api, ctx):
     assert got["roles"]["decode"] == {"ready": 1, "total": 2, "desired": 2}
     assert "router" in got["roles"] and len(got["roles"]) == 2  # the harness pod is not part of the deployment
     assert got["spec"]["model"] == "Qwen/Qwen3-0.6B" and got["endpoint"] == "http://gw" and got["observed_at"]
+    assert "pods" not in got
     assert "expires_at" not in got
+
+
+@pytest.mark.asyncio
+async def test_get_deployment_include_pods_exposes_node_and_state_without_extra_calls(api, ctx):
+    lens_state(
+        api,
+        status="deploying",
+        replicas=2,
+        pods=[
+            {**pod("p1", "prefill", ready=True, phase="Running", restarts=0), "node_name": "smc-18"},
+            {
+                **pod("d1", "decode", ready=False, phase="Pending", restarts=1, reason="Unschedulable"),
+                "node_name": None,
+            },
+            pod("harness", None),
+        ],
+    )
+    got, is_error = await call_tool(ctx, "deployment_get", {"deployment_id": "run-1", "include": ["pods"]})
+    assert not is_error, got
+    assert got["pods"] == [
+        {
+            "name": "p1",
+            "role": "prefill",
+            "phase": "Running",
+            "ready": True,
+            "restarts": 0,
+            "reason": None,
+            "node": "smc-18",
+        },
+        {
+            "name": "d1",
+            "role": "decode",
+            "phase": "Pending",
+            "ready": False,
+            "restarts": 1,
+            "reason": "Unschedulable",
+            "node": None,
+        },
+    ]
+    assert "pods_error" not in got
+
+
+@pytest.mark.asyncio
+async def test_get_deployment_include_pods_surfaces_backend_pod_listing_error(api, ctx):
+    lens_state(api, status="deploying", replicas=1, pods=[])
+    api.on(
+        "GET",
+        f"/deployments/executions/{EXEC}/pods",
+        {"execution_id": EXEC, "namespace": "ns-1", "pods": [], "error": "RBAC denied listing pods"},
+    )
+    got, is_error = await call_tool(ctx, "deployment_get", {"deployment_id": "run-1", "include": ["pods"]})
+    assert not is_error, got
+    assert got["pods"] == []
+    assert got["pods_error"] == "RBAC denied listing pods"
 
 
 @pytest.mark.asyncio

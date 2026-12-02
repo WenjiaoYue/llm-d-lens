@@ -7,7 +7,18 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..context import ToolContext
-from ..deploy_create import Prepared, freeze_plan, launch, prepare
+from ..deploy_create import (
+    Prepared,
+    duplicate_name_rejection,
+    ensure_unique_active_name,
+    find_active_deployment_by_name,
+    freeze_plan,
+    launch,
+    launch_plan,
+    preflight_blocking_unknowns,
+    prepare,
+    run_namespace,
+)
 from ..deploy_kind import delete_deployment, get_deployment, list_deployments
 from ..deployment_refs import require_owned, resolve
 from ..errors import ToolError
@@ -76,6 +87,22 @@ class DeploymentIdArgs(BaseModel):
 
 def _describe(prepared: Prepared) -> dict[str, Any]:
     status = "valid_with_warnings" if prepared.warnings else "valid"
+    fits_now, fit_reason = prepared.fit_assessment
+    resources: dict[str, Any] = {
+        "gpus_total": prepared.gpus,
+        "accelerators_free": prepared.free_gpus,
+        "aggregate_capacity_fits": prepared.aggregate_capacity_fits,
+        "fits_now": fits_now,
+    }
+    if fit_reason:
+        resources["fit_reason"] = fit_reason
+    if isinstance(prepared.placement, dict):
+        resources["placement"] = {
+            "fits": prepared.placement["fits"],
+            "assignment": prepared.placement.get("assignment") or {},
+            "reasons": prepared.placement.get("reasons") or [],
+            "free_roots": prepared.placement.get("freeRoots") or {},
+        }
     return {
         "status": status,
         "digest": prepared.digest,
@@ -83,13 +110,7 @@ def _describe(prepared: Prepared) -> dict[str, Any]:
         "resolved_configuration": prepared.resolved,
         "source": prepared.source,
         "applied_custom_patches": prepared.applied_patches,
-        "resources": {
-            "gpus_total": prepared.gpus,
-            "accelerators_free": prepared.free_gpus,
-            "fits_now": None
-            if prepared.gpus is None or prepared.free_gpus is None
-            else prepared.gpus <= prepared.free_gpus,
-        },
+        "resources": resources,
         "validation": {"errors": [], "warnings": prepared.warnings},
         "not_checked": NOT_CHECKED,
     }
@@ -125,6 +146,19 @@ async def plan_deployment(ctx: ToolContext, args: PlanDeploymentArgs) -> dict[st
         prepared = await _prepare(ctx, args)
     except ToolError as error:
         return invalid_plan(error, "Fix the error and call deployment_plan again.")
+    if args.deployment_name:
+        existing = await find_active_deployment_by_name(ctx, prepared.cluster_id, prepared.name)
+        if existing is not None:
+            prepared.warnings.append(
+                {
+                    "code": "duplicate_deployment_name",
+                    "message": (
+                        f"An active deployment named '{prepared.name}' already exists on cluster "
+                        f"{prepared.cluster_id} (deployment_id={existing['id']}, status={existing.get('status')}). "
+                        "Stop or delete it, or choose a different deployment_name before creating."
+                    ),
+                }
+            )
     result = _describe(prepared)
     next_step = "Call deployment_create with the same input and expected_digest=digest."
     if prepared.needs_review:
@@ -135,24 +169,135 @@ async def plan_deployment(ctx: ToolContext, args: PlanDeploymentArgs) -> dict[st
                 raise
             return invalid_plan(ToolError("plan_invalid", error.message()), "Fix the error and plan again.")
         result["review"] = review
-        if review["preflight"]["status"] == "fail":
-            result["status"] = "invalid"
-            result["validation"]["errors"] = review["preflight"]["errors"]
-            next_step = "Preflight failed on the cluster as it is now; fix that and call deployment_plan again."
+        preflight = review["preflight"]
+        fits_now, fit_reason = prepared.evaluate_fit(preflight=preflight)
+        result["resources"]["fits_now"] = fits_now
+        if fit_reason:
+            result["resources"]["fit_reason"] = fit_reason
         else:
+            result["resources"].pop("fit_reason", None)
+        if preflight["status"] == "fail":
+            result["status"] = "invalid"
+            result["validation"]["errors"] = preflight["errors"]
             next_step = (
-                f"{DEPLOYMENT_REVIEW} Then call deployment_create with the same input, deployment_name="
-                f"'{prepared.name}', expected_digest=digest, plan_id and plan_digest from review."
+                "Preflight failed on the cluster as it is now; inspect per-node layout with "
+                f"cluster_get(cluster_id='{prepared.cluster_id}', include=['nodes', 'topology']) or "
+                "placement_probe, adjust replicas/tensorParallelSize or customPatches, and call deployment_plan again."
+            )
+        else:
+            blocking_unknowns = preflight_blocking_unknowns(
+                preflight, dra_verified_by_probe=prepared.dra_verified_by_probe
+            )
+            topology_note = (
+                f" Because preflight reported unmodeled constraints, inspect cluster_get("
+                f"cluster_id='{prepared.cluster_id}', include=['nodes', 'topology']) or placement_probe if needed "
+                "and adjust replicas/tensorParallelSize or customPatches to match the node topology."
+                if (blocking_unknowns or preflight["status"] == "unknown")
+                else ""
+            )
+            next_step = (
+                f"{DEPLOYMENT_REVIEW}{topology_note} Then call deployment_create(plan_id='{review['plan_id']}', "
+                f"plan_digest='{review['plan_digest']}') to deploy '{prepared.name}' without repeating configuration."
             )
     return {**result, "next": location_caveat(next_step, [prepared.resolved])}
 
 
+async def _create_from_plan(ctx: ToolContext, args: CreateDeploymentArgs) -> dict[str, Any]:
+    assert args.plan_id is not None
+    if not args.plan_digest:
+        raise ToolError(
+            "invalid_argument",
+            "plan_digest is required when creating from plan_id.",
+            field="plan_digest",
+            hint="Pass review.plan_digest from deployment_plan.",
+        )
+    if args.model_cache_volume_id:
+        raise ToolError(
+            "invalid_argument",
+            "A reviewed plan already binds its storage volume.",
+            field="model_cache_volume_id",
+        )
+    if args.expected_digest:
+        raise ToolError(
+            "invalid_argument",
+            "expected_digest applies only when re-submitting configuration; plan_digest verifies a reviewed plan.",
+            field="expected_digest",
+        )
+    try:
+        plan = await ctx.api.request("GET", f"/deployments/plans/{args.plan_id}")
+    except LensApiError as error:
+        if error.status == 404:
+            raise ToolError(
+                "not_found",
+                f"Deployment plan '{args.plan_id}' was not found.",
+                field="plan_id",
+                hint="Call deployment_plan to prepare a new plan.",
+            ) from error
+        raise
+    cluster_id = plan.get("clusterId")
+    if not cluster_id:
+        raise ToolError("plan_rejected", f"Deployment plan '{args.plan_id}' has no cluster binding.", field="plan_id")
+    if args.cluster_id and args.cluster_id != cluster_id:
+        raise ToolError(
+            "invalid_argument",
+            f"Reviewed plan '{args.plan_id}' targets cluster '{cluster_id}', not '{args.cluster_id}'.",
+            field="cluster_id",
+        )
+    cases = plan.get("cases") if isinstance(plan.get("cases"), list) else []
+    if len(cases) != 1:
+        raise ToolError(
+            "invalid_argument",
+            f"Reviewed plan '{args.plan_id}' contains {len(cases)} deployment cases; "
+            "deployment_create supports only single-deployment plans.",
+            field="plan_id",
+            hint="Use deployment_plan for a single deployment, or run multi-case plans through experiment_create.",
+        )
+    first_case = cases[0]
+    plan_namespace = first_case.get("namespace") if isinstance(first_case, dict) else None
+    plan_name = first_case.get("deploymentName") if isinstance(first_case, dict) else None
+    if args.deployment_name and plan_name and args.deployment_name != plan_name:
+        raise ToolError(
+            "invalid_argument",
+            f"Reviewed plan '{args.plan_id}' is bound to deployment_name '{plan_name}'.",
+            field="deployment_name",
+        )
+    chosen_name = args.deployment_name or plan_name
+    if chosen_name:
+        await ensure_unique_active_name(ctx, cluster_id, chosen_name)
+    session = await ctx.api.request("GET", "/cluster/session", params={"clusterId": cluster_id})
+    try:
+        run = await launch_plan(
+            ctx,
+            cluster_id=cluster_id,
+            session_id=session["sessionId"],
+            plan_id=args.plan_id,
+            plan_digest=args.plan_digest,
+            description=args.description,
+            acknowledge_unknown=args.acknowledge_unknown,
+        )
+    except LensApiError as error:
+        dup = duplicate_name_rejection(error)
+        if dup is not None:
+            raise dup from error
+        raise plan_rejection(error) from error
+    namespace = run_namespace(run) or plan_namespace
+    return {
+        "deployment_id": run["id"],
+        **({"name": chosen_name} if chosen_name else {}),
+        **({"namespace": namespace} if namespace else {}),
+        "status": "pending",
+        "warnings": [],
+        "next": f"Call deployment_get(deployment_id='{run['id']}', wait_seconds=25) until status is ready.",
+    }
+
+
 @tool(
     "deployment_create",
-    "[S] Start an llm-d deployment from guide fields (configuration) or as a copy of an existing deployment. The "
-    "input is validated again first; the call returns the deployment_id (the Lens run id) at once while pods "
-    "start. Then call deployment_get(wait_seconds=25). Use deployment_plan first to see what would be created; to "
-    "change a running deployment use deployment_stop and create again.\n"
+    "[S] Start an llm-d deployment from guide fields (configuration), from a reviewed plan (plan_id + plan_digest "
+    "from deployment_plan), or as a copy of an existing deployment (from_deployment_id). The call returns the "
+    "deployment_id (the Lens run id) and namespace when bound at once while pods start. Then call "
+    "deployment_get(wait_seconds=25). Use deployment_plan first to see what would be created; to change a running "
+    "deployment use deployment_stop and create again.\n"
     "Side effects: creates a Kubernetes namespace, pods and a Lens run; resources: accelerators until stopped or "
     "deleted; duration: returns in seconds, ready after minutes; reversible: yes (resource_delete).",
     CreateDeploymentArgs,
@@ -160,6 +305,8 @@ async def plan_deployment(ctx: ToolContext, args: PlanDeploymentArgs) -> dict[st
     open_world=True,
 )
 async def create_deployment(ctx: ToolContext, args: CreateDeploymentArgs) -> dict[str, Any]:
+    if args.plan_id and args.configuration is None and args.from_deployment_id is None:
+        return await _create_from_plan(ctx, args)
     prepared = await _prepare(ctx, args)
     if args.expected_digest and args.expected_digest != prepared.digest:
         raise ToolError(
@@ -176,8 +323,7 @@ async def create_deployment(ctx: ToolContext, args: CreateDeploymentArgs) -> dic
                 "plan_required",
                 "A prefill/decode (DisaggregatedSet) deployment can only be created from a reviewed plan.",
                 field="plan_id",
-                hint="Call deployment_plan, show the user its review, then pass review.plan_id and "
-                "review.plan_digest together with the same deployment_name and description.",
+                hint="Call deployment_plan, show the user its review, then pass review.plan_id and review.plan_digest.",
             )
         if not args.deployment_name:
             raise ToolError(
@@ -196,15 +342,21 @@ async def create_deployment(ctx: ToolContext, args: CreateDeploymentArgs) -> dic
             "plan_id applies only to a prefill/decode (DisaggregatedSet) deployment.",
             field="plan_id",
         )
+    await ensure_unique_active_name(ctx, prepared.cluster_id, prepared.name)
     try:
         run = await launch(ctx, prepared, args.description, **reviewed)
     except LensApiError as error:
+        dup = duplicate_name_rejection(error)
+        if dup is not None:
+            raise dup from error
         if not reviewed:
             raise
         raise plan_rejection(error) from error
+    namespace = run_namespace(run)
     return {
         "deployment_id": run["id"],
         "name": prepared.name,
+        **({"namespace": namespace} if namespace else {}),
         "status": "pending",
         "warnings": prepared.warnings,
         "next": f"Call deployment_get(deployment_id='{run['id']}', wait_seconds=25) until status is ready.",
