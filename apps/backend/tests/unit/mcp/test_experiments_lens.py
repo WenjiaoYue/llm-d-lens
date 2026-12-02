@@ -1147,6 +1147,93 @@ async def test_ids_that_are_not_single_path_segments_never_reach_lens(api, ctx, 
 
 
 @pytest.mark.asyncio
+async def test_experiment_plan_uses_placement_probe_for_tri_state_fits_now(api, ctx, lens):
+    # 1. Plain non-RDMA TP=1 skips /placement/probe -> fits_now is True without calling probe
+    tp1_only = {**DESIGN, "variants": [{"id": "tp1"}]}
+    plain_tp1, is_error = await run(ctx, "experiment_plan", **tp1_only)
+    assert not is_error, plain_tp1
+    assert plain_tp1["fits_now"] is True
+    assert "fit_reason" not in plain_tp1
+    assert api.called("POST", "/cluster/clusters/c1/placement/probe") == []
+
+    # 2. Plain non-RDMA TP=2 skips /placement/probe -> fits_now is None (per-node fragmentation unverified)
+    plain_tp2, is_error = await run(ctx, "experiment_plan", **DESIGN)
+    assert not is_error, plain_tp2
+    assert plain_tp2["aggregate_capacity_fits"] is True
+    assert plain_tp2["fits_now"] is None
+    assert "fragmentation" in plain_tp2["fit_reason"]
+    assert api.called("POST", "/cluster/clusters/c1/placement/probe") == []
+
+    # 3. Baseline exceeding single-node capacity (max 8) -> fits_now is False with warning
+    too_wide_baseline = {
+        **tp1_only,
+        "baseline_types": ["direct-vllm"],
+        "baseline_parameters": {"direct-vllm": {"replicas": 1, "tensor_parallel_size": 16}},
+    }
+    bad_base, is_error = await run(ctx, "experiment_plan", **too_wide_baseline)
+    assert not is_error, bad_base
+    assert bad_base["aggregate_capacity_fits"] is True
+    assert bad_base["fits_now"] is False
+    assert "direct-vllm" in bad_base["fit_reason"]
+    assert any(w["code"] == "PLACEMENT_DOES_NOT_FIT" for w in bad_base["warnings"])
+
+    # 4. RDMA/pcieRoot manifest invokes /placement/probe: 503 -> None, fits=False -> False, fits=True -> True
+    rdma = load_plan()
+    rdma["plannedDeployment"]["content"] = rdma["plannedDeployment"]["content"].replace(
+        "        name: intel\n",
+        "        name: gpu\n"
+        "      - exactly:\n"
+        "          count: 1\n"
+        "          deviceClassName: dranet-rdma\n"
+        "          selectors:\n"
+        "          - cel:\n"
+        '              expression: device.attributes["dra.net"].rdma == true\n'
+        "        name: nic\n"
+        "      constraints:\n"
+        "      - matchAttribute: resource.kubernetes.io/pcieRoot\n",
+    )
+    api.on("POST", "/guide-planning/plan", rdma)
+    api.on(
+        "POST",
+        "/cluster/clusters/c1/placement/probe",
+        LensApiError(503, {"detail": "probe unavailable"}, "POST", "/cluster/clusters/c1/placement/probe"),
+    )
+    unverified, is_error = await run(ctx, "experiment_plan", **DESIGN)
+    assert not is_error, unverified
+    assert unverified["aggregate_capacity_fits"] is True
+    assert unverified["fits_now"] is None
+    assert "503" in unverified["fit_reason"]
+    assert any(w["code"] == "PLACEMENT_PROBE_UNAVAILABLE" for w in unverified["warnings"])
+
+    api.on(
+        "POST",
+        "/cluster/clusters/c1/placement/probe",
+        {
+            "fits": False,
+            "assignment": {},
+            "reasons": ["not enough free roots on one node"],
+            "freeRoots": {"n1": 0},
+            "unusableNodes": [],
+        },
+    )
+    blocked, is_error = await run(ctx, "experiment_plan", **DESIGN)
+    assert not is_error, blocked
+    assert blocked["aggregate_capacity_fits"] is True
+    assert blocked["fits_now"] is False
+    assert any(w["code"] == "PLACEMENT_DOES_NOT_FIT" for w in blocked["warnings"])
+
+    api.on(
+        "POST",
+        "/cluster/clusters/c1/placement/probe",
+        {"fits": True, "assignment": {"decode": {"n1": 1}}, "reasons": [], "freeRoots": {"n1": 4}, "unusableNodes": []},
+    )
+    verified, is_error = await run(ctx, "experiment_plan", **DESIGN)
+    assert not is_error, verified
+    assert verified["fits_now"] is True
+    assert "fit_reason" not in verified
+
+
+@pytest.mark.asyncio
 async def test_a_stale_name_refuses_the_whole_experiment_delete(api, ctx, lens):
     mine = running_workflow(lens)
     lens.workflows[mine]["status"] = "cancelled"

@@ -33,11 +33,25 @@ def is_model_cache_volume(volume: dict[str, Any]) -> bool:
     return "model-cache" in (volume.get("purposes") or [])
 
 
+def volume_location(volume: dict[str, Any]) -> str | None:
+    local_disk = volume.get("localDisk")
+    if isinstance(local_disk, dict) and local_disk.get("hostPath"):
+        return f"hostPath {local_disk['hostPath']}"
+    nfs = volume.get("nfs")
+    if isinstance(nfs, dict) and nfs.get("server") and nfs.get("path"):
+        return f"nfs {nfs['server']}:{nfs['path']}"
+    dynamic_pvc = volume.get("dynamicPvc")
+    if isinstance(dynamic_pvc, dict) and dynamic_pvc.get("storageClass"):
+        return f"storageClass {dynamic_pvc['storageClass']}"
+    return None
+
+
 def volume_view(volume: dict[str, Any]) -> dict[str, Any]:
     return {
         "volume_id": volume.get("id"),
         "name": volume.get("name"),
         "kind": volume.get("kind"),
+        "location": volume_location(volume),
         "status": volume.get("status"),
         "capacity": volume.get("capacity"),
         "used_bytes": volume.get("usedBytes"),
@@ -77,33 +91,71 @@ def no_usable_volume(
 
 
 async def resolve_volume(
-    ctx: ToolContext, cluster_id: str, volume_id: str | None, field: str = "volume_id"
+    ctx: ToolContext,
+    cluster_id: str,
+    volume_id: str | None,
+    field: str = "volume_id",
+    *,
+    cached_volume_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     """Pick the ready model-cache volume to download into: the given Lens id, or the only choice."""
     volumes = await list_volumes(ctx, cluster_id)
     usable = [volume for volume in volumes if is_model_cache_volume(volume) and volume.get("status") == "ready"]
     if volume_id:
+        choices = [
+            {
+                **volume_view(item),
+                **({"model_cached": item.get("id") in cached_volume_ids} if cached_volume_ids is not None else {}),
+            }
+            for item in usable
+        ]
+        if cached_volume_ids is not None:
+            choices.sort(key=lambda item: (not item["model_cached"], item.get("volume_id") or ""))
+        extra = {"choices": choices} if choices else {}
+        has_cached = cached_volume_ids is not None and any(item.get("model_cached") for item in choices)
+        cache_note = (
+            " Pick a choice with model_cached=true, or cache the model into another choice with model_cache_create."
+            if cached_volume_ids is not None and has_cached
+            else " None of choices currently holds a ready copy of the model; call model_cache_create first."
+            if cached_volume_ids is not None and choices
+            else ""
+        )
         for volume in volumes:
             if volume.get("id") == volume_id:
                 if not is_model_cache_volume(volume):
+                    hint = (
+                        "Pick a ready model-cache volume from choices, or call cluster_get(include=['storage'])."
+                        + cache_note
+                        if choices
+                        else f"Cluster {cluster_id} has no ready model-cache volume. {create_volume_advice(ctx)}"
+                    )
                     raise ToolError(
                         "invalid_argument",
                         f"Volume {volume_id} is not a model-cache volume.",
                         field=field,
-                        hint="Pick a volume with the model-cache purpose; cluster_get(include=['storage']) lists them.",
+                        hint=hint,
+                        **extra,
                     )
                 if volume.get("status") != "ready":
+                    hint = (
+                        "Wait for it to become ready, or pick a ready model-cache volume from choices." + cache_note
+                        if choices
+                        else "Wait for the volume to become ready, or check cluster_get(include=['storage'])."
+                    )
                     raise ToolError(
                         "prerequisite_missing",
                         f"Volume {volume_id} is {volume.get('status')}, not ready.",
                         field=field,
+                        hint=hint,
+                        **extra,
                     )
                 return volume
         raise ToolError(
             "not_found",
             f"No volume {volume_id} on cluster {cluster_id}.",
             field=field,
-            hint="cluster_get(include=['storage']) lists the volumes registered on this cluster.",
+            hint="cluster_get(include=['storage']) lists the volumes registered on this cluster." + cache_note,
+            **extra,
         )
     if len(usable) == 1:
         return usable[0]
