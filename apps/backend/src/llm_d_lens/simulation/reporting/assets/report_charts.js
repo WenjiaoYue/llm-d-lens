@@ -88,6 +88,8 @@
 
   let state = {
     data: null,
+    baseData: null,
+    poolScope: "",
     page: "overview",
     windowMode: "profiling",
     latencyMetric: "all",
@@ -7996,9 +7998,12 @@
       summarySrv.energy_wh
     );
     const ovFullTokens = firstFinite(fullWin.total_output_tokens, fullWin.output_tokens_total);
+    // Pool scope: power, energy and tok/Wh are the pool's own (client tokens cover every pool).
+    const ovPoolScope = (state.data.forensics && state.data.forensics.pool_scope) || null;
+    const ovPoolSuffix = ovPoolScope ? ` · Pool ${ovPoolScope.name || ovPoolScope.id}` : "";
     const ovTokPerWh = firstFinite(
       energy.output_tokens_per_wh,
-      ovEnergyWh !== null && ovEnergyWh > 0 && ovFullTokens !== null ? ovFullTokens / ovEnergyWh : null
+      !ovPoolScope && ovEnergyWh !== null && ovEnergyWh > 0 && ovFullTokens !== null ? ovFullTokens / ovEnergyWh : null
     );
 
     const kpiGrid = el("div", { className: "grid-kpis grid-kpis-4" }, [
@@ -8009,7 +8014,7 @@
       kpiTile("Error Rate", pct(win.error_rate_pct), `Failed: ${intFmt(win.failed_requests)}`),
       kpiTile("Cached Input Token Share", cachedInputVal, cachedInputSub),
       kpiTile("Peak KV Cache Usage", pct(kvPeakPct), `Prefix Cache Hit Rate: ${pct(hitPct)}`),
-      kpiTile(`${hwLabel} Power (Avg / Peak)`, `${num(ovAvgPowerW, 1)} W / ${num(ovPeakPowerW, 1)} W`, `Energy: ${num(ovEnergyWh, 2)} Wh (${num(ovTokPerWh, 1)} tok/Wh)`),
+      kpiTile(`${hwLabel} Power (Avg / Peak)${ovPoolSuffix}`, `${num(ovAvgPowerW, 1)} W / ${num(ovPeakPowerW, 1)} W`, `Energy: ${num(ovEnergyWh, 2)} Wh (${num(ovTokPerWh, 1)} tok/Wh)`),
     ]);
     pageNode.appendChild(makeSection("o-kpis", "Summary KPIs", `Window: ${state.windowMode}`, kpiGrid));
 
@@ -8486,7 +8491,7 @@
           ? "Cluster total average vs peak power (W) and total energy"
           : "Per-pod average vs peak power (W) and total energy";
     const pwrHost = el("div", { className: "chart-box" });
-    pageNode.appendChild(makeSection("o-power", `${hwLabel} Power & Energy`, pwrSubtitle, pwrHost));
+    pageNode.appendChild(makeSection("o-power", `${hwLabel} Power & Energy${ovPoolSuffix}`, pwrSubtitle, pwrHost));
     if (!ovPowerRows.length && ovEnergyWh !== null) {
       pwrHost.replaceChildren(
         el("div", {
@@ -13438,6 +13443,443 @@
     };
   }
 
+  // Model Services may route to several InferencePools. forensics.pools holds one analysis per
+  // pool and server_telemetry.pools the matching pool-scoped telemetry; selecting a pool scope
+  // overlays both onto the report data so every page shows that pool's server-side view.
+  const POOL_SCOPED_TELEMETRY_KEYS = [
+    "topology_mode", "namespace", "series", "summary", "summary_by_role", "per_pod", "per_endpoint",
+    "per_pod_series", "role_series", "router", "derived", "metric_sources", "cache_config", "ttft_window_summary",
+  ];
+  const POOL_SCOPED_FORENSICS_KEYS = [
+    "verdict", "findings", "stage_latency_breakdown", "ttft_decomposition", "routing_vs_cache",
+    "pod_skew", "timeline_buckets", "nixl_bandwidth", "rules_evaluated",
+  ];
+
+  // Node-level series keys -> host aggregate keys ('sum' across nodes, or 'mean').
+  const POOL_NODE_SERIES_KEYS = [
+    ['memory_used_bytes', 'host_memory_used_bytes', 'sum'],
+    ['memory_available_bytes', 'host_memory_available_bytes', 'sum'],
+    ['disk_read_bytes_per_second', 'host_disk_read_bytes_per_second', 'sum'],
+    ['disk_written_bytes_per_second', 'host_disk_written_bytes_per_second', 'sum'],
+    ['network_receive_bytes_per_second', 'host_network_receive_bytes_per_second', 'sum'],
+    ['network_transmit_bytes_per_second', 'host_network_transmit_bytes_per_second', 'sum'],
+    ['host_power_watts', 'host_power_watts', 'sum'],
+    ['gpu_power_watts', 'gpu_power_watts', 'sum'],
+    ['cpu_usage_percent', 'host_cpu_usage_percent', 'mean'],
+    ['gpu_utilization_percent', 'gpu_utilization_percent', 'mean'],
+  ];
+  // Pod-level accelerator stats summed (or averaged / maxed) over a pool's pods.
+  const POOL_POD_ACCEL_KEYS = [
+    ['gpu_power_watts', 'sum'],
+    ['gpu_framebuffer_used_bytes', 'sum'],
+    ['gpu_memory_total_bytes', 'sum'],
+    ['gpu_utilization_percent', 'mean'],
+    ['gpu_temperature_celsius', 'mean'],
+  ];
+
+  const poolFinite = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  const poolStat = (stat, field = 'mean') => (stat && typeof stat === 'object' ? poolFinite(stat[field]) : (field === 'mean' ? poolFinite(stat) : null));
+  const poolSum = (vals) => (vals.length ? vals.reduce((a, b) => a + b, 0) : null);
+  const poolMean = (vals) => (vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : null);
+  const poolMax = (vals) => (vals.length ? Math.max(...vals) : null);
+  const poolTsKey = (ts) => {
+    const ms = Date.parse(ts);
+    return Number.isFinite(ms) ? Math.round(ms / 1000) : String(ts ?? '');
+  };
+  const isServingPod = (p) => {
+    const role = String(p?.role || '').toLowerCase();
+    const name = String(p?.pod || '').toLowerCase();
+    return role !== 'epp' && role !== 'router' && !name.includes('-epp-');
+  };
+
+  function poolPodEntries(pool, basePerPod) {
+    const viewPods = Array.isArray(pool.view?.per_pod) ? pool.view.per_pod : null;
+    const pods = viewPods ?? basePerPod.filter((p) => pool.meta.namespace && p?.namespace === pool.meta.namespace);
+    const baseByName = new Map(basePerPod.filter((p) => p?.pod).map((p) => [p.pod, p]));
+    return pods.filter((p) => p?.pod).map((p) => ({ ...(baseByName.get(p.pod) || {}), ...p }));
+  }
+
+  function nodesOfPods(pods, perNode) {
+    const nodes = new Set(pods.map((p) => p.node).filter(Boolean));
+    const names = new Set(pods.map((p) => p.pod));
+    for (const row of perNode) {
+      if (row?.node && Array.isArray(row.pods) && row.pods.some((p) => names.has(p))) nodes.add(row.node);
+    }
+    return nodes;
+  }
+
+  function aggregateNodeSeries(perNodeSeries, nodes) {
+    const buckets = new Map();
+    for (const node of nodes) {
+      for (const pt of Array.isArray(perNodeSeries?.[node]) ? perNodeSeries[node] : []) {
+        if (!pt || typeof pt !== 'object') continue;
+        const key = poolTsKey(pt.timestamp);
+        const bucket = buckets.get(key) || { timestamp: pt.timestamp, vals: {}, nics: null };
+        buckets.set(key, bucket);
+        for (const [src, dst] of POOL_NODE_SERIES_KEYS) {
+          const v = poolFinite(pt[src]);
+          if (v !== null) (bucket.vals[dst] = bucket.vals[dst] || []).push(v);
+        }
+        const nics = pt.network_interfaces;
+        if (nics && typeof nics === 'object' && !Array.isArray(nics)) {
+          bucket.nics = bucket.nics || {};
+          for (const [dev, dirs] of Object.entries(nics)) {
+            const acc = bucket.nics[dev] || {};
+            for (const dir of ['rx', 'tx']) {
+              const v = poolFinite(dirs?.[dir]);
+              if (v !== null) acc[dir] = (acc[dir] ?? 0) + v;
+            }
+            bucket.nics[dev] = acc;
+          }
+        }
+      }
+    }
+    return [...buckets.entries()]
+      .sort((a, b) => (typeof a[0] === 'number' && typeof b[0] === 'number' ? a[0] - b[0] : String(a[0]).localeCompare(String(b[0]))))
+      .map(([, bucket]) => {
+        const pt = { timestamp: bucket.timestamp };
+        for (const [, dst, mode] of POOL_NODE_SERIES_KEYS) {
+          const vals = bucket.vals[dst];
+          if (vals?.length) pt[dst] = mode === 'mean' ? poolMean(vals) : poolSum(vals);
+        }
+        const used = pt.host_memory_used_bytes;
+        const avail = pt.host_memory_available_bytes;
+        if (used != null && avail != null && used + avail > 0) pt.host_memory_usage_percent = (used / (used + avail)) * 100;
+        if (bucket.nics) pt.network_interfaces = bucket.nics;
+        return pt;
+      });
+  }
+
+  function poolAccelSummary(pods) {
+    const out = {};
+    for (const [key, mode] of POOL_POD_ACCEL_KEYS) {
+      const means = pods.map((p) => poolStat(p[key], 'mean')).filter((v) => v !== null);
+      const maxes = pods.map((p) => poolStat(p[key], 'max')).filter((v) => v !== null);
+      if (!means.length) continue;
+      out[key] = mode === 'sum'
+        ? { mean: poolSum(means), ...(maxes.length ? { max: poolSum(maxes) } : {}) }
+        : { mean: poolMean(means), ...(maxes.length ? { max: poolMax(maxes) } : {}) };
+    }
+    return out;
+  }
+
+  function poolSystemFromNodes(rows, series, accel, sharedNodes) {
+    const seriesMax = (key) => poolMax(series.map((pt) => poolFinite(pt[key])).filter((v) => v !== null));
+    const seriesMin = (key) => {
+      const vals = series.map((pt) => poolFinite(pt[key])).filter((v) => v !== null);
+      return vals.length ? Math.min(...vals) : null;
+    };
+    const rowVals = (key, field = 'mean') => rows.map((r) => poolStat(r[key], field)).filter((v) => v !== null);
+    const memTotal = poolSum(rows.map((r) => poolFinite(r.memory_total_bytes)).filter((v) => v !== null));
+    const memUsed = poolSum(rowVals('memory_used_bytes'));
+    return {
+      available: rows.length > 0,
+      scope: 'pool',
+      nodes: rows.map((r) => r.node),
+      shared_nodes: sharedNodes,
+      cpu_avg_pct: poolMean(rowVals('cpu_usage_percent')),
+      cpu_peak_pct: poolMax(rowVals('cpu_usage_percent', 'max')),
+      mem_total_bytes: memTotal,
+      mem_used_bytes: memUsed,
+      mem_avail_bytes: poolSum(rowVals('memory_available_bytes')),
+      mem_avail_min_bytes: seriesMin('host_memory_available_bytes'),
+      mem_usage_pct: memTotal && memUsed !== null ? (memUsed / memTotal) * 100 : null,
+      mem_peak_pct: poolMax(rowVals('memory_usage_percent', 'max')),
+      disk_total_bytes: poolSum(rows.map((r) => poolFinite(r.filesystem_size_bytes)).filter((v) => v !== null)),
+      disk_avail_bytes: poolSum(rows.map((r) => poolFinite(r.filesystem_avail_bytes)).filter((v) => v !== null)),
+      disk_read_bps: poolSum(rowVals('disk_read_bytes_per_second')),
+      disk_read_peak_bps: seriesMax('host_disk_read_bytes_per_second'),
+      disk_write_bps: poolSum(rowVals('disk_written_bytes_per_second')),
+      disk_write_peak_bps: seriesMax('host_disk_written_bytes_per_second'),
+      net_rx_bps: poolSum(rowVals('network_receive_bytes_per_second')),
+      net_rx_peak_bps: seriesMax('host_network_receive_bytes_per_second'),
+      net_tx_bps: poolSum(rowVals('network_transmit_bytes_per_second')),
+      net_tx_peak_bps: seriesMax('host_network_transmit_bytes_per_second'),
+      host_power_watts: poolSum(rowVals('host_power_watts')),
+      host_peak_power_watts: seriesMax('host_power_watts'),
+      gpu_power_avg_watts: poolStat(accel.gpu_power_watts, 'mean'),
+      gpu_power_peak_watts: poolStat(accel.gpu_power_watts, 'max'),
+      gpu_temp_peak_c: poolMax(rowVals('gpu_temperature_celsius', 'max')),
+      network_interfaces: rows.flatMap((r) => (Array.isArray(r.network_interfaces) ? r.network_interfaces : [])),
+      series,
+    };
+  }
+
+  function poolEnergy(baseEnergy, accel, system, pods) {
+    const svc = baseEnergy && typeof baseEnergy === 'object' ? baseEnergy : {};
+    const accelAvg = poolStat(accel.gpu_power_watts, 'mean');
+    const scale = (wh, svcAvg, poolAvg) => (
+      poolFinite(wh) !== null && poolFinite(svcAvg) && poolAvg !== null ? (wh * poolAvg) / svcAvg : null
+    );
+    const outputTps = poolSum(pods
+      .filter((p) => String(p.role || '').toLowerCase() !== 'prefill')
+      .map((p) => poolStat(p.output_token_rate_tps, 'mean'))
+      .filter((v) => v !== null));
+    const accelWh = scale(svc.accelerator_energy_wh, svc.accelerator_avg_power_watts, accelAvg);
+    return {
+      scope: 'pool',
+      accelerator_avg_power_watts: accelAvg,
+      accelerator_peak_power_watts: poolStat(accel.gpu_power_watts, 'max'),
+      accelerator_energy_wh: accelWh,
+      accelerator_energy_kwh: accelWh !== null ? accelWh / 1000 : null,
+      host_avg_power_watts: system.host_power_watts,
+      host_peak_power_watts: system.host_peak_power_watts,
+      host_energy_wh: scale(svc.host_energy_wh, svc.host_avg_power_watts, system.host_power_watts),
+      output_tokens_per_wh: outputTps !== null && accelAvg ? (outputTps * 3600) / accelAvg : null,
+    };
+  }
+
+  // Pod / node / accelerator data for one pool: pods and the nodes and devices they run on.
+  // Node-level metrics of a node shared with another pool cannot be split; such nodes are kept
+  // and listed in system.shared_nodes / per_node[].shared_with_pools.
+  function scopeNodeLevelTelemetry(baseSt, pool, allPools, poolSt) {
+    const basePerPod = Array.isArray(baseSt.per_pod) ? baseSt.per_pod : [];
+    const perNode = Array.isArray(baseSt.per_node) ? baseSt.per_node : [];
+    const pods = poolPodEntries(pool, basePerPod);
+    const podNames = new Set(pods.map((p) => p.pod));
+    const nodes = nodesOfPods(pods, perNode);
+    const sharedWith = new Map();
+    for (const other of allPools) {
+      if (other.id === pool.id) continue;
+      for (const node of nodesOfPods(poolPodEntries(other, basePerPod), perNode)) {
+        if (nodes.has(node)) sharedWith.set(node, [...(sharedWith.get(node) || []), other.meta.name || other.id]);
+      }
+    }
+    const sharedNodes = [...sharedWith.keys()];
+    const keepDevice = (dev) => dev && (!dev.node || nodes.has(dev.node)) && !(dev.pod && !podNames.has(dev.pod));
+    const rows = perNode.filter((r) => r?.node && nodes.has(r.node)).map((r) => {
+      const row = { ...r };
+      if (Array.isArray(r.pods)) {
+        row.pods = r.pods.filter((p) => podNames.has(p));
+        row.pod_count = row.pods.length;
+      }
+      if (Array.isArray(r.devices)) row.devices = r.devices.filter(keepDevice);
+      if (sharedWith.has(r.node)) row.shared_with_pools = sharedWith.get(r.node);
+      return row;
+    });
+    const baseNodeSeries = baseSt.per_node_series && typeof baseSt.per_node_series === 'object' ? baseSt.per_node_series : {};
+    const perNodeSeries = Object.fromEntries(Object.entries(baseNodeSeries).filter(([node]) => nodes.has(node)));
+    const nodeSeries = aggregateNodeSeries(perNodeSeries, [...nodes]);
+    const servingPods = pods.filter(isServingPod);
+    const accel = poolAccelSummary(servingPods);
+    const system = poolSystemFromNodes(rows, nodeSeries, accel, sharedNodes);
+
+    const summary = { ...(poolSt.summary || {}) };
+    for (const [key, stat] of Object.entries(accel)) if (summary[key] === undefined) summary[key] = stat;
+    const hostSummaryKeys = ['host_cpu_usage_percent', 'host_memory_usage_percent', 'host_power_watts'];
+    for (const key of hostSummaryKeys) {
+      const vals = nodeSeries.map((pt) => poolFinite(pt[key])).filter((v) => v !== null);
+      if (vals.length && summary[key] === undefined) summary[key] = { mean: poolMean(vals), max: poolMax(vals) };
+    }
+    const nodeByTs = new Map(nodeSeries.map((pt) => [poolTsKey(pt.timestamp), pt]));
+    const poolSeries = Array.isArray(poolSt.series) ? poolSt.series.filter((pt) => pt && typeof pt === 'object') : [];
+    const series = poolSeries.length
+      ? poolSeries.map((pt) => {
+        const nodePt = nodeByTs.get(poolTsKey(pt.timestamp));
+        if (!nodePt) return pt;
+        const merged = { ...pt };
+        for (const [key, val] of Object.entries(nodePt)) if (merged[key] === undefined) merged[key] = val;
+        return merged;
+      })
+      : nodeSeries;
+
+    const models = new Set(rows.map((r) => r.accelerator_model).filter(Boolean));
+    const profiles = Array.isArray(baseSt.hardware_profiles) ? baseSt.hardware_profiles : null;
+    const poolProfiles = profiles
+      ? profiles
+        .filter((prof) => !models.size || !Array.isArray(prof?.models) || prof.models.some((m) => models.has(m)))
+        .map((prof) => ({
+          ...prof,
+          allocated_accelerators: poolSum(rows.map((r) => poolFinite(r.allocated_accelerators)).filter((v) => v !== null)),
+        }))
+      : profiles;
+    const dt = baseSt.device_telemetry && typeof baseSt.device_telemetry === 'object' ? baseSt.device_telemetry : null;
+    return {
+      per_pod: poolSt.per_pod ?? pods,
+      per_node: rows,
+      per_node_series: perNodeSeries,
+      nodes: (Array.isArray(baseSt.nodes) ? baseSt.nodes : [...nodes]).filter((n) => nodes.has(n)),
+      per_pod_accelerator: Array.isArray(baseSt.per_pod_accelerator)
+        ? baseSt.per_pod_accelerator.filter((p) => podNames.has(p?.pod))
+        : baseSt.per_pod_accelerator,
+      device_telemetry: dt ? { ...dt, devices: (Array.isArray(dt.devices) ? dt.devices : []).filter(keepDevice) } : dt,
+      hardware_profiles: poolProfiles,
+      accelerator_summary: models.size ? [...models].join(', ') : baseSt.accelerator_summary,
+      system,
+      energy: poolEnergy(baseSt.energy, accel, system, servingPods),
+      summary,
+      series,
+    };
+  }
+
+  function resolveReportPools(base) {
+    const f = (base && base.forensics) || {};
+    const st = (base && base.server_telemetry) || {};
+    const fPools = Array.isArray(f.pools) ? f.pools.filter((p) => p && p.pool && p.pool.id) : [];
+    if (fPools.length < 2) return [];
+    const views = Array.isArray(st.pools) ? st.pools : [];
+    return fPools.map((fp) => {
+      const id = String(fp.pool.id);
+      const view = views.find((v) => v && v.pool && String(v.pool.id) === id) || null;
+      return { id, meta: fp.pool, forensics: fp, view };
+    });
+  }
+
+  function scopedReportData(base, poolId) {
+    const pool = poolId ? resolveReportPools(base).find((p) => p.id === poolId) : null;
+    if (!pool) return base;
+    const st = { ...(base.server_telemetry || {}) };
+    if (pool.view) {
+      for (const key of POOL_SCOPED_TELEMETRY_KEYS) {
+        if (Object.prototype.hasOwnProperty.call(pool.view, key)) st[key] = pool.view[key];
+        else delete st[key];
+      }
+    }
+    Object.assign(st, scopeNodeLevelTelemetry(base.server_telemetry || {}, pool, resolveReportPools(base), st));
+    if (!st.topology_mode && pool.meta.topology_mode) st.topology_mode = pool.meta.topology_mode;
+    const f = { ...(base.forensics || {}) };
+    for (const key of POOL_SCOPED_FORENSICS_KEYS) f[key] = pool.forensics[key];
+    f.pool_scope = { ...pool.meta, caveat: pool.forensics.caveat || null, shared_nodes: (st.system && st.system.shared_nodes) || [] };
+    return { ...base, server_telemetry: st, forensics: f };
+  }
+
+  function poolScopeLabel(meta) {
+    const name = (meta && (meta.name || meta.id)) || "pool";
+    return isFiniteMetric(meta && meta.request_share_pct) ? `${name} · ${pct(meta.request_share_pct)}` : name;
+  }
+
+  function setPoolScope(poolId) {
+    if (!state.baseData) state.baseData = state.data;
+    state.poolScope = poolId || "";
+    state.data = scopedReportData(state.baseData, state.poolScope);
+    renderHeader();
+    renderAllPages();
+  }
+
+  // Pages whose data cannot be attributed to a pool always show the Model Service.
+  const SERVICE_ONLY_PAGES = {
+    requests: "Requests are not attributed to pools; showing Model Service.",
+    workload: "The workload is not attributed to pools; showing Model Service.",
+    config: "Logs and configuration cover the whole run; showing Model Service.",
+  };
+
+  function renderPoolScopeBar(pageId) {
+    const base = state.baseData || state.data;
+    const pools = resolveReportPools(base);
+    if (pools.length < 2) return null;
+    const ss = (base.forensics && base.forensics.service_summary) || {};
+    const serviceOnlyHint = SERVICE_ONLY_PAGES[pageId] || null;
+    const current = serviceOnlyHint ? "" : (state.poolScope || "");
+    const options = [{ id: "", label: "Model Service" }, ...pools.map((p) => ({ id: p.id, label: poolScopeLabel(p.meta) }))];
+    const seg = el(
+      "div",
+      { className: "seg", role: "group", "aria-label": "Report scope" },
+      options.map((opt) => el("button", {
+        type: "button",
+        className: opt.id === current ? "active" : "",
+        "data-pool-scope": opt.id || "service",
+        textContent: opt.label,
+        disabled: Boolean(serviceOnlyHint),
+        title: serviceOnlyHint,
+        onClick: serviceOnlyHint ? null : () => setPoolScope(opt.id),
+      }))
+    );
+    const active = pools.find((p) => p.id === current) || null;
+    let note;
+    if (serviceOnlyHint) {
+      note = serviceOnlyHint;
+    } else if (!active) {
+      const bName = ss.bottleneck_pool_name ? ` (${ss.bottleneck_pool_name})` : "";
+      note = `Client latency, throughput and errors cover all ${pools.length} InferencePools. Verdict, findings and stage breakdowns describe the bottleneck pool${bName}; select a pool for its own EPP, engine-stage and saturation views.`;
+    } else {
+      const topo = active.meta.topology_mode === "disaggregated" ? "P/D disaggregated" : "aggregated";
+      note = `Pool ${active.meta.name || active.id} (${topo}): server telemetry, pods, nodes, accelerators, stage breakdown and diagnosis for this pool only. Client-side metrics stay Model Service-wide.`;
+      const sharedNodes = (active.forensics && state.data.forensics && state.data.forensics.pool_scope && state.data.forensics.pool_scope.shared_nodes) || [];
+      if (sharedNodes.length) note += ` Shared node${sharedNodes.length > 1 ? "s" : ""} ${sharedNodes.join(", ")} also run${sharedNodes.length > 1 ? "" : "s"} pods of other pools; node-level host and accelerator metrics there cover every pool.`;
+      if (active.forensics.caveat) note += ` ${active.forensics.caveat}`;
+    }
+    return el("div", { className: "pool-scope-bar", "data-pool-scope-bar": "true" }, [
+      el("span", { className: "kpi-label", textContent: "Scope" }),
+      seg,
+      el("div", { className: "kpi-sub pool-scope-note", textContent: note }),
+    ]);
+  }
+
+  function renderServicePoolsSection(ss) {
+    const rows = (Array.isArray(ss.pools) ? ss.pools : []).filter((p) => p && p.id);
+    const palette = activeLinePalette();
+    const useRates = rows.every((p) => isFiniteMetric(p.request_rate_rps));
+    const segs = rows.map((p, i) => ({
+      label: p.name || p.id,
+      value: useRates ? Number(p.request_rate_rps) : (isFiniteMetric(p.request_share_pct) ? Number(p.request_share_pct) : 0),
+      color: palette[i % palette.length],
+    }));
+    const hasSplit = segs.some((s) => s.value > 0);
+    const split = hasSplit
+      ? el("div", { "data-pool-split": "true" }, [
+          HorizontalStackedBar({
+            segments: segs,
+            compact: true,
+            formatValue: (v) => fmtDec(v),
+            unitLabel: useRates ? " req/s" : "%",
+            headerText: "Request split across InferencePools",
+            noteText: "Completed-request rate of each pool's worker/decode pods.",
+          }),
+          renderHbarLegend(rows.map((p, i) => ({ label: `${p.name || p.id} ${pct(p.request_share_pct)}`, color: segs[i].color }))),
+        ])
+      : null;
+    const bottleneckId = ss.bottleneck_pool_id;
+    const columns = [
+      {
+        label: "Pool",
+        key: "name",
+        render: (_v, row) => el("span", null, [
+          el("strong", { textContent: row.name || row.id }),
+          row.id === bottleneckId ? el("span", { className: "badge warn", style: "margin-left:6px;", textContent: "Bottleneck" }) : null,
+        ]),
+      },
+      { label: "Topology", key: "topology_mode", format: (v) => (v === "disaggregated" ? "P/D" : "Aggregated") },
+      { label: "Request Share", key: "request_share_pct", num: true, format: (v) => pct(v) },
+      {
+        label: "Verdict",
+        key: "verdict_label",
+        render: (_v, row) => {
+          const sev = String(row.severity || "healthy").toLowerCase();
+          const cls = sev === "critical" ? "crit" : (sev === "warning" ? "warn" : "good");
+          return el("span", { className: `badge ${cls}`, textContent: row.verdict_label || row.verdict_code || "Healthy" });
+        },
+      },
+      {
+        label: "Dominant TTFT Stage",
+        key: "dominant_ttft_stage",
+        format: (v, row) => (v ? stageDisplayLabel(v, "server_telemetry", row.topology_mode === "disaggregated") : "N/A"),
+      },
+      { label: "Pool EPP TTFT (Mean)", key: "epp_ttft_mean_ms", num: true, format: (v) => msFmt(v) },
+      { label: "Stage TTFT (Mean)", key: "ttft_stage_mean_ms", num: true, format: (v) => msFmt(v) },
+    ];
+    const table = makeSortableTable(columns, rows, { onRowClick: (row) => setPoolScope(row.id) });
+    const gapNote = isFiniteMetric(ss.client_to_epp_gap_ms)
+      ? `Client Mean TTFT ${msFmt(ss.client_ttft_mean_ms)} vs traffic-weighted pool EPP TTFT ${msFmt(ss.traffic_weighted_epp_ttft_mean_ms)} (gateway & network ${msFmt(ss.client_to_epp_gap_ms)}).`
+      : null;
+    const inferredNote = ss.attribution === "namespace_inferred"
+      ? "Pools were inferred by namespace from an artifact collected before per-pool telemetry; EPP metrics in it are a Model Service aggregate."
+      : null;
+    return makeSection(
+      "b-pools",
+      "Model Service Pools",
+      `${rows.length} InferencePools behind one route · diagnosis runs per pool`,
+      el("div", { style: "display:flex;flex-direction:column;gap:10px;" }, [
+        ss.reason ? el("div", { textContent: ss.reason }) : null,
+        split,
+        table,
+        gapNote ? el("div", { className: "kpi-sub", textContent: gapNote }) : null,
+        inferredNote ? el("div", { className: "kpi-sub", textContent: inferredNote }) : null,
+      ]),
+      null,
+      "Each InferencePool has its own EPP and topology. Pool-specific metrics (EPP latency, engine stages, TTFT decomposition, saturation) are analyzed per pool; the bottleneck pool ranks first by verdict severity weighted by its request share."
+    );
+  }
+
   function renderBottlenecks(pageNode) {
     const d = state.data;
     const f = d.forensics || {};
@@ -13478,6 +13920,11 @@
     const isClientOnlyVerdict = f.telemetry_scope === "client_only";
     const isPartialVerdict = Boolean(f.partial || (d.task && d.task.artifacts_incomplete));
     const isLegacyVerdict = Boolean(f.schema_version && Number(f.schema_version) < 17);
+    const verdictPool = verdict.pool && typeof verdict.pool === "object" && !f.pool_scope ? verdict.pool : null;
+    const serviceSummary = f.service_summary && typeof f.service_summary === "object" ? f.service_summary : null;
+    if (!f.pool_scope && serviceSummary && Array.isArray(serviceSummary.pools) && serviceSummary.pools.length >= 2) {
+      pageNode.appendChild(renderServicePoolsSection(serviceSummary));
+    }
 
     const sevChips = [];
     if (critCount > 0) sevChips.push(el("span", { className: "badge crit", textContent: `${critCount} Critical` }));
@@ -13502,6 +13949,7 @@
             helpBadge("Finding Severity"),
           ]),
           verdictRoleSpec ? el("span", { className: `badge ${verdictRoleSpec.cls}`.trim(), textContent: verdictRoleSpec.label }) : null,
+          verdictPool ? el("span", { className: "badge info", textContent: `Bottleneck pool: ${poolScopeLabel(verdictPool)}` }) : null,
           isClientOnlyVerdict ? el("span", { className: "badge", textContent: "Client-only verdict" }) : null,
           isPartialVerdict ? el("span", { className: "badge warn", textContent: "Partial Results" }) : null,
           isLegacyVerdict ? el("span", { className: "badge", textContent: "Legacy run" }) : null,
@@ -13556,6 +14004,7 @@
                 el("strong", { textContent: item.title || item.code || "Finding" }),
                 item.category ? el("span", { className: "badge", textContent: item.category }) : null,
                 roleSpec ? el("span", { className: `badge ${roleSpec.cls}`.trim(), textContent: roleSpec.label }) : null,
+                item.pool_name && !f.pool_scope ? el("span", { className: "badge", textContent: `Pool: ${item.pool_name}` }) : null,
                 !hasEvidenceList && metricLine ? el("span", { className: "badge", textContent: metricLine }) : null,
                 showJumpBtn
                   ? el("button", {
@@ -14958,13 +15407,14 @@
       const barTitleText = decompView.activeSliceKey === "mean"
         ? "Mean TTFT Attribution (Exact Additive _sum / _count)"
         : `${decompView.activeSliceKey.toUpperCase()} TTFT Stage Estimates (Non-Additive)`;
+      const clientTtftLbl = f.pool_scope ? "Model Service Client TTFT" : "Client TTFT";
       const barTotalText = isSkewed && isFiniteMetric(s0.client_ttft_ms)
-        ? `Stages Sum: ${msFmt(stagesSum)} (Client TTFT: ${msFmt(s0.client_ttft_ms)})`
+        ? `Stages Sum: ${msFmt(stagesSum)} (${clientTtftLbl}: ${msFmt(s0.client_ttft_ms)})`
         : (isFiniteMetric(s0.client_ttft_ms) && decompView.activeSliceKey === "mean" && Math.abs(stagesSum - s0.client_ttft_ms) > 0.05
-            ? `Stages Sum: ${msFmt(stagesSum)} (Client TTFT: ${msFmt(s0.client_ttft_ms)})`
+            ? `Stages Sum: ${msFmt(stagesSum)} (${clientTtftLbl}: ${msFmt(s0.client_ttft_ms)})`
             : `Total: ${msFmt(stagesSum)}`);
       const barNoteText = [
-        isFiniteMetric(s0.client_ttft_ms) ? `Client TTFT: ${msFmt(s0.client_ttft_ms)}` : null,
+        isFiniteMetric(s0.client_ttft_ms) ? `${clientTtftLbl}: ${msFmt(s0.client_ttft_ms)}` : null,
         isSkewed ? `Skew: ${msFmt(s0.ttft_skew_ms)} (unscaled engine means)` : null,
         s0.slice_note || null,
       ].filter(Boolean).join(" · ");
@@ -20884,7 +21334,20 @@
     ];
     const nodes = pages.map((p) => {
       const div = el("div", { className: `report-page${state.page === p.id ? " active" : ""}`, "data-page": p.id });
-      p.render(div);
+      const scopeBar = renderPoolScopeBar(p.id);
+      if (scopeBar) div.appendChild(scopeBar);
+      if (SERVICE_ONLY_PAGES[p.id] && state.baseData && state.data !== state.baseData) {
+        // Client-only pages render the Model Service data; the pool choice is kept for other pages.
+        const scoped = state.data;
+        state.data = state.baseData;
+        try {
+          p.render(div);
+        } finally {
+          state.data = scoped;
+        }
+      } else {
+        p.render(div);
+      }
       return div;
     });
     root.replaceChildren(...nodes);
@@ -21017,6 +21480,7 @@
     const badges = [el("span", { className: "badge info", textContent: t.status || "completed" })];
     if (t.artifacts_incomplete || f.partial) badges.push(el("span", { className: "badge warn", textContent: "Partial Results" }));
     if (f.telemetry_scope) badges.push(el("span", { className: "badge", textContent: f.telemetry_scope }));
+    if (f.pool_scope) badges.push(el("span", { className: "badge info", textContent: `Pool: ${f.pool_scope.name || f.pool_scope.id}` }));
     document.getElementById("status-badges").replaceChildren(...badges);
   }
 
@@ -21036,6 +21500,7 @@
 
   async function init() {
     state.data = await loadEmbeddedData();
+    state.baseData = state.data;
     renderHeader();
     renderAllPages();
 
