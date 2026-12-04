@@ -21,8 +21,8 @@ export default function BenchmarkOutcomes({ runs, selected, onSelect }) {
         if (match) onSelect(match.id);
     };
 
-    return <section aria-label="Benchmark outcomes" className="border-y border-slate-800/70 py-5 space-y-5">
-        {ops && <div aria-label="Operating point summary" className="rounded-xl border border-theme-border bg-theme-bg dark:bg-slate-950/60 p-4 space-y-3">
+    return <section aria-label="Benchmark outcomes" className="border-y border-theme-border py-5 space-y-5">
+        {ops && <div aria-label="Operating point summary" className="rounded-xl border border-theme-border bg-theme-bg p-4 space-y-3">
             <div className="flex flex-wrap items-start justify-between gap-4">
                 <div>
                     <p className="text-xs font-medium text-theme-muted">
@@ -77,13 +77,13 @@ export default function BenchmarkOutcomes({ runs, selected, onSelect }) {
                 </ul>
             )}
         </div>}
-        <div className="flex flex-wrap items-center justify-between gap-3"><div><h3 className="text-sm font-medium text-slate-200">Selected result</h3><p className="mt-1 text-xs text-slate-400">{shortCase(selected)} · {selected.load == null ? 'Full run' : `${selected.load} ${selected.loadKind === 'rate' ? 'req/s' : 'concurrent'}`} · Input {selected.isl ?? '—'} / Output {selected.osl ?? '—'}</p></div>{reference && <label className="text-xs text-slate-400">Reference <Select aria-label="Outcome reference" value={reference.id} onChange={e => setReferenceId(e.target.value)} className="ml-2 w-auto max-w-full text-xs">{peers.map(run => <option key={run.id} value={run.id}>{shortCase(run)}</option>)}</Select></label>}</div>
+        <div className="flex flex-wrap items-center justify-between gap-3"><div><h3 className="text-sm font-medium text-theme-text">Selected result</h3><p className="mt-1 text-xs text-theme-muted">{shortCase(selected)} · {selected.load == null ? 'Full run' : `${selected.load} ${selected.loadKind === 'rate' ? 'req/s' : 'concurrent'}`} · Input {selected.isl ?? '—'} / Output {selected.osl ?? '—'}</p></div>{reference && <label className="text-xs text-theme-muted">Reference <Select aria-label="Outcome reference" value={reference.id} onChange={e => setReferenceId(e.target.value)} className="ml-2 w-auto max-w-full text-xs">{peers.map(run => <option key={run.id} value={run.id}>{shortCase(run)}</option>)}</Select></label>}</div>
         <div className="mt-5 grid gap-5 sm:grid-cols-3">{[['throughput', 'Output throughput', false], ['ttft', 'Time to first token · P95', true], ['tpot', 'Time per output token · P95', true]].map(([key, label, lowerBetter]) => {
             const metric = readResultMetric(selected, key, 'p95');
             const before = reference ? readResultMetric(reference, key, 'p95').value : null;
             const change = before > 0 && metric.value != null ? (metric.value - before) / before * 100 : null;
             const favorable = change != null && (lowerBetter ? change < 0 : change > 0);
-            return <div key={key}><p className="text-xs text-slate-400">{label}</p><p className="mt-2 text-2xl font-medium tabular-nums text-slate-100">{metricNumber(metric.value)} <span className="text-xs font-normal text-slate-500">{metric.value != null ? metric.unit : 'Not recorded'}</span></p>{reference && <p className={cn('mt-1 text-sm', change == null || change === 0 ? 'text-slate-500' : favorable ? 'text-emerald-400' : 'text-amber-300')}>{change == null ? 'Change unavailable' : `${change > 0 ? '+' : ''}${metricNumber(change)}%`} <span className="text-xs text-slate-500">{before != null ? `vs. ${metricNumber(before)} ${metric.unit}` : 'Reference not recorded'}</span></p>}</div>;
+            return <div key={key}><p className="text-xs text-theme-muted">{label}</p><p className="mt-2 text-2xl font-medium tabular-nums text-theme-text">{metricNumber(metric.value)} <span className="text-xs font-normal text-theme-muted">{metric.value != null ? metric.unit : 'Not recorded'}</span></p>{reference && <p className={cn('mt-1 text-sm', change == null || change === 0 ? 'text-theme-muted' : favorable ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-300')}>{change == null ? 'Change unavailable' : `${change > 0 ? '+' : ''}${metricNumber(change)}%`} <span className="text-xs text-theme-muted">{before != null ? `vs. ${metricNumber(before)} ${metric.unit}` : 'Reference not recorded'}</span></p>}</div>;
         })}</div>
     </section>;
 }

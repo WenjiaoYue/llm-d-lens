@@ -1,4 +1,5 @@
 import json
+import sys
 from copy import deepcopy
 
 import pytest
@@ -29,6 +30,39 @@ def metrics(count=4, success=3, duration=10):
         "success_count": success,
         "failure_count": count - success,
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("in_cluster", [False, True])
+async def test_aiperf_evaluation_invocation(tmp_path, monkeypatch, in_cluster):
+    from llm_d_lens.evaluation.router import _execute_aiperf_invocation
+    from llm_d_lens.simulation import incluster
+    from llm_d_lens.simulation.backends.aiperf import AIPerfBackend
+    from llm_d_lens.simulation.process import execute_command
+
+    async def prepare(_backend, context):
+        context.progress(0, "Preparing executable")
+        return sys.executable
+
+    async def pod(*, namespace, cluster_id, task_dir, executable, args, artifact_dir, timeout_seconds, context):
+        assert (namespace, cluster_id, task_dir, executable) == ("bench", "test-cluster", tmp_path, "aiperf")
+        context.progress(25, "Pod ready")
+        return await execute_command(sys.executable, args, artifact_dir, timeout_seconds, context)
+
+    monkeypatch.setitem(_execute_aiperf_invocation.__globals__, "_has_k8s_cluster_target", lambda _: in_cluster)
+    monkeypatch.setattr(AIPerfBackend, "prepare_executable", prepare)
+    monkeypatch.setattr(incluster, "execute_command_in_pod", pod)
+    run = {}
+    result = await _execute_aiperf_invocation(
+        run=run,
+        workspace=tmp_path,
+        args=["-c", "print('measurement complete')"],
+        namespace="bench",
+        cluster_id="test-cluster",
+        environment={},
+    )
+    assert result == (0, "measurement complete\n", "")
+    assert ("Pod ready" if in_cluster else "Preparing executable") in run["harness_logs"]
 
 
 def test_goodput_requires_joint_attainment_and_counts_failure_window():

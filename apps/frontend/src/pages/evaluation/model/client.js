@@ -95,6 +95,22 @@ export function getEvaluationDetails(evaluationId) {
     return evaluationApi(`/api/v1/evaluate/workflow-runs/${encodeURIComponent(evaluationId)}/details`);
 }
 
+export function getBenchmarkRun(runId) {
+    return evaluationApi(`/api/v1/evaluate/runs/${encodeURIComponent(runId)}`);
+}
+
+export function listEvaluationRunArtifacts(runId) {
+    return evaluationApi(`/api/v1/evaluate/runs/${encodeURIComponent(runId)}/artifacts`);
+}
+
+export function getEvaluationRunArtifact(runId, artifactName) {
+    const encodedPath = String(artifactName || '')
+        .split('/')
+        .map((segment) => encodeURIComponent(segment))
+        .join('/');
+    return evaluationApi(`/api/v1/evaluate/runs/${encodeURIComponent(runId)}/artifacts/${encodedPath}`);
+}
+
 export function runEvaluationAction(run, action) {
     const collection = run.kind === "workflow" ? "workflow-runs" : "runs";
     const suffix = action === "delete" ? "" : `/${encodeURIComponent(action)}`;

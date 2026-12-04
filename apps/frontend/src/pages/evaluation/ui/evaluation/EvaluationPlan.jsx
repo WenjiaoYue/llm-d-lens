@@ -3,7 +3,7 @@ import { Layers, Activity, Server } from 'lucide-react';
 import { benchmarkSummary } from '../../model/benchmarkSettings';
 import { comparisonName } from '../../model/domain';
 
-const panelClass = 'rounded-2xl border border-slate-700/60 bg-white p-4 shadow-lg shadow-black/10 sm:p-5 dark:border-slate-700/60 dark:bg-gradient-to-br dark:from-slate-900/80 dark:to-slate-950/40';
+const panelClass = 'rounded-2xl border border-slate-700/60 bg-white p-4 shadow-lg shadow-black/10 sm:p-5 dark:border-slate-700/60 dark:bg-slate-950/80 dark:bg-gradient-to-br dark:from-slate-900/80 dark:to-slate-950/40';
 const editClass = 'rounded-lg border border-slate-700 px-3 py-2 text-xs text-[#4b5563] hover:border-[#9ca3af] hover:text-[#374151] dark:text-cyan-200 dark:hover:border-cyan-500/50';
 
 export default function EvaluationPlan({
@@ -32,7 +32,7 @@ export default function EvaluationPlan({
             <button type="button" onClick={onEditSetup} className={editClass}>Edit setup</button>
         </header>
 
-        <section className="relative overflow-hidden rounded-2xl border border-cyan-400/25 bg-white p-5 sm:p-6 dark:border-cyan-400/25 dark:bg-gradient-to-br dark:from-cyan-500/15 dark:via-sky-500/5 dark:to-slate-950">
+        <section className="relative overflow-hidden rounded-2xl border border-cyan-400/25 bg-white p-5 sm:p-6 dark:border-cyan-400/25 dark:bg-slate-950 dark:bg-gradient-to-br dark:from-cyan-500/15 dark:via-sky-500/5 dark:to-slate-950">
             <p className="text-lg font-semibold text-[#037ffc] dark:text-cyan-100">{targets.length} benchmark {targets.length === 1 ? 'task' : 'tasks'}{!existing && ' · sequential'}</p>
             <p className="mt-2 text-xs leading-6 text-slate-300">
                 {hasStages ? `${targets.length} targets × ${matrix.length || 1} input/output points × ${stages.length} load stages = ${counts.measurements} measured combinations.` : 'Stage count and duration come from the workload.'}

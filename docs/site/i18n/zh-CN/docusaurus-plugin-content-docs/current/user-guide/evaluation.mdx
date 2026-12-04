@@ -48,6 +48,8 @@ DRA 或未知资源身份需显式指定副本数，不推断等设备预算。
 
 ## 比较多个部署配置
 
+使用官方源和 vLLM 时，打开 **Guide** 下拉框，直接勾选兼容的 Guide，即可在同一份部署中组合优化。例如，选择 P/D 分离、精确前缀缓存路由和分层前缀缓存，再填写每个副本的 CPU 缓存容量。P/D 会替换单池拓扑。保留 **Full Guide** 即可压测这套组合；需要独立运行另一份配置做对照时，才使用 **Add a separate comparison configuration**。
+
 1. 打开 **Evaluation → New Task**，选择 **Deploy configurations（部署配置）**。
 2. 在 **Select（选择）**中勾选要比较的配置，使用相同集群和模型。
 3. 还没有配置时，点击 **Create configuration（创建配置）**，选择[评测方案](/evaluation/guides)、设置资源并生成 YAML。

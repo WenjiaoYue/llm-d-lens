@@ -6,6 +6,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { AuthContext } from '../../auth/AuthContext.js';
 import { EVALUATION_TRANSFER_KEYS } from '../model/transfer.js';
 import EvaluationDashboard from './EvaluationDashboard.jsx';
+import EvaluationConfigurationEditor from './EvaluationConfigurationEditor.jsx';
 import EvaluationTaskWizard, { DeploymentPlanReview } from './EvaluationTaskWizard.jsx';
 import OptimizationEvaluationDetails from './OptimizationEvaluationDetails.jsx';
 
@@ -357,6 +358,35 @@ function wizardJson(body, status = 200) {
         headers: { 'Content-Type': 'application/json' },
     });
 }
+
+test('adding P/D retains both selected guide optimizations in one editor', async (context) => {
+    const ids = ['optimized-baseline', 'pd-disaggregation', 'precise-prefix-cache-routing', 'tiered-prefix-cache'];
+    const editorResources = {
+        catalog: { guides: ids.map(id => ({ id, accelerators: [{ id: 'test-device', modelServers: [{ id: 'vllm', variants: ['base'] }] }] })) },
+        capabilities: { providers: ids.map(id => ({ id, accelerators: ['test-device'] })) },
+    };
+    await withWizardDom(context, null, async url => baseWizardFetch(String(url)) || wizardJson({}), async ({ root, doc, clickButton }) => {
+        await act(async () => root.render(createElement(EvaluationConfigurationEditor, {
+            initialGuide: ids[0], editorResources, sharedContext: { model: 'test/model', modelServer: 'vllm' },
+        })));
+        const control = label => domReactProps(findDomElements(doc.body, element => domReactProps(element)['aria-label'] === label)[0]);
+        await clickButton(/^Guide1 selected$/);
+        const overlays = ids.slice(2);
+        for (const label of overlays) {
+            assert.equal(control(label).disabled, false);
+            await act(async () => control(label).onClick());
+        }
+        const topology = ids[1];
+        assert.equal(control(topology).disabled, false);
+        await act(async () => control(topology).onClick());
+        assert.equal(control(topology)['aria-checked'], true);
+        for (const label of overlays) assert.equal(control(label)['aria-checked'], true);
+        assert.equal(control('Composed CPU cache per replica (GiB)').value, '16');
+        await act(async () => control(overlays[1]).onClick());
+        assert.equal(control(overlays[1])['aria-checked'], false);
+        assert.equal(control(overlays[0])['aria-checked'], true);
+    });
+});
 
 function baseWizardFetch(url) {
     if (url.startsWith('/api/cluster/clusters')) {

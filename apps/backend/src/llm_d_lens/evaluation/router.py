@@ -4845,19 +4845,44 @@ def _harness_kubernetes_no_proxy_command() -> str:
     return f"python -c {shlex.quote(script)} || exit $?;"
 
 
+def _harness_sharegpt_chat_command() -> str:
+    loop = "            for conversation in data[self.data_key]:\n"
+    role = '                role = SHAREGPT_HF_CHAT_ROLE_MAP.get(conversation[self.role_key], "user")'
+    original = loop + role
+    normalized = (
+        loop
+        + "                if isinstance(conversation, str):\n"
+        + "                    import json\n"
+        + "                    conversation = json.loads(conversation)\n"
+        + role
+    )
+    script = (
+        "from importlib.util import find_spec; from pathlib import Path; "
+        "path = Path(find_spec('inference_perf').origin).parent / 'datagen/dataset/hf_sharegpt_datagen.py'; "
+        "text = path.read_text(encoding='utf-8') if path.is_file() else ''; "
+        f"before = {original!r}; after = {normalized!r}; "
+        "path.write_text(text.replace(before, after, 1), encoding='utf-8') if text.count(before) == 1 else None"
+    )
+    return f'if [ "${{LLMDBENCH_HARNESS_NAME:-}}" = inference-perf ]; then python -c {shlex.quote(script)} || exit $?; fi;'
+
+
 def _patch_harness_kubernetes_no_proxy(root: Path) -> None:
     """Carry the SDK compatibility fix into newly rendered harness Pods."""
     template = root / "config/templates/jinja/20_harness_pod.yaml.j2"
     anchor = "{{ harness_command }}"
     marker = "{# Lens: preserve Kubernetes client NO_PROXY in the harness image. #}\n"
+    sharegpt_marker = "{# Lens: normalize serialized ShareGPT chat turns in inference-perf. #}\n"
     with template.open("r+", encoding="utf-8") as stream:
         current_host().try_lock(stream)
         text = stream.read()
-        if marker in text:
+        if marker in text and sharegpt_marker in text:
             return
         if text.count(anchor) != 1:
             raise ValueError("Benchmark harness template has no unique harness_command; cannot install proxy fix")
-        patched = marker + text.replace(anchor, f"{_harness_kubernetes_no_proxy_command()} {anchor}", 1)
+        patched = text
+        if marker not in patched:
+            patched = marker + patched.replace(anchor, f"{_harness_kubernetes_no_proxy_command()} {anchor}", 1)
+        patched = sharegpt_marker + patched.replace(anchor, f"{_harness_sharegpt_chat_command()} {anchor}", 1)
         stream.seek(0)
         stream.write(patched)
         stream.truncate()
@@ -7122,7 +7147,7 @@ async def _execute_aiperf_invocation(
         log_lines.append(line)
         run["harness_logs"] = "\n".join(log_lines[-120:])[-8000:]
 
-    context = RunContext(cancel_event=asyncio.Event(), log=_log)
+    context = RunContext(cancel_event=asyncio.Event(), log=_log, progress=lambda _percent, message: _log(message))
     timeout = int(run.get("wait_timeout_seconds") or 1800)
     if _has_k8s_cluster_target(dict(environment)) and namespace:
         result = await execute_command_in_pod(
@@ -7140,14 +7165,13 @@ async def _execute_aiperf_invocation(
         result = await execute_command(
             executable=executable,
             args=args,
-            cwd=workspace,
             artifact_dir=artifact_dir,
             timeout_seconds=timeout,
             context=context,
         )
     stdout = result.stdout_path.read_text(encoding="utf-8", errors="replace") if result.stdout_path.is_file() else ""
     stderr = result.stderr_path.read_text(encoding="utf-8", errors="replace") if result.stderr_path.is_file() else ""
-    return result.returncode, stdout[-4000:], stderr[-4000:]
+    return result.return_code, stdout[-4000:], stderr[-4000:]
 
 
 async def _execute_aiperf_run(
@@ -9860,11 +9884,8 @@ _EVALUATION_AI_SYSTEM_PROMPT = (
     "Analyze the provided JSON Telemetry & Hardware Evidence Pack strictly using recorded measurements and "
     "hardware topology facts. Never invent unmeasured metrics, never recommend RDMA flags if the recorded "
     "interconnect path is TCP-only, and never recommend exceeding available cluster accelerators unless explicitly "
-    return re.sub(
-        r"(?i)(api[_ -]?key|authorization|bearer|token)\s*[:=]\s*[^\s,}\"']+",
-        r"\1=[REDACTED]",
-        scrubbed,
-    )ed Action Plan** — Concrete vLLM flags (`--max-num-seqs`, `--gpu-memory-utilization`, "
+    "discussing capacity expansion. Give a prioritized action plan grounded in the evidence. "
+    "Where appropriate, recommend concrete vLLM flags (`--max-num-seqs`, `--gpu-memory-utilization`, "
     "`--max-num-batched-tokens`), EPP routing scorer weights, P/D replica ratios, or Guide selection changes."
 )
 

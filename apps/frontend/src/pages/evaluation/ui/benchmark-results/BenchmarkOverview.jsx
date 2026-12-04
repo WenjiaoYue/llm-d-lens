@@ -24,7 +24,7 @@ function ViewDataButton({ label, columns, rows, onOpen }) {
     );
 }
 
-function StageNavigator({ details, caseStages, selected, onSelect }) {
+function StageNavigator({ details, caseStages, selected, onSelect, onInspectResources }) {
     const [orderMode, setOrderMode] = useState('load');
     const [compareAdjacent, setCompareAdjacent] = useState(false);
 
@@ -72,6 +72,11 @@ function StageNavigator({ details, caseStages, selected, onSelect }) {
                         <Button type="button" variant={compareAdjacent ? 'primary' : 'secondary'} size="xs" onClick={() => setCompareAdjacent(v => !v)}>
                             <ArrowLeftRight className="h-3.5 w-3.5" />
                             <span>Compare adjacent load</span>
+                        </Button>
+                    )}
+                    {onInspectResources && activeStage?.window && (
+                        <Button type="button" variant="ghost" size="xs" onClick={() => onInspectResources(activeStage)}>
+                            <span>Replay in Resources</span>
                         </Button>
                     )}
                 </div>
@@ -208,7 +213,7 @@ function DetailedDiagnosticCharts({ caseStages, selected }) {
     );
 
     const chartRows = useMemo(() => sorted.map(stage => {
-        const load = Number(stage.load);
+        const load = stage.load != null ? Number(stage.load) : (stage.sequence ?? 1);
         const outTps = readResultMetric(stage, 'throughput').value;
         const inTps = readResultMetric(stage, 'inputThroughput').value;
         const totTps = readResultMetric(stage, 'totalThroughput').value;
@@ -925,21 +930,25 @@ export function BottleneckForensicsPanel({ details, runs, selected, onCaseSelect
     );
 }
 
-export default function BenchmarkOverview({details,runs,onSelect,selected,guideType,onInspect,onCaseSelect}) {
+export default function BenchmarkOverview({details,runs,onSelect,selected,guideType,onInspect,onCaseSelect,onInspectResources}) {
     const points = experimentPoints(runs);
     const run = selected || points[0];
     const caseStages = useMemo(
         () => points.filter(r => r.caseId === run?.caseId && r.stage && r.load != null && (run?.isl == null || r.isl === run.isl)),
         [points, run],
     );
+    const diagnosticStages = useMemo(
+        () => caseStages.length >= 2 ? caseStages : (run ? [run] : []),
+        [caseStages, run],
+    );
     return <div className="space-y-6">
-        <div className="flex flex-wrap items-baseline justify-between gap-4"><span className="text-xs text-slate-500">{new Set(points.map(r=>r.caseId)).size} configurations · {points.length} measured points</span></div>
+        <div className="flex flex-wrap items-baseline justify-between gap-4"><span className="text-xs text-theme-muted">{new Set(points.map(r=>r.caseId)).size} configurations · {points.length} measured points</span></div>
         {points.length ? <>
             <GuideCoreMetrics details={details} runs={runs} selected={run} guideType={guideType} onSelect={onSelect} onInspect={onInspect}/>
             <BottleneckForensicsPanel details={details} runs={runs} selected={run} onCaseSelect={onCaseSelect} />
             <BenchmarkFrontier runs={runs} selected={run} onSelect={onSelect}/>
-            {caseStages.length >= 2 && <StageNavigator details={details} caseStages={caseStages} selected={run} onSelect={onSelect} />}
-            {caseStages.length >= 2 && <DetailedDiagnosticCharts caseStages={caseStages} selected={run} />}
-        </> : <p className="py-16 text-center text-sm text-slate-500">No measured results are available yet.</p>}
+            {caseStages.length >= 2 && <StageNavigator details={details} caseStages={caseStages} selected={run} onSelect={onSelect} onInspectResources={onInspectResources} />}
+            {diagnosticStages.length >= 1 && <DetailedDiagnosticCharts caseStages={diagnosticStages} selected={run} />}
+        </> : <p className="py-16 text-center text-sm text-theme-muted">No measured results are available yet.</p>}
     </div>;
 }

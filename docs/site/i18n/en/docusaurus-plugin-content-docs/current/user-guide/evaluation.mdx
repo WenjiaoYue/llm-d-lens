@@ -67,6 +67,8 @@ select it again in Evaluation.
 
 ## Compare deployment configurations
 
+For one combined deployment with the official source and vLLM, open **Guide** and select compatible guides in the same dropdown. For example, select P/D disaggregation, precise prefix-cache routing, and tiered prefix cache, then enter the CPU cache capacity per replica. P/D replaces the single-pool topology. Keep **Full Guide** selected to benchmark the combination; use **Add a separate comparison configuration** for an independent run.
+
 1. Open **Evaluation → New Task** and choose **Deploy configurations**.
 2. On **Select**, choose the saved configurations to compare. Use configurations for the same cluster and model.
 3. Need a configuration? Click **Create configuration**, select a [Guide](/evaluation/guides), configure resources, and generate the YAML.
