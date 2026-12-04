@@ -14,7 +14,7 @@ import { recommendationBudget, selectedOptimizationPlan, withRecommendationBudge
 // (optional recommendation), then publish an immutable artifact for Evaluate.
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, ArrowLeft, ChevronRight, FileCode, Loader2, Send, Trash2, Upload, WandSparkles, X } from 'lucide-react';
+import { AlertTriangle, ArrowLeft, CheckCircle2, ChevronRight, FileCode, Loader2, Send, Trash2, Upload, WandSparkles, X } from 'lucide-react';
 import { loadGuideCatalog, planGuideDeployment, prepareGuideSource } from './OptimizationWorkspace/guidePlanningBackend';
 import { checkAicSupport, searchAicCandidates } from './OptimizationWorkspace/candidateBackend';
 import { loadClusterOverview, loadClusters, selectCluster } from './OptimizationWorkspace/clusterBackend';
@@ -485,6 +485,14 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
     const explicitGuideVariant = useRef(initialArtifact?.deployable_configuration?.provider_ref || null);
     const [customRows, setCustomRows] = useState([]);
     const [guideSettings, setGuideSettings] = useState({});
+    const [guideComposition, setGuideComposition] = useState(() => {
+        const saved = initialArtifact?.deployable_configuration?.content?.guideComposition || {};
+        return {
+            precisePrefixRouting: Boolean(saved.precisePrefixRouting),
+            nativeCpuCacheEnabled: saved.nativeCpuCacheGiB != null,
+            nativeCpuCacheGiB: saved.nativeCpuCacheGiB != null ? String(saved.nativeCpuCacheGiB) : '16',
+        };
+    });
     const [disaggregatedSet, setDisaggregatedSet] = useState({});
     const [sliceSweep, setSliceSweep] = useState({ enabled: false, counts: [] });
     const [preparedSourceCommit, setPreparedSourceCommit] = useState(null);
@@ -620,6 +628,12 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
         setMaxNumBatchedTokens(values.maxNumBatchedTokens);
         setCustomRows(configurationCustomRows(content));
         setGuideSettings(content.guideSettings || {});
+        const savedComp = content.guideComposition || {};
+        setGuideComposition({
+            precisePrefixRouting: Boolean(savedComp.precisePrefixRouting),
+            nativeCpuCacheEnabled: savedComp.nativeCpuCacheGiB != null,
+            nativeCpuCacheGiB: savedComp.nativeCpuCacheGiB != null ? String(savedComp.nativeCpuCacheGiB) : '16',
+        });
         setDisaggregatedSet(content.disaggregatedSet || {});
         if (content.runtime?.image) {
             setImage(content.runtime.image);
@@ -1023,11 +1037,40 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
         return { state: 'ready' };
     }, [modelSource, modelCacheVolumesLoading, modelCacheEntriesLoading, modelCacheVolumesError, modelCacheVolumeId, modelCacheEntriesError, model, modelCacheEntries, sharedContext?.cacheValidation]);
 
+    const canComposeGuides = guideSourceMode === 'official' && selection.modelServer === 'vllm';
+    const supportsPreciseComposition = canComposeGuides
+        && ['optimized-baseline', 'pd-disaggregation', 'tiered-prefix-cache'].includes(selection.guide);
+    const supportsCpuCacheComposition = canComposeGuides
+        && ['optimized-baseline', 'precise-prefix-cache-routing', 'pd-disaggregation'].includes(selection.guide);
+    const pdTarget = isPd ? 'optimized-baseline' : 'pd-disaggregation';
+    const pdAccelerator = guides.find(guide => guide.id === pdTarget && guide.deploymentCapability)?.accelerators?.find(accelerator => accelerator.id === selection.accelerator && accelerator.modelServers.some(server => server.id === selection.modelServer));
+    const supportsPdComposition = supportsCpuCacheComposition && Boolean(pdAccelerator);
+    const selectedGuideIds = new Set([selection.guide,
+        supportsPreciseComposition && guideComposition.precisePrefixRouting && 'precise-prefix-cache-routing',
+        supportsCpuCacheComposition && guideComposition.nativeCpuCacheEnabled && 'tiered-prefix-cache',
+    ].filter(Boolean));
+    const guideRestriction = guide => {
+        if (!guide.deploymentCapability) return 'No deployment provider is available.';
+        if (!selection.guide || selectedGuideIds.has(guide.id)) {
+            return guide.id === selection.guide && selectedGuideIds.size > 1 && !(isPd && supportsPdComposition)
+                ? 'Remove the additional guides first, or clear the selection.' : '';
+        }
+        if (!canComposeGuides) return 'Combining guides requires the official source and vLLM. Clear the selection to change guides.';
+        if (!guide.accelerators?.some(item => item.id === selection.accelerator && item.modelServers.some(server => server.id === selection.modelServer))) return 'Unavailable for the selected accelerator and runtime.';
+        if ((guide.id === 'pd-disaggregation' && supportsPdComposition)
+            || (guide.id === 'precise-prefix-cache-routing' && supportsPreciseComposition)
+            || (guide.id === 'tiered-prefix-cache' && supportsCpuCacheComposition)) return '';
+        return 'These templates cannot be combined. Clear the selection to use this guide separately.';
+    };
     const configurationInputErrors = validateConfigurationInputs({
         ...topologyInputs, modelServer: selection.modelServer, guideVariant, guideVariants, guideSettings, customRows,
         runtime: { image, maxModelLen, maxNumSeqs, gpuMemoryUtilization, blockSize, maxNumBatchedTokens },
         availableAccelerators: clusterHardware?.usableGpuCount ?? clusterHardware?.availableGpuCount,
     });
+    const cacheCapacity = Number(guideComposition.nativeCpuCacheGiB);
+    if (supportsCpuCacheComposition && guideComposition.nativeCpuCacheEnabled && !(cacheCapacity > 0 && cacheCapacity <= 1024)) {
+        configurationInputErrors.push({ field: 'guideComposition', message: 'Enter a positive CPU cache capacity of at most 1024 GiB per replica.' });
+    }
     if (isPd && !pdSweepResult.errors.length) {
         try { expandSliceVariants(pdSweepResult.variants, sweepCounts, singleConfiguration ? 1 : MAX_EVALUATION_CONFIGURATIONS); }
         catch (error) { configurationInputErrors.push({ field: 'topologies', message: error.message }); }
@@ -1035,6 +1078,9 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
     if (embedded && onPublished && !singleConfiguration && !deployOnPublish) {
         try { selectedOptimizationPlan(selection.guide, optimizationSelection); }
         catch (error) { configurationInputErrors.push({ field: 'optimizationSelection', message: error.message }); }
+        if (!optimizationSelection.includes('full') && ((supportsPreciseComposition && guideComposition.precisePrefixRouting) || (supportsCpuCacheComposition && guideComposition.nativeCpuCacheEnabled))) {
+            configurationInputErrors.push({ field: 'optimizationSelection', message: 'Select Full Guide to evaluate the combined deployment. Reference scenarios run separately.' });
+        }
     }
     if (!model.trim()) configurationInputErrors.push({ field: embedded ? 'setup' : 'model', message: 'Select a model in Setup.' });
     if (!connectedCluster?.sessionId) configurationInputErrors.push({ field: embedded ? 'setup' : 'cluster', message: 'Select a ready cluster.' });
@@ -1055,12 +1101,17 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
         setPlanResult(null);
     }, [sharedContext?.modelServer]);
 
-    const selectGuide = (guide) => {
+    const selectGuide = (guide, preferredAccelerator) => {
         setGuideSettings({});
+        setGuideComposition((current) => ({
+            ...current,
+            precisePrefixRouting: guide === 'precise-prefix-cache-routing' ? false : current.precisePrefixRouting,
+            nativeCpuCacheEnabled: guide === 'tiered-prefix-cache' ? false : current.nativeCpuCacheEnabled,
+        }));
         setDisaggregatedSet({});
         setSliceSweep({ enabled: false, counts: [] });
         const next = guides.find((item) => item.id === guide);
-        const accelerator = next?.accelerators?.[0];
+        const accelerator = preferredAccelerator || next?.accelerators?.[0];
         setSelection({
             guide,
             accelerator: accelerator?.id || '',
@@ -1072,6 +1123,21 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
     const selectAccelerator = (accelerator) => {
         const next = accelerators.find((item) => item.id === accelerator);
         setSelection((current) => ({ ...current, accelerator, modelServer: sharedContext?.modelServer?.toLowerCase() || next?.modelServers?.[0]?.id || '' }));
+    };
+
+    const toggleGuide = id => {
+        if (!id || (id === selection.guide && selectedGuideIds.size === 1)) {
+            selectGuide('');
+            setGuideComposition(current => ({ ...current, precisePrefixRouting: false, nativeCpuCacheEnabled: false }));
+        } else if (!selection.guide) {
+            selectGuide(id);
+        } else if (id === 'pd-disaggregation') {
+            selectGuide(pdTarget, pdAccelerator);
+            if (selection.guide === 'precise-prefix-cache-routing') setGuideComposition(current => ({ ...current, precisePrefixRouting: true }));
+        } else {
+            const key = id === 'precise-prefix-cache-routing' ? 'precisePrefixRouting' : 'nativeCpuCacheEnabled';
+            setGuideComposition(current => ({ ...current, [key]: !current[key] }));
+        }
     };
 
     // The volume object backing modelCacheVolumeId, when in "auto-cache" mode.
@@ -1094,11 +1160,24 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
         }
     };
 
+    const effectiveGuideComposition = useMemo(() => {
+        const next = {};
+        if (supportsPreciseComposition && guideComposition.precisePrefixRouting) {
+            next.precisePrefixRouting = true;
+        }
+        if (supportsCpuCacheComposition && guideComposition.nativeCpuCacheEnabled) {
+            const parsed = Number(guideComposition.nativeCpuCacheGiB);
+            if (Number.isFinite(parsed) && parsed > 0) next.nativeCpuCacheGiB = parsed;
+        }
+        return Object.keys(next).length ? next : null;
+    }, [supportsPreciseComposition, supportsCpuCacheComposition, guideComposition]);
+
     const planningRequest = (current, replicaCount, tpCount, prefillReplicaCount = Number(prefillReplicas), prefillTpCount = Number(prefillTensorParallelSize), guideSelection = selection, dsSettings = disaggregatedSet) => ({
         ...guideSelection,
         resourceBasis,
         recommendationGpuCount: budget,
         guideSettings: normalizeGuideSettings(guideSelection.guide, guideVariant, guideSettings),
+        ...(effectiveGuideComposition ? { guideComposition: effectiveGuideComposition } : {}),
         ...(supportsDisaggregatedSet ? { disaggregatedSet: { ...dsSettings, sliceRouting: dsSettings.sliceRouting === 'filter' ? 'filter' : 'prefer' } } : {}),
         ...(guideSourceMode === 'official' && preparedSourceCommit ? { expectedSourceCommit: preparedSourceCommit } : {}),
         source: guideSourceMode === 'local'
@@ -1156,7 +1235,7 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
         if (entry.decodeTensorParallelSize) setTensorParallelVariants(String(entry.decodeTensorParallelSize));
         setPlanResult(null);
     };
-    const previewInputs = JSON.stringify({ selection, model, modelSource, modelPath, image, guideSourceMode, localGuidePath, remoteGuideRepository, remoteGuideRef, remoteGuidePath, replicas, tensorParallelSize, prefillReplicas, prefillTensorParallelSize, replicaVariants, tensorParallelVariants, pdSweep, guideVariant, guideSettings, disaggregatedSet, maxModelLen, maxNumSeqs, gpuMemoryUtilization, blockSize, maxNumBatchedTokens, customParametersText });
+    const previewInputs = JSON.stringify({ selection, model, modelSource, modelPath, image, guideSourceMode, localGuidePath, remoteGuideRepository, remoteGuideRef, remoteGuidePath, replicas, tensorParallelSize, prefillReplicas, prefillTensorParallelSize, replicaVariants, tensorParallelVariants, pdSweep, guideVariant, guideSettings, effectiveGuideComposition, disaggregatedSet, maxModelLen, maxNumSeqs, gpuMemoryUtilization, blockSize, maxNumBatchedTokens, customParametersText });
     useEffect(() => { setPlanResult(null); setEditedManifest(null); setServerFieldErrors([]); }, [previewInputs]);
 
     useEffect(() => {
@@ -1293,6 +1372,7 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
                     schema_version: '1.0',
                     type: isPd ? 'pd' : 'baseline',
                     guide_settings: normalizeGuideSettings(workload.guide, guideVariant, guideSettings),
+                    ...(effectiveGuideComposition ? { guide_composition: effectiveGuideComposition } : {}),
                     disaggregated_set: variantPlan.disaggregatedSet,
                     candidate_source: { name: sourceName },
                     target: { model: workload.model, cluster_id: targetCluster.serverId, cluster_name: targetCluster.name },
@@ -1732,9 +1812,13 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
                             <div className={`grid gap-3 ${singleConfiguration ? 'md:grid-cols-2' : 'md:grid-cols-3'}`}>
                                 <ConfigurationField field="guide">
                                     <span className={labelClass}>Guide</span>
-                                    <select className={inputClass} value={selection.guide} onChange={(event) => selectGuide(event.target.value)}>
-                                        {guides.map((guide) => <option key={guide.id} value={guide.id} disabled={!guide.deploymentCapability}>{guide.label || guide.id}{guide.deploymentCapability ? '' : ' (not deployable)'}</option>)}
-                                    </select>
+                                    <MultiSelectDropdown variant="field" label="Guide" options={guides.map(guide => guide.id)} selected={selectedGuideIds} onChange={toggleGuide}
+                                        formatLabel={id => guides.find(guide => guide.id === id)?.label || id} emptyLabel="Select guides" clearLabel="Clear selection"
+                                        disabledOptions={new Set(guides.filter(guideRestriction).map(guide => guide.id))}
+                                        optionDescription={id => guideRestriction(guides.find(guide => guide.id === id)) || ({
+                                            'tiered-prefix-cache': supportsCpuCacheComposition ? 'Native CPU KV cache offload' : '',
+                                            'pd-disaggregation': 'Separate prefill and decode pools instead of a single pool.',
+                                        })[id]} />
                                     {selectedGuide && !selectedGuide.deploymentCapability && <p className="mt-1 text-[10px] text-amber-300">No end-to-end Deploy provider is registered.</p>}
                                 </ConfigurationField>
                                 <ConfigurationField field="accelerator">
@@ -1761,6 +1845,11 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
                         {!['pd-disaggregation', 'tiered-prefix-cache'].includes(selection.guide) && guideVariants.length > 1 && <div className="mt-3 grid gap-3 md:grid-cols-2">
                                 <ConfigurationField field="guideVariant"><span className={labelClass}>Guide variant</span><select className={inputClass} value={guideVariant} onChange={event => setGuideVariant(event.target.value)}>{guideVariants.map(variant => <option key={variant} value={variant}>{variantLabel(variant)}</option>)}</select></ConfigurationField>
                             </div>}
+                        {supportsCpuCacheComposition && guideComposition.nativeCpuCacheEnabled && <label className="mt-3 block max-w-xs">
+                            <span className={labelClass}>CPU cache per replica (GiB)</span>
+                            <input type="number" min="0.5" max="1024" step="0.5" aria-label="Composed CPU cache per replica (GiB)" className={inputClass}
+                                value={guideComposition.nativeCpuCacheGiB} onChange={event => setGuideComposition(current => ({ ...current, nativeCpuCacheGiB: event.target.value }))} />
+                        </label>}
                         <div className="mt-3 grid gap-3 md:grid-cols-3">
                             <ConfigurationField field="guideSourceMode">
                                 <span className={labelClass}>Reference source</span>
