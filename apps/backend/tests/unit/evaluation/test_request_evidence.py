@@ -13,6 +13,27 @@ from llm_d_lens.evaluation.request_evidence import (
 )
 
 
+@pytest.mark.parametrize("stage_fields", [{}, {"stages": []}])
+def test_shared_prefix_empty_stages_require_rate_auto_tuning(stage_fields):
+    from pydantic import ValidationError
+
+    from llm_d_lens.evaluation.models import BenchmarkSpec
+
+    workload = {
+        "num_groups": 1,
+        "num_prompts_per_group": 1,
+        "system_prompt_len": 1,
+        "question_len": 1,
+        "output_len": 1,
+        **stage_fields,
+    }
+    spec = BenchmarkSpec(shared_prefix=workload, auto_tune={"axis": "rate"})
+    assert spec.shared_prefix.stages == []
+    for auto_tune in (None, {"axis": "concurrency"}, {"axis": "rate", "enabled": False}):
+        with pytest.raises(ValidationError, match="requires non-empty stages"):
+            BenchmarkSpec(shared_prefix=workload, auto_tune=auto_tune)
+
+
 def request(start=0, first=0.1, end=0.2, tokens=3, error=None, stage=0):
     return {
         "start_time": start,
@@ -555,6 +576,13 @@ async def test_pr161_aiperf_014_stage_breakdown_forensics_and_ai_diagnosis(tmp_p
     assert "lens-mk-supersecret12345" not in compressed
     assert "[REDACTED" in compressed
     assert isinstance(json.loads(compressed), dict)
+
+    quoted = {"notes": ['token: "secret value"', {"api_key": "private-value"}]}
+    assert json.loads(eval_router._serialize_evaluation_evidence_pack(quoted)) == {
+        "notes": ["token=[REDACTED]", {"api_key": "[REDACTED]"}]
+    }
+    assert json.loads(eval_router._serialize_evaluation_evidence_pack(quoted, max_chars=20)) == {"truncated": True}
+    assert eval_router._serialize_evaluation_evidence_pack(quoted, max_chars=2) == "{}"
 
     workflow_record = {
         "id": "wf-ai-1",

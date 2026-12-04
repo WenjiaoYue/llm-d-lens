@@ -251,6 +251,8 @@ asyncio.run(main())
   </TabItem>
 </Tabs>
 
+`BenchmarkSpec.shared_prefix.stages` accepts 1 to 50 rate stages. When `auto_tune.enabled` is true and `auto_tune.axis` is `rate`, the tuner generates the stages, so you may omit `stages` or pass `[]`.
+
 ### List benchmark scenarios and datasets
 
 List built-in Evaluation scenario archetypes (`chat`, `coding`, `coding-agent`, `rag`, `reasoning`), public/registered datasets (`sharegpt` and `TraceRegistry` entries), and supported harnesses (`inference-perf`, `aiperf`).

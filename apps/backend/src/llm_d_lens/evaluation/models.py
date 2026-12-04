@@ -124,7 +124,11 @@ class SharedPrefixWorkloadSpec(BaseModel):
     question_len: int = Field(ge=1, le=1_000_000, description="Per-request user question length in tokens")
     output_len: int = Field(ge=1, le=1_000_000, description="Generated output length in tokens")
     enable_multi_turn_chat: bool = False
-    stages: list[RateStage] = Field(min_length=1, max_length=50)
+    stages: list[RateStage] = Field(
+        default_factory=list,
+        max_length=50,
+        description="Rate stages; may be empty or omitted only when rate auto-tuning is enabled.",
+    )
     prefix_buckets: list[PrefixBucket] | None = Field(
         default=None,
         max_length=20,

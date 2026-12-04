@@ -9894,7 +9894,8 @@ _EVALUATION_AI_SYSTEM_PROMPT = (
 def _redact_evidence_text(text: str) -> str:
     scrubbed = re.sub(r"lens-mk-[A-Za-z0-9._-]+", "[REDACTED_TOKEN]", text)
     return re.sub(
-        r"(?i)(api[_ -]?key|authorization|bearer|token)\s*[:=]\s*[^\s,}\"']+",
+        r"(?i)(api[_ -]?key|authorization|bearer|token)\s*[:=]\s*(?:bearer\s+)?"
+        r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,}]+)""",
         r"\1=[REDACTED]",
         scrubbed,
     )
@@ -10011,13 +10012,31 @@ def _serialize_evaluation_evidence_pack(
 ) -> str:
     """7-step progressive compressor that preserves valid JSON and top verdicts/hardware facts."""
 
-    def _dump(obj: dict[str, Any]) -> str:
-        return _redact_evidence_text(json.dumps(obj, separators=(",", ":"), ensure_ascii=True, default=str))
+    def _redact(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {
+                _redact_evidence_text(str(key)): (
+                    "[REDACTED]"
+                    if re.fullmatch(r"api[_ -]?key|authorization|bearer|token", str(key), re.I)
+                    else _redact(item)
+                )
+                for key, item in value.items()
+            }
+        if isinstance(value, (list, tuple)):
+            return [_redact(item) for item in value]
+        if value is None or isinstance(value, (bool, float, int)):
+            return value
+        return _redact_evidence_text(str(value))
 
-    rendered = _dump(pack)
+    def _dump(obj: dict[str, Any]) -> str:
+        return json.dumps(obj, separators=(",", ":"), ensure_ascii=True)
+
+    if max_chars < 2:
+        raise ValueError("An evidence object requires at least two characters")
+    working = _redact(pack)
+    rendered = _dump(working)
     if len(rendered) <= max_chars:
         return rendered
-    working = json.loads(rendered)
 
     def step_1() -> None:
         for c in working.get("cases") or []:
@@ -10078,8 +10097,8 @@ def _serialize_evaluation_evidence_pack(
         if len(rendered) <= max_chars:
             return rendered
 
-    suffix = "...[truncated]"
-    return rendered[: max(0, max_chars - len(suffix))] + suffix
+    fallback = _dump({"truncated": True})
+    return fallback if len(fallback) <= max_chars else "{}"
 
 
 async def _execute_evaluation_ai_diagnosis(

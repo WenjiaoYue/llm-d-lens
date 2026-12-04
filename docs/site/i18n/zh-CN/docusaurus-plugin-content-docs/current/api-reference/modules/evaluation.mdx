@@ -256,6 +256,8 @@ HTTP 可调用对象为 `await llm_d_lens.evaluation.router.estimate_benchmark_t
   </TabItem>
 </Tabs>
 
+`BenchmarkSpec.shared_prefix.stages` 接受 1 至 50 个速率阶段。当 `auto_tune.enabled` 为 `true` 且 `auto_tune.axis` 为 `rate` 时，调优器会生成阶段，此时可以省略 `stages` 或传入 `[]`。
+
 ### 列出基准测试场景与数据集目录
 
 列出内置的 Evaluation 场景画像（`chat`、`coding`、`coding-agent`、`rag`、`reasoning`）、公开或已注册真实数据集（`sharegpt` 及 `TraceRegistry` 条目）以及支持的压测执行器（`inference-perf`、`aiperf`）。
