@@ -2488,6 +2488,8 @@ export function ServingTab({
     const promptCacheSplitSeries = useMemo(() => normalizeStageStackSeries(series, PROMPT_CACHE_STACK_KEYS), [series]);
     const promptSourceSeries = useMemo(() => normalizeStageStackSeries(series, PROMPT_SOURCE_STACK_KEYS), [series]);
     const forensics = telemetry?.forensics ?? EMPTY_OBJ;
+    // Pool scope (multi-pool Model Service): client rows stay Model Service-wide.
+    const poolScope = telemetry?.pool_scope ?? null;
     const stageView = useMemo(
         () => buildStageLatencyView(forensics, serverTelemetry, telemetry?.client_series),
         [forensics, serverTelemetry, telemetry?.client_series],
@@ -3758,13 +3760,16 @@ export function ServingTab({
                 title="TTFT Stage Decomposition"
                 alerts={sectionAlerts['s-ttft-decomp']}
                 subtitle={(() => {
+                    // Multi-pool Model Services: the top-level decomposition is the bottleneck pool's.
+                    const decompPool = ttftDecomp.pool && typeof ttftDecomp.pool === 'object' ? ttftDecomp.pool : null;
+                    const poolPrefix = decompPool ? `Bottleneck pool ${decompPool.name || decompPool.id} · ` : '';
                     if (ttftDecompView.rows.length === 0) {
-                        return 'EPP Processing / Scheduling + Prefill Queue / Queue Wait + Prefill Execution + API & Routing + KV Transfer (NIXL) + Decode First-Token + Gateway / Residual';
+                        return `${poolPrefix}EPP Processing / Scheduling + Prefill Queue / Queue Wait + Prefill Execution + API & Routing + KV Transfer (NIXL) + Decode First-Token + Gateway / Residual`;
                     }
                     if (ttftDecompView.isLegacyReadOnly) {
-                        return `Legacy read-only stage estimates (${ttftDecompView.barDefs.map((b) => b.label).join(' + ')})`;
+                        return `${poolPrefix}Legacy read-only stage estimates (${ttftDecompView.barDefs.map((b) => b.label).join(' + ')})`;
                     }
-                    return `Exact additive Mean TTFT (${ttftDecompView.barDefs.map((b) => b.label).join(' + ')})`;
+                    return `${poolPrefix}Exact additive Mean TTFT (${ttftDecompView.barDefs.map((b) => b.label).join(' + ')})`;
                 })()}
                 help="Exact additive Mean TTFT decomposition across sequential, non-overlapping wall-clock stages (computed from engine histogram sums divided by request counts), paired with a non-additive per-component marginal quantile reference table."
                 helpFormula={(() => {
@@ -4050,7 +4055,7 @@ export function ServingTab({
                                                 {marginalQuantiles.map((mq) => (
                                                     <tr key={mq.id || mq.label} className="hover:bg-theme-card/50">
                                                         <td className="px-2.5 py-1.5 font-medium text-theme-text">
-                                                            <span>{mq.label}</span>
+                                                            <span>{poolScope && mq.id === 'client_ttft' ? `${mq.label} (Model Service-wide)` : mq.label}</span>
                                                             {mq.conditional_offload && (
                                                                 <span className="ml-1.5 text-[10px] font-normal text-theme-muted">(offloaded reqs)</span>
                                                             )}
@@ -6028,7 +6033,9 @@ export function ServingTab({
                                     <EmptyState
                                         icon={<Network className="h-6 w-6" />}
                                         title="EPP telemetry unavailable"
-                                        message="Traffic either targeted a pod directly or EPP metrics were not scraped in this namespace."
+                                        message={poolScope?.attribution === 'namespace_inferred'
+                                            ? 'This run recorded EPP metrics only as a Model Service aggregate, so they cannot be shown per pool. Select Model Service to view them.'
+                                            : 'Traffic either targeted a pod directly or EPP metrics were not scraped in this namespace.'}
                                     />
                                 )}
                             </Panel>

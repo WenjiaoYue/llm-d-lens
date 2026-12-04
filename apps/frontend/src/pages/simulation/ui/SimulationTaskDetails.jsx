@@ -81,7 +81,10 @@ import {
     isFiniteMetricValue,
     numberAt,
     resolvePostRunTabNavigation,
+    resolveTelemetryPools,
+    SERVICE_ONLY_POST_RUN_TABS,
     scenarioDisplayName,
+    scopeTelemetryToPool,
     taskBackend,
     taskDataset,
     taskStatusChip,
@@ -2414,6 +2417,7 @@ export default function SimulationTaskDetails({ onNavigate }) {
     const [telemetryLoading, setTelemetryLoading] = useState(false);
     const [telemetryNotice, setTelemetryNotice] = useState('');
     const [postTab, setPostTab] = useState('overview');
+    const [poolScope, setPoolScope] = useState('');
     const [pendingScrollAnchor, setPendingScrollAnchor] = useState(null);
     const [systemInitialNode, setSystemInitialNode] = useState(undefined);
     const [analysisWindow, setAnalysisWindow] = useState('profiling');
@@ -2557,6 +2561,7 @@ export default function SimulationTaskDetails({ onNavigate }) {
         setTelemetry(null);
         setTelemetryNotice('');
         setPostTab('overview');
+        setPoolScope('');
         setSystemInitialNode(undefined);
         setAnalysisWindow('profiling');
         setActionError('');
@@ -2768,6 +2773,16 @@ export default function SimulationTaskDetails({ onNavigate }) {
     const effectiveTelemetry = useMemo(
         () => telemetry || (task ? deriveLegacyTelemetryFromTask(task) : null),
         [task, telemetry],
+    );
+    // Multi-pool Model Services: one workspace-level scope (Model Service or one InferencePool).
+    const telemetryPools = useMemo(() => resolveTelemetryPools(effectiveTelemetry), [effectiveTelemetry]);
+    // Requests, Workload and Logs cannot be split by pool: the scope is Model Service there, and the
+    // remembered pool choice comes back on the other tabs.
+    const serviceOnlyHint = telemetryPools.length > 1 ? (SERVICE_ONLY_POST_RUN_TABS[postTab] ?? null) : null;
+    const activePool = serviceOnlyHint ? null : (telemetryPools.find((p) => p.id === poolScope) || null);
+    const scopedTelemetry = useMemo(
+        () => (activePool ? scopeTelemetryToPool(effectiveTelemetry, activePool.id) : effectiveTelemetry),
+        [activePool, effectiveTelemetry],
     );
     const taskHardware = useMemo(
         () => resolveTaskHardware(task, effectiveTelemetry),
@@ -3050,6 +3065,37 @@ export default function SimulationTaskDetails({ onNavigate }) {
                                         Total wall-clock elapsed execution time from benchmark start to completion, including warmup and grace drain.
                                     </HelpTooltip>
                                 </span>
+                                {telemetryPools.length > 1 && (
+                                    <span
+                                        className="inline-flex items-center gap-1.5"
+                                        data-pool-scope-selector="true"
+                                        data-pool-scope-disabled={serviceOnlyHint ? 'true' : undefined}
+                                        title={serviceOnlyHint || undefined}
+                                    >
+                                        <span className="text-xs text-theme-muted">Scope</span>
+                                        <ToggleGroup
+                                            value={activePool ? activePool.id : ''}
+                                            onChange={setPoolScope}
+                                            options={[
+                                                { value: '', label: 'Model Service', disabled: Boolean(serviceOnlyHint) },
+                                                ...telemetryPools.map((p) => ({
+                                                    value: p.id,
+                                                    disabled: Boolean(serviceOnlyHint),
+                                                    label: isFiniteMetricValue(p.meta.request_share_pct)
+                                                        ? `${p.meta.name || p.id} · ${formatNumber(p.meta.request_share_pct, '%')}`
+                                                        : (p.meta.name || p.id),
+                                                })),
+                                            ]}
+                                        />
+                                        {serviceOnlyHint ? (
+                                            <span className="text-xs text-theme-muted" data-pool-scope-hint="true">{serviceOnlyHint}</span>
+                                        ) : (
+                                            <HelpTooltip label="Scope help" align="start" iconSize={12}>
+                                                This Model Service routes to several InferencePools. Select a pool to view its own EPP, engine stages, cache, saturation, nodes, accelerators and diagnosis. Client latency, throughput and errors always cover the whole Model Service.
+                                            </HelpTooltip>
+                                        )}
+                                    </span>
+                                )}
                                 {telemetryLoading && <Spinner size="sm" />}
                             </div>
                             <div className="flex flex-wrap items-center gap-2">
@@ -3162,6 +3208,13 @@ export default function SimulationTaskDetails({ onNavigate }) {
                         </section>
                     )}
 
+                    {activePool && (
+                        <p className="text-xs text-theme-muted" data-pool-scope-note="true">
+                            {`Pool ${activePool.meta.name || activePool.id} (${activePool.meta.topology_mode === 'disaggregated' ? 'P/D disaggregated' : 'aggregated'}): server telemetry, pods, nodes, accelerators, stage breakdown and diagnosis for this pool only. Client latency, throughput and errors cover the whole Model Service.`}
+                            {activePool.forensics.caveat ? ` ${activePool.forensics.caveat}` : ''}
+                        </p>
+                    )}
+
                     <nav className="flex overflow-x-auto border-b border-theme-border" role="tablist" aria-label="Post-run analysis sections">
                         {POST_RUN_TABS.map((tab) => {
                             const active = postTab === tab.key;
@@ -3191,10 +3244,11 @@ export default function SimulationTaskDetails({ onNavigate }) {
                     {postTab === 'overview' && (
                         <OverviewTab
                             task={task}
-                            telemetry={effectiveTelemetry}
+                            telemetry={scopedTelemetry}
                             analysisWindow={analysisWindow}
                             computing={telemetryComputing}
                             onSelectTab={handleSelectTab}
+                            onSelectPool={setPoolScope}
                             onOpenErrorInspector={(filter = 'all') => setErrorInspectorFilter(filter)}
                         />
                     )}
@@ -3209,17 +3263,18 @@ export default function SimulationTaskDetails({ onNavigate }) {
                     {postTab === 'bottlenecks' && (
                         <BottlenecksTab
                             task={task}
-                            telemetry={effectiveTelemetry}
+                            telemetry={scopedTelemetry}
                             analysisWindow={analysisWindow}
                             computing={telemetryComputing}
                             onSelectTab={handleSelectTab}
                             onAskAiBottleneck={handleAskAiBottleneck}
+                            onSelectPool={setPoolScope}
                         />
                     )}
                     {postTab === 'serving' && (
                         <ServingTab
                             task={task}
-                            telemetry={effectiveTelemetry}
+                            telemetry={scopedTelemetry}
                             analysisWindow={analysisWindow}
                             computing={telemetryComputing}
                             scrollAnchor={pendingScrollAnchor}
@@ -3229,7 +3284,7 @@ export default function SimulationTaskDetails({ onNavigate }) {
                     {postTab === 'transfer' && (
                         <DataTransferTab
                             task={task}
-                            telemetry={effectiveTelemetry}
+                            telemetry={scopedTelemetry}
                             analysisWindow={analysisWindow}
                             computing={telemetryComputing}
                             scrollAnchor={pendingScrollAnchor}
@@ -3248,7 +3303,7 @@ export default function SimulationTaskDetails({ onNavigate }) {
                     {postTab === 'system' && (
                         <SystemTab
                             task={task}
-                            telemetry={effectiveTelemetry}
+                            telemetry={scopedTelemetry}
                             analysisWindow={analysisWindow}
                             computing={telemetryComputing}
                             initialNode={systemInitialNode}
@@ -3257,7 +3312,7 @@ export default function SimulationTaskDetails({ onNavigate }) {
                     {postTab === 'hardware' && (
                         <HardwareTab
                             task={task}
-                            telemetry={effectiveTelemetry}
+                            telemetry={scopedTelemetry}
                             computing={telemetryComputing}
                             onSelectTab={handleSelectTab}
                         />

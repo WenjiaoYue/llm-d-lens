@@ -92,6 +92,7 @@ import {
     buildRecordedFlowData,
     deriveLegacyTelemetryFromTask,
     isSafeHttpUrl,
+    scopeTelemetryToPool,
 } from '../../model/presentation';
 
 function createTestDom() {
@@ -763,6 +764,40 @@ test('BottlenecksTab renders pure Verdict Summary (#b-verdict) and Ranked Bottle
     );
     assert.match(emptyBottlenecksHtml, /id="b-verdict"/);
     assert.match(emptyBottlenecksHtml, /No critical bottlenecks detected/);
+    assert.doesNotMatch(emptyBottlenecksHtml, /Model Service Pools/);
+
+    // Multi-pool Model Service: pool split table, bottleneck pool and per-finding pool badges
+    const multiPoolHtml = renderToStaticMarkup(
+        <BottlenecksTab
+            telemetry={{
+                server_telemetry: { status: 'available' },
+                forensics: {
+                    telemetry_scope: 'full',
+                    verdict: { code: 'decode_bound', label: 'Decode Bound', severity: 'critical', pool: { id: 'ns-pd', name: 'pd-disaggregation' } },
+                    findings: [{ code: 'stage_dominance', title: 'Decode dominates', severity: 'critical', pool: 'ns-pd', pool_name: 'pd-disaggregation' }],
+                    pools: [
+                        { pool: { id: 'ns-agg', name: 'optimized-baseline' }, verdict: { code: 'healthy' }, findings: [] },
+                        { pool: { id: 'ns-pd', name: 'pd-disaggregation' }, verdict: { code: 'decode_bound' }, findings: [] },
+                    ],
+                    service_summary: {
+                        bottleneck_pool_id: 'ns-pd',
+                        reason: 'Pool pd-disaggregation ranks first.',
+                        pools: [
+                            { id: 'ns-agg', name: 'optimized-baseline', topology_mode: 'aggregated', request_share_pct: 57.4, severity: 'healthy', verdict_code: 'healthy' },
+                            { id: 'ns-pd', name: 'pd-disaggregation', topology_mode: 'disaggregated', request_share_pct: 42.6, severity: 'critical', verdict_label: 'Decode Bound', dominant_ttft_stage: 'in_cluster_routing', epp_ttft_mean_ms: 600 },
+                        ],
+                    },
+                },
+            }}
+        />,
+    );
+    assert.match(multiPoolHtml, /id="b-pools"/);
+    assert.match(multiPoolHtml, /Model Service Pools/);
+    assert.match(multiPoolHtml, /57\.40%/);
+    assert.match(multiPoolHtml, /data-pool-row="ns-pd"/);
+    assert.match(multiPoolHtml, /In-Cluster P\/D Routing &amp; Sidecar/);
+    assert.match(multiPoolHtml, /Bottleneck pool: pd-disaggregation/);
+    assert.match(multiPoolHtml, /Pool: pd-disaggregation/);
 
     // Migrated charts render cleanly on ServingTab (#s-saturation, #s-ttft-decomp, #s-cache-turns, #s-routing, #s-pods)
     const servingHtml = renderToStaticMarkup(<ServingTab task={makeRichTask()} telemetry={richTelemetry} />);
@@ -20728,6 +20763,229 @@ test('t191: AskAiModal surfaces hardware badge/prompt, reuses/scrolls/highlights
             assert.equal(aiRequests.length, 6, 'Clicking explicit Re-analyze must trigger a fresh API call');
             assert.equal(aiRequests[5].question, undefined);
             assert.match(doc.body.textContent, /Diagnosis #6 for full-run/);
+        },
+    );
+});
+
+// Minimal chart-free payload (recharts ResponsiveContainer needs real layout in the test DOM).
+function makeMinimalWorkspaceTelemetry() {
+    const base = makeRichTelemetry();
+    return {
+        ...base,
+        client_series: {
+            ...base.client_series,
+            windows: { profiling: { duration_seconds: 105 }, full: { duration_seconds: 120 } },
+            cold_start_comparison: null,
+            buckets: [],
+            heatmap: {},
+        },
+        sessions_summary: { available: false },
+        server_telemetry: {
+            available: true,
+            status: 'available',
+            topology_mode: 'disaggregated',
+            namespace: 'llm-d-sim',
+            summary: { kv_cache_usage_percent: { max: 92.4, mean: 72.1 } },
+            per_pod: [],
+            series: [],
+        },
+    };
+}
+
+function makeMultiPoolTelemetry() {
+    const base = makeMinimalWorkspaceTelemetry();
+    const poolForensics = (id, name, topo, label, severity, findingTitle) => ({
+        pool: { id, name, topology_mode: topo, request_share_pct: id === 'ns-agg' ? 56.68 : 43.32, attribution: 'namespace_inferred' },
+        verdict: { code: 'decode_bound', label, severity, reason: `${name} verdict reason` },
+        findings: [{ code: 'stage_dominance', title: findingTitle, severity }],
+        stage_latency_breakdown: { available: false },
+        ttft_decomposition: { available: false },
+        caveat: 'EPP metrics were recorded only as a Model Service aggregate.',
+    });
+    return {
+        ...base,
+        forensics: {
+            ...base.forensics,
+            verdict: { code: 'decode_bound', label: 'Decode (D) Bound', severity: 'critical', reason: 'Pool pd-disaggregation (43% of requests): service verdict', pool: { id: 'ns-pd', name: 'pd-disaggregation' } },
+            findings: [{ code: 'stage_dominance', title: 'Service-level PD finding', severity: 'critical', pool: 'ns-pd', pool_name: 'pd-disaggregation' }],
+            pools: [
+                poolForensics('ns-agg', 'optimized-baseline', 'aggregated', 'Baseline Pool Verdict', 'warning', 'Baseline pool finding'),
+                poolForensics('ns-pd', 'pd-disaggregation', 'disaggregated', 'PD Pool Verdict', 'critical', 'PD pool finding'),
+            ],
+            service_summary: {
+                bottleneck_pool_id: 'ns-pd',
+                reason: 'Pool pd-disaggregation ranks first.',
+                attribution: 'namespace_inferred',
+                pools: [
+                    { id: 'ns-agg', name: 'optimized-baseline', topology_mode: 'aggregated', request_share_pct: 56.68, severity: 'warning', verdict_label: 'Baseline Pool Verdict' },
+                    { id: 'ns-pd', name: 'pd-disaggregation', topology_mode: 'disaggregated', request_share_pct: 43.32, severity: 'critical', verdict_label: 'PD Pool Verdict' },
+                ],
+            },
+        },
+        server_telemetry: {
+            ...base.server_telemetry,
+            router: { epp_ttft_mean_ms: { mean: 420 }, request_rate_rps: { mean: 0.5 } },
+            pools: [
+                { pool: { id: 'ns-agg', name: 'optimized-baseline', topology_mode: 'aggregated', request_share_pct: 56.68, attribution: 'namespace_inferred' }, topology_mode: 'aggregated', router: {}, summary: {}, series: [], per_pod: [] },
+                { pool: { id: 'ns-pd', name: 'pd-disaggregation', topology_mode: 'disaggregated', request_share_pct: 43.32, attribution: 'namespace_inferred' }, topology_mode: 'disaggregated', router: {}, summary: {}, series: [], per_pod: [] },
+            ],
+        },
+    };
+}
+
+test('Post-run workspace scope selector: hidden for single-pool runs, scopes every pool-level tab and labels client metrics', async (t) => {
+    const task = makeRichTask({ id: 'sim-pool-1' });
+    const multiPool = makeMultiPoolTelemetry();
+    await withMountedDom(
+        t,
+        async (url) => {
+            if (url.includes('/telemetry')) return Response.json(multiPool);
+            if (url.includes('/api/v1/simulation/tasks/sim-pool-1')) return Response.json({ task });
+            return Response.json({ backends: [] });
+        },
+        async ({ root, doc, findButton, clickButton, flush }) => {
+            globalThis.window.location = new URL('http://localhost/?taskId=sim-pool-1');
+            await act(async () => {
+                root.render(<SimulationTaskDetails onNavigate={() => {}} />);
+            });
+            await flush();
+            await flush();
+
+            // Model Service scope: selector, pool split on Overview, bottleneck pool verdict.
+            assert.ok(findButton(/^Model Service$/));
+            assert.ok(findButton(/^optimized-baseline · 56\.68%$/));
+            assert.match(doc.body.textContent, /Model Service Pools/);
+            assert.match(doc.body.textContent, /Pool pd-disaggregation \(43% of requests\): service verdict/);
+            assert.doesNotMatch(doc.body.textContent, /Client metrics below cover the whole Model Service/);
+
+            // Selecting a pool swaps verdict/findings and labels client metrics as Model Service-wide.
+            await clickButton(/^optimized-baseline · 56\.68%$/);
+            await flush();
+            const text = doc.body.textContent;
+            assert.match(text, /baseline verdict reason/);
+            assert.doesNotMatch(text, /Model Service Pools/);
+            assert.match(text, /Client metrics below cover the whole Model Service\./);
+            assert.match(text, /Request, latency and error metrics: Model Service-wide/);
+            assert.match(text, /Pool optimized-baseline \(aggregated\): server telemetry, pods, nodes, accelerators, stage breakdown and diagnosis for this pool only/);
+            assert.match(text, /EPP metrics were recorded only as a Model Service aggregate\./);
+
+            // Scope persists across tab switches.
+            await clickButton(/^Bottlenecks$/);
+            await flush();
+            assert.match(doc.body.textContent, /Baseline pool finding/);
+            assert.doesNotMatch(doc.body.textContent, /Service-level PD finding/);
+            assert.match(doc.body.textContent, /Pool: optimized-baseline/);
+
+            // Requests cannot be split: selector disabled, Model Service shown, pool choice remembered.
+            await clickButton(/^Requests$/);
+            await flush();
+            const disabledPool = findButton(/^optimized-baseline · 56\.68%$/);
+            assert.equal(Boolean(reactProps(disabledPool).disabled), true);
+            assert.match(doc.body.textContent, /Requests are not attributed to pools; showing Model Service\./);
+            assert.doesNotMatch(doc.body.textContent, /for this pool only/);
+            await clickButton(/^Bottlenecks$/);
+            await flush();
+            assert.match(doc.body.textContent, /Baseline pool finding/);
+            assert.equal(Boolean(reactProps(findButton(/^optimized-baseline · 56\.68%$/)).disabled), false);
+
+            // Back to Model Service restores the bottleneck-pool view.
+            await clickButton(/^Model Service$/);
+            await flush();
+            await clickButton(/^Bottlenecks$/);
+            await flush();
+            assert.match(doc.body.textContent, /Service-level PD finding/);
+            assert.match(doc.body.textContent, /Model Service Pools/);
+        },
+    );
+});
+
+test('ServingTab in a namespace-inferred pool scope explains missing EPP data instead of showing zeros', () => {
+    const scoped = scopeTelemetryToPool(makeMultiPoolTelemetry(), 'ns-pd');
+    const html = renderToStaticMarkup(<ServingTab task={makeRichTask()} telemetry={scoped} />);
+    assert.match(html, /recorded EPP metrics only as a Model Service aggregate, so they cannot be shown per pool/);
+    const serviceHtml = renderToStaticMarkup(<ServingTab task={makeRichTask()} telemetry={makeMultiPoolTelemetry()} />);
+    assert.doesNotMatch(serviceHtml, /cannot be shown per pool/);
+});
+
+function withNodeLevelData(telemetry, { sharedNode = false } = {}) {
+    const pdNode = sharedNode ? 'smc-18' : 'smc-22';
+    const nodeRow = (node, pods, hostW) => ({
+        node,
+        pods,
+        allocated_accelerators: pods.length,
+        accelerator_model: 'Accel-X',
+        memory_total_bytes: 1e12,
+        cpu_usage_percent: { mean: 4, max: 6 },
+        host_power_watts: { mean: hostW, max: hostW + 20 },
+        devices: [{ node, pci_bdf: `${node}-0`, allocated: true, model: 'Accel-X' }],
+    });
+    const perNode = sharedNode
+        ? [nodeRow('smc-18', ['base-worker', 'pd-decode'], 1500)]
+        : [nodeRow('smc-18', ['base-worker'], 1461), nodeRow('smc-22', ['pd-decode'], 1551)];
+    const perPod = [
+        { pod: 'base-worker', role: 'worker', namespace: 'ns-agg', node: 'smc-18', gpu_power_watts: { mean: 481.95, max: 517.6 } },
+        { pod: 'pd-decode', role: 'decode', namespace: 'ns-pd', node: pdNode, gpu_power_watts: { mean: 241.07, max: 250.1 } },
+    ];
+    const st = telemetry.server_telemetry;
+    return {
+        ...telemetry,
+        server_telemetry: {
+            ...st,
+            nodes: perNode.map((r) => r.node),
+            per_node: perNode,
+            per_pod: perPod,
+            hardware_profiles: [{ id: 'accel', display_name: 'Accel', models: ['Accel-X'] }],
+            energy: { accelerator_avg_power_watts: 723, accelerator_energy_wh: 72.3 },
+            pools: st.pools.map((v) => ({ ...v, per_pod: perPod.filter((p) => p.namespace === v.pool.id) })),
+        },
+    };
+}
+
+test('System, Hardware and Overview power follow the pool scope; shared nodes are flagged, not split', () => {
+    const multi = withNodeLevelData(makeMultiPoolTelemetry());
+    const pd = scopeTelemetryToPool(multi, 'ns-pd');
+    const systemHtml = renderToStaticMarkup(<SystemTab telemetry={pd} />);
+    assert.match(systemHtml, /smc-22/);
+    assert.doesNotMatch(systemHtml, /smc-18/);
+    assert.doesNotMatch(systemHtml, /data-shared-node-note/);
+    const hardwareHtml = renderToStaticMarkup(<HardwareTab task={makeRichTask()} telemetry={pd} />);
+    assert.match(hardwareHtml, /smc-22/);
+    assert.doesNotMatch(hardwareHtml, /smc-18/);
+
+    // Overview power card uses the same pool scope as the per-pod rows.
+    const overviewHtml = renderToStaticMarkup(<OverviewTab task={makeRichTask()} telemetry={pd} />);
+    assert.match(overviewHtml, /Power &amp; Energy · Pool pd-disaggregation/);
+    assert.match(overviewHtml, /241\.07 W/);
+    assert.doesNotMatch(overviewHtml, /723/);
+    const serviceOverview = renderToStaticMarkup(<OverviewTab task={makeRichTask()} telemetry={multi} />);
+    assert.doesNotMatch(serviceOverview, /Power &amp; Energy · Pool/);
+
+    const shared = scopeTelemetryToPool(withNodeLevelData(makeMultiPoolTelemetry(), { sharedNode: true }), 'ns-agg');
+    const sharedSystem = renderToStaticMarkup(<SystemTab telemetry={shared} />);
+    assert.match(sharedSystem, /Shared node smc-18: also runs pods of other pools/);
+    const sharedHardware = renderToStaticMarkup(<HardwareTab task={makeRichTask()} telemetry={shared} />);
+    assert.match(sharedHardware, /Shared node smc-18: also runs pods of other pools/);
+});
+
+test('Post-run workspace hides the pool scope selector for single-pool runs', async (t) => {
+    const task = makeRichTask({ id: 'sim-pool-2' });
+    await withMountedDom(
+        t,
+        async (url) => {
+            if (url.includes('/telemetry')) return Response.json(makeMinimalWorkspaceTelemetry());
+            if (url.includes('/api/v1/simulation/tasks/sim-pool-2')) return Response.json({ task });
+            return Response.json({ backends: [] });
+        },
+        async ({ root, doc, findButton, flush }) => {
+            globalThis.window.location = new URL('http://localhost/?taskId=sim-pool-2');
+            await act(async () => {
+                root.render(<SimulationTaskDetails onNavigate={() => {}} />);
+            });
+            await flush();
+            await flush();
+            assert.ok(findButton(/^Profiling Steady-State$/));
+            assert.equal(findButton(/^Model Service$/), null);
+            assert.doesNotMatch(doc.body.textContent, /Model Service Pools|Model Service-wide/);
         },
     );
 });
