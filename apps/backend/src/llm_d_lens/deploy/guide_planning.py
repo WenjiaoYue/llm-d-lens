@@ -1785,9 +1785,7 @@ async def plan_resources(request: Request, body: dict):
                 except GuideError as error:
                     if error.status != 404:
                         raise
-                    donor = await load_selected_manifests(
-                        request, {**donor_request, "guideVariant": "native/cpu/base"}
-                    )
+                    donor = await load_selected_manifests(request, {**donor_request, "guideVariant": "native/cpu/base"})
                 if donor["source"]["commit"] != manifest["source"]["commit"]:
                     raise GuideError("Composed Guides must come from the same source revision.")
                 try:

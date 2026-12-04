@@ -743,9 +743,7 @@ def compose_precise_router_values(
     custom_configs = epp.setdefault("pluginsCustomConfig", {})
     raw_custom = custom_configs.get(config_key or "")
     picker = (
-        yaml.safe_load(raw_custom)
-        if isinstance(raw_custom, str) and raw_custom.strip()
-        else deepcopy(donor_picker)
+        yaml.safe_load(raw_custom) if isinstance(raw_custom, str) and raw_custom.strip() else deepcopy(donor_picker)
     )
     if not isinstance(picker, dict) or picker.get("kind") != "EndpointPickerConfig":
         raise ValueError("Base router values do not declare a compatible EndpointPickerConfig.")

@@ -753,9 +753,7 @@ class ConfigurationManifestAdapter:
                 changed = True
             if composition.get("nativeCpuCacheGiB") is not None:
                 paths = [
-                    str(p.relative_to(root))
-                    for p in (root / "guides/tiered-prefix-cache").rglob("*")
-                    if p.is_file()
+                    str(p.relative_to(root)) for p in (root / "guides/tiered-prefix-cache").rglob("*") if p.is_file()
                 ]
                 try:
                     selected = select_manifest_paths(paths, "tiered-prefix-cache", accelerator, "vllm", "native/cpu")
