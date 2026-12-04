@@ -4863,7 +4863,8 @@ def _harness_sharegpt_chat_command() -> str:
         f"before = {original!r}; after = {normalized!r}; "
         "path.write_text(text.replace(before, after, 1), encoding='utf-8') if text.count(before) == 1 else None"
     )
-    return f'if [ "${{LLMDBENCH_HARNESS_NAME:-}}" = inference-perf ]; then python -c {shlex.quote(script)} || exit $?; fi;'
+    quoted = shlex.quote(script)
+    return f'if [ "${{LLMDBENCH_HARNESS_NAME:-}}" = inference-perf ]; then python -c {quoted} || exit $?; fi;'
 
 
 def _patch_harness_kubernetes_no_proxy(root: Path) -> None:
@@ -9892,12 +9893,11 @@ _EVALUATION_AI_SYSTEM_PROMPT = (
 
 def _redact_evidence_text(text: str) -> str:
     scrubbed = re.sub(r"lens-mk-[A-Za-z0-9._-]+", "[REDACTED_TOKEN]", text)
-    scrubbed = re.sub(
+    return re.sub(
         r"(?i)(api[_ -]?key|authorization|bearer|token)\s*[:=]\s*[^\s,}\"']+",
         r"\1=[REDACTED]",
         scrubbed,
     )
-    return scrubbed
 
 
 def _extract_case_hardware_context(case_or_run: Mapping[str, Any]) -> dict[str, Any]:

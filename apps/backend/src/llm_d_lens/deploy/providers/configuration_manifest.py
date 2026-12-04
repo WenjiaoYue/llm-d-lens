@@ -722,7 +722,10 @@ class ConfigurationManifestAdapter:
             path = reference / "manifest.yaml" if reference.is_dir() else reference
             documents = list(yaml.safe_load_all(path.read_text()))
             changed = False
-            if composition.get("precisePrefixRouting") is True and definition.guide_id != "precise-prefix-cache-routing":
+            if (
+                composition.get("precisePrefixRouting") is True
+                and definition.guide_id != "precise-prefix-cache-routing"
+            ):
                 precise_paths = [
                     str(p.relative_to(root))
                     for p in (root / "guides/precise-prefix-cache-routing").rglob("*")
@@ -757,7 +760,9 @@ class ConfigurationManifestAdapter:
                 try:
                     selected = select_manifest_paths(paths, "tiered-prefix-cache", accelerator, "vllm", "native/cpu")
                 except GuideError:
-                    selected = select_manifest_paths(paths, "tiered-prefix-cache", accelerator, "vllm", "native/cpu/base")
+                    selected = select_manifest_paths(
+                        paths, "tiered-prefix-cache", accelerator, "vllm", "native/cpu/base"
+                    )
                 status, donor, stderr = await self._runner(["kubectl", "kustomize", str(root / selected["guidePath"])])
                 if status or not donor.strip():
                     raise ValueError("Unable to render the native CPU cache source for composition")

@@ -4707,7 +4707,8 @@ async def _collect_observability_window(
             f"clamp_min(sum(rate(vllm:request_prefill_time_seconds_count{matcher}[30s])), 1e-9)) * 1000"
         ),
         "vllm_prefill_time_p95_ms": (
-            f"histogram_quantile(0.95, sum(rate(vllm:request_prefill_time_seconds_bucket{matcher}[30s])) by (le)) * 1000"
+            f"histogram_quantile(0.95, sum(rate(vllm:request_prefill_time_seconds_bucket{matcher}[30s]))"
+            " by (le)) * 1000"
         ),
         "vllm_decode_time_mean_ms": (
             f"(sum(rate(vllm:request_decode_time_seconds_sum{matcher}[30s])) / "
