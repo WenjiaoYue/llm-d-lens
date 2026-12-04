@@ -1811,7 +1811,8 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
                         ) : (
                             <div className={`grid gap-3 ${singleConfiguration ? 'md:grid-cols-2' : 'md:grid-cols-3'}`}>
                                 <ConfigurationField field="guide">
-                                    <MultiSelectDropdown label="Guide" options={guides.map(guide => guide.id)} selected={selectedGuideIds} onChange={toggleGuide}
+                                    <span className={labelClass}>Guide</span>
+                                    <MultiSelectDropdown variant="field" label="Guide" options={guides.map(guide => guide.id)} selected={selectedGuideIds} onChange={toggleGuide}
                                         formatLabel={id => guides.find(guide => guide.id === id)?.label || id} emptyLabel="Select guides" clearLabel="Clear selection"
                                         disabledOptions={new Set(guides.filter(guideRestriction).map(guide => guide.id))}
                                         optionDescription={id => guideRestriction(guides.find(guide => guide.id === id)) || ({
