@@ -370,7 +370,7 @@ test('adding P/D retains both selected guide optimizations in one editor', async
             initialGuide: ids[0], editorResources, sharedContext: { model: 'test/model', modelServer: 'vllm' },
         })));
         const control = label => domReactProps(findDomElements(doc.body, element => domReactProps(element)['aria-label'] === label)[0]);
-        await clickButton(/^Guide1 selected$/);
+        await clickButton(/^optimized-baseline$/);
         const overlays = ids.slice(2);
         for (const label of overlays) {
             assert.equal(control(label).disabled, false);
