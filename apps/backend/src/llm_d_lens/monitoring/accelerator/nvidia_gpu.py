@@ -11,13 +11,14 @@ from __future__ import annotations
 
 import json
 import shlex
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 
-import yaml
-
+from llm_d_lens.cluster.models import LENS_HELM_RELEASE_LABELS
 from llm_d_lens.hardware.providers.nvidia import hardware_present
 from llm_d_lens.infrastructure import kubernetes as k8s
+from llm_d_lens.infrastructure import yaml_dumps
 from llm_d_lens.infrastructure.process import CommandNotFoundError, which
 from llm_d_lens.monitoring.cluster_stack.models import (
     ClusterStackStatusResponse,
@@ -36,7 +37,12 @@ from .models import (
     GpuAccess,
     PreflightCheck,
 )
-from .registry import AcceleratorCleanupSpec, register
+from .registry import (
+    AcceleratorCleanupSpec,
+    AcceleratorMonitorSpec,
+    accelerator_monitor_name,
+    register,
+)
 
 _CHART_REPO = "https://nvidia.github.io/dcgm-exporter/helm-charts"
 _CHART_NAME = "dcgm-exporter"
@@ -490,11 +496,30 @@ class NvidiaGpuProvider:
 
     async def configure_monitoring(self, monitoring_namespace: str, cluster_id: str | None) -> None:
         """Provision the DCGM Grafana dashboard the chart does not ship."""
+        from llm_d_lens.monitoring.service_links import grafana_dashboard_placement  # noqa: PLC0415
+
         from .dcgm_dashboard import dashboard_manifest
 
+        lens_namespace: str | None = None
+        if cluster_id:
+            try:
+                from llm_d_lens.cluster.registry import get_cluster  # noqa: PLC0415
+
+                cluster = get_cluster(cluster_id)
+                lens_namespace = getattr(cluster, "lens_namespace", None) if cluster is not None else None
+            except Exception:  # noqa: BLE001 - detection/dashboard placement must not fail the install
+                lens_namespace = None
+        placement = grafana_dashboard_placement(
+            cluster_id,
+            default_namespace=monitoring_namespace,
+            lens_namespace=lens_namespace,
+        )
+        manifest = dashboard_manifest(monitoring_namespace, placement=placement, cluster_id=cluster_id)
+        if manifest is None:
+            return
         result = await k8s.scoped_runner(cluster_id).run(
             ["kubectl", "apply", "-f", "-"],
-            input=json.dumps(dashboard_manifest(monitoring_namespace)),
+            input=json.dumps(manifest),
             timeout=30,
         )
         if result.returncode != 0:
@@ -511,8 +536,14 @@ class NvidiaGpuProvider:
         *,
         monitoring_namespace: str,
         monitoring_release: str,
+        dashboard_namespace: str | None = None,
+        dashboard_label: str | None = None,
+        dashboard_label_value: str | None = None,
+        monitoring_labels: Mapping[str, str] | None = None,
     ) -> list[str]:
-        del monitoring_namespace  # ServiceMonitor is discovered by the shared Prometheus, namespace-agnostic
+        # ServiceMonitor is discovered by the shared Prometheus, namespace-agnostic.
+        del monitoring_namespace, dashboard_namespace, dashboard_label, dashboard_label_value
+        monitor_label_value = (monitoring_labels or {}).get("release") or monitoring_release
         argv = [
             "helm",
             "upgrade",
@@ -526,7 +557,7 @@ class NvidiaGpuProvider:
             "--set",
             "serviceMonitor.enabled=true",
             "--set",
-            f"serviceMonitor.additionalLabels.release={monitoring_release}",
+            f"serviceMonitor.additionalLabels.release={monitor_label_value}",
             "--set-string",
             r"nodeSelector.feature\.node\.kubernetes\.io/pci-10de\.present=true",
         ]
@@ -537,7 +568,7 @@ class NvidiaGpuProvider:
             "--set",
             "tolerations[0].effect=NoSchedule",
         ]
-        argv += ["--namespace", request.namespace, "--create-namespace"]
+        argv += ["--namespace", request.namespace, "--create-namespace", "--labels", LENS_HELM_RELEASE_LABELS]
         return argv
 
     def cleanup_spec(self, *, namespace: str | None = None) -> AcceleratorCleanupSpec:
@@ -546,6 +577,26 @@ class NvidiaGpuProvider:
             display_name="NVIDIA GPU",
             release_name=_RELEASE_NAME,
             namespace=k8s.validate_namespace(namespace or _DEFAULT_NAMESPACE),
+        )
+
+    def monitor_spec(
+        self,
+        cluster_id: str | None = None,
+        *,
+        lens_namespace: str | None = None,
+        shared_namespace: bool = False,
+    ) -> AcceleratorMonitorSpec:
+        return AcceleratorMonitorSpec(
+            provider_id="nvidia_gpu",
+            monitor_name=accelerator_monitor_name(
+                "nvidia_gpu",
+                cluster_id,
+                lens_namespace=lens_namespace,
+                shared_namespace=shared_namespace,
+            ),
+            service_name_pattern="dcgm-exporter",
+            metrics_port_names=("metrics",),
+            metrics_port_numbers=(9400,),
         )
 
     @staticmethod
@@ -695,12 +746,20 @@ class NvidiaGpuProvider:
         monitoring_namespace: str | None = _MONITORING_DEFAULT_NAMESPACE,
         monitoring_release: str = _MONITORING_DEFAULT_RELEASE,
         existing_monitoring: bool = False,
+        dashboard_placement: object | None = None,
+        monitoring_labels: Mapping[str, str] | None = None,
+        cluster_id: str | None = None,
     ) -> str:
         from .dcgm_dashboard import dashboard_manifest
 
         target_ns = k8s.validate_namespace(namespace or _DEFAULT_NAMESPACE)
         mon_ns = k8s.validate_namespace(monitoring_namespace or _MONITORING_DEFAULT_NAMESPACE)
-        mon_rel = k8s.validate_namespace(monitoring_release)
+        mon_rel = k8s.validate_namespace((monitoring_labels or {}).get("release") or monitoring_release)
+        dash_ns = (
+            k8s.validate_namespace(getattr(dashboard_placement, "namespace", mon_ns))
+            if dashboard_placement is not None
+            else mon_ns
+        )
         if access_mode is not None and access_mode not in _ACCESS_MODES:
             raise ValueError(f"Unsupported NVIDIA GPU access mode: {access_mode!r}")
 
@@ -713,8 +772,9 @@ class NvidiaGpuProvider:
             "runtimeClassName": _runtime_class_name(),
             "tolerations": [dict(t) for t in k8s.DAEMONSET_NOSCHEDULE_TOLERATIONS],
         }
-        values_yaml = yaml.safe_dump(values_dict, sort_keys=False).rstrip()
-        dashboard_json = json.dumps(dashboard_manifest(mon_ns))
+        values_yaml = yaml_dumps(values_dict, sort_keys=False).rstrip()
+        manifest = dashboard_manifest(mon_ns, placement=dashboard_placement, cluster_id=cluster_id)
+        dashboard_json = json.dumps(manifest) if manifest is not None else ""
 
         if existing_monitoring:
             detect_block = [
@@ -744,6 +804,7 @@ class NvidiaGpuProvider:
             "",
             f"TARGET_NS={shlex.quote(target_ns)}",
             f"MONITORING_NS={shlex.quote(mon_ns)}",
+            f"DASH_NS={shlex.quote(dash_ns)}",
             f"RELEASE_NAME={shlex.quote(_RELEASE_NAME)}",
             f"CHART_NAME={shlex.quote(_CHART_NAME)}",
             f"CHART_REPO={shlex.quote(_CHART_REPO)}",
@@ -789,6 +850,7 @@ class NvidiaGpuProvider:
             '  helm upgrade --install "$RELEASE_NAME" "$CHART_NAME" \\',
             '    --repo "$CHART_REPO" \\',
             '    --version "$CHART_VERSION" \\',
+            f"    --labels {LENS_HELM_RELEASE_LABELS} \\",
             '    --namespace "$TARGET_NS" \\',
             "    --create-namespace \\",
             "    --cleanup-on-fail \\",
@@ -797,12 +859,17 @@ class NvidiaGpuProvider:
             "    --timeout 5m",
             "fi",
             "",
-            'if kubectl get namespace "$MONITORING_NS" >/dev/null 2>&1; then',
-            "  kubectl apply -f - <<'LENS_DCGM_DASHBOARD'",
-            dashboard_json,
-            "LENS_DCGM_DASHBOARD",
-            "fi",
         ]
+        if manifest is not None:
+            lines.extend(
+                [
+                    'if kubectl get namespace "$DASH_NS" >/dev/null 2>&1; then',
+                    "  kubectl apply -f - <<'LENS_DCGM_DASHBOARD'",
+                    dashboard_json,
+                    "LENS_DCGM_DASHBOARD",
+                    "fi",
+                ]
+            )
         return "\n".join(lines) + "\n"
 
 

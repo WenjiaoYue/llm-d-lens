@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import random
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -360,14 +361,14 @@ def test_ext_authz_accepts_forwarded_methods_and_models_path():
 
     # Envoy forwards the client method to ext_authz; GET must not be a 405.
     listed = client.get(
-        "/api/v1/internal/model-gateway/authorize/v1/models",
+        "/api/v1/internal/model-gateway/authorize/cluster/cluster-a/v1/models",
         headers={"Authorization": f"Bearer {raw}"},
     )
     assert listed.status_code == 200
     assert listed.headers.get("x-lens-user-id")
 
     denied = client.get(
-        "/api/v1/internal/model-gateway/authorize/v1/models",
+        "/api/v1/internal/model-gateway/authorize/cluster/cluster-a/v1/models",
         headers={"Authorization": "Bearer lens-mk-bogus"},
     )
     assert denied.status_code == 401
@@ -1467,6 +1468,11 @@ def test_model_service_connection_uses_discovered_node_address_and_port(monkeypa
         )
 
     monkeypatch.setattr(router_module._gateway_ops, "status", fake_status)
+    monkeypatch.setattr(
+        router_module._gateway_ops,
+        "_probe_gateway_http",
+        AsyncMock(return_value=(True, 200)),
+    )
     monkeypatch.delenv("LENS_MODEL_GATEWAY_PUBLIC_URL", raising=False)
     monkeypatch.delenv("LENS_PUBLIC_HOST", raising=False)
 
@@ -1545,6 +1551,11 @@ def test_model_service_connection_uses_public_url_with_discovered_port(monkeypat
         )
 
     monkeypatch.setattr(router_module._gateway_ops, "status", fake_status)
+    monkeypatch.setattr(
+        router_module._gateway_ops,
+        "_probe_gateway_http",
+        AsyncMock(return_value=(True, 200)),
+    )
     monkeypatch.delenv("LENS_MODEL_GATEWAY_PUBLIC_URL", raising=False)
     monkeypatch.delenv("LENS_PUBLIC_HOST", raising=False)
 
@@ -1586,6 +1597,11 @@ def test_model_service_connection_handles_malformed_ipv6_public_url_without_500(
         )
 
     monkeypatch.setattr(router_module._gateway_ops, "status", fake_status)
+    monkeypatch.setattr(
+        router_module._gateway_ops,
+        "_probe_gateway_http",
+        AsyncMock(return_value=(True, 200)),
+    )
     monkeypatch.delenv("LENS_MODEL_GATEWAY_PUBLIC_URL", raising=False)
     monkeypatch.delenv("LENS_PUBLIC_HOST", raising=False)
 
@@ -1620,7 +1636,7 @@ def test_ext_authz_empty_body_fast_path_and_json_body_precedence(monkeypatch):
     empty_scope = {
         "type": "http",
         "method": "POST",
-        "path": "/api/v1/internal/model-gateway/authorize",
+        "path": "/api/v1/internal/model-gateway/authorize/cluster/cluster-a",
         "headers": [
             (b"content-length", b"0"),
             (b"authorization", f"Bearer {header_tok}".encode()),
@@ -1637,7 +1653,7 @@ def test_ext_authz_empty_body_fast_path_and_json_body_precedence(monkeypatch):
     # 2. JSON body takes precedence over Authorization / x-lens-model headers; empty/non-JSON falls back.
     client = TestClient(app)
     precedence = client.post(
-        "/api/v1/internal/model-gateway/authorize",
+        "/api/v1/internal/model-gateway/authorize/cluster/cluster-a",
         json={"token": body_tok, "model": "fast-model"},
         headers={"authorization": f"Bearer {header_tok}", "x-lens-model": "wrong-model"},
     )
@@ -1645,7 +1661,7 @@ def test_ext_authz_empty_body_fast_path_and_json_body_precedence(monkeypatch):
     assert precedence.headers["x-lens-token"] != ""
 
     fallback = client.post(
-        "/api/v1/internal/model-gateway/authorize",
+        "/api/v1/internal/model-gateway/authorize/cluster/cluster-a",
         content=b"not-json",
         headers={"authorization": f"Bearer {header_tok}", "x-lens-model": "fast-model"},
     )
@@ -1770,7 +1786,7 @@ def test_ext_authz_does_not_block_event_loop(monkeypatch):
 
             (auth_resp, auth_done), (health_resp, health_done) = await asyncio.gather(
                 timed_get(
-                    "/api/v1/internal/model-gateway/authorize",
+                    "/api/v1/internal/model-gateway/authorize/cluster/cluster-a",
                     headers={"authorization": "Bearer lens-mk-test", "x-lens-model": "m1", "content-length": "0"},
                 ),
                 timed_get("/api/health"),
@@ -1855,6 +1871,137 @@ def test_ext_authz_immediate_revocation_across_token_user_group_member_and_grant
     stored.status = "disabled"
     auth.user_dao.save(stored)
     assert call_authz(raw2).status_code == 401
+
+
+def test_ext_authz_validates_the_model_token_before_the_gateway_identity(monkeypatch):
+    from llm_d_lens.model_service import router as router_module
+
+    service = _service()
+    monkeypatch.setattr(router_module, "_service", service)
+    client = TestClient(app)
+
+    path = "/api/v1/internal/model-gateway/authorize/gateway/does-not-exist/v1/chat/completions"
+    missing = client.post(path, headers={"x-lens-model": "m", "content-length": "0"})
+    assert missing.status_code == 401
+
+    user = _create_user("token-before-gateway")
+    _, raw = service.tokens.create(user.id)
+    unknown = client.post(
+        path,
+        headers={"authorization": f"Bearer {raw}", "x-lens-model": "m", "content-length": "0"},
+    )
+    assert unknown.status_code == 404
+    assert unknown.headers.get("x-lens-error") == "unknown gateway"
+
+
+def test_ext_authz_legacy_cluster_path_resolves_the_recorded_alias(monkeypatch):
+    from llm_d_lens.auth.service import default_service
+    from llm_d_lens.cluster import registry
+    from llm_d_lens.db.dao.cluster import ClusterDao
+    from llm_d_lens.model_service import router as router_module
+
+    auth = default_service()
+    auth.ensure_builtin_roles()
+    cluster = ClusterDao().create("legacy-authz-cluster", "", "apiVersion: v1\nkind: Config").id
+    _patch_target(monkeypatch, execution_id="exec-legacy", cluster_id=cluster)
+    service = ModelService(auth_service=auth)
+    monkeypatch.setattr(router_module, "_service", service)
+    consumer = _create_user("legacy-authz-consumer")
+    end_user_role = auth.require_role("end-user")
+    auth.add_user_binding(consumer.id, end_user_role.id, scope_type="cluster", scope_cluster_id=cluster)
+    group = service.create_group(GroupCreateRequest(name="legacy-model", clusterId=cluster), created_by=None)
+    service.create_member(MemberCreateRequest(group_id=group.id, execution_id="exec-legacy"), published_by=None)
+    service.grant_access(
+        group.id,
+        ModelGrantRequest(subjectType="user", subjectId=consumer.id),
+        principal=Principal(
+            user_id=consumer.id,
+            username=consumer.username,
+            bindings=(RoleBinding(role="admin", scope_type=ScopeType.GLOBAL),),
+        ),
+    )
+    _, raw = service.tokens.create(consumer.id)
+    registry.record_legacy_authz_cluster_id(cluster, "deleted-old-cluster")
+    registry.invalidate_legacy_authz_index()
+
+    client = TestClient(app)
+
+    def call(path: str, token: str | None = raw):
+        headers = {"x-lens-model": "legacy-model", "content-length": "0"}
+        if token:
+            headers["authorization"] = f"Bearer {token}"
+        return client.post(f"{path}/v1/chat/completions", headers=headers)
+
+    assert call("/api/v1/internal/model-gateway/authorize/cluster/deleted-old-cluster").status_code == 200
+    assert call("/api/v1/internal/model-gateway/authorize/cluster/unknown-old").status_code == 404
+    assert call("/api/v1/internal/model-gateway/authorize/cluster/deleted-old-cluster", token=None).status_code == 401
+
+    # Two records claiming one alias makes resolution ambiguous.
+    other = ClusterDao().create("legacy-authz-other", "", "apiVersion: v1\nkind: Config").id
+    ClusterDao().mutate_component_detections(
+        cluster,
+        lambda stored: {**stored, "legacyAuthzClusterIds": ["shared-old"]},
+    )
+    ClusterDao().mutate_component_detections(
+        other,
+        lambda stored: {**stored, "legacyAuthzClusterIds": ["shared-old"]},
+    )
+    registry.invalidate_legacy_authz_index()
+    assert call("/api/v1/internal/model-gateway/authorize/cluster/shared-old").status_code == 404
+
+
+def test_ext_authz_gateway_uid_path_resolves_one_cluster_and_rejects_unknown_or_ambiguous(monkeypatch):
+    from llm_d_lens.auth.service import default_service
+    from llm_d_lens.cluster import registry
+    from llm_d_lens.db.dao.cluster import ClusterDao
+    from llm_d_lens.model_service import router as router_module
+
+    auth = default_service()
+    auth.ensure_builtin_roles()
+    cluster = ClusterDao().create("gateway-uid-cluster", "", "apiVersion: v1\nkind: Config").id
+    _patch_target(monkeypatch, execution_id="exec-uid", cluster_id=cluster)
+    service = ModelService(auth_service=auth)
+    monkeypatch.setattr(router_module, "_service", service)
+    consumer = _create_user("gateway-uid-consumer")
+    end_user_role = auth.require_role("end-user")
+    auth.add_user_binding(consumer.id, end_user_role.id, scope_type="cluster", scope_cluster_id=cluster)
+    group = service.create_group(GroupCreateRequest(name="uid-model", clusterId=cluster), created_by=None)
+    service.create_member(MemberCreateRequest(group_id=group.id, execution_id="exec-uid"), published_by=None)
+    service.grant_access(
+        group.id,
+        ModelGrantRequest(subjectType="user", subjectId=consumer.id),
+        principal=Principal(
+            user_id=consumer.id,
+            username=consumer.username,
+            bindings=(RoleBinding(role="admin", scope_type=ScopeType.GLOBAL),),
+        ),
+    )
+    _, raw = service.tokens.create(consumer.id)
+    registry.record_gateway_uid(cluster, "gw-uid-1")
+    registry.invalidate_gateway_uid_index()
+
+    client = TestClient(app)
+
+    def call(path: str):
+        return client.post(
+            f"{path}/v1/chat/completions",
+            headers={"authorization": f"Bearer {raw}", "x-lens-model": "uid-model", "content-length": "0"},
+        )
+
+    assert call("/api/v1/internal/model-gateway/authorize/gateway/gw-uid-1").status_code == 200
+    unknown = call("/api/v1/internal/model-gateway/authorize/gateway/not-known")
+    assert unknown.status_code == 404
+    assert unknown.headers.get("x-lens-error") == "unknown gateway"
+    # Legacy cluster paths keep working.
+    assert call(f"/api/v1/internal/model-gateway/authorize/cluster/{cluster}").status_code == 200
+
+    other = ClusterDao().create("gateway-uid-other", "", "apiVersion: v1\nkind: Config").id
+    ClusterDao().mutate_component_detections(other, lambda current: {**current, "gatewayUid": "gw-uid-1"})
+    registry.invalidate_gateway_uid_index()
+
+    ambiguous = call("/api/v1/internal/model-gateway/authorize/gateway/gw-uid-1")
+    assert ambiguous.status_code == 404
+    assert ambiguous.headers.get("x-lens-error") == "unknown gateway"
 
 
 def test_read_only_scope_and_batched_member_queries_for_model_listing_and_analytics(monkeypatch):
@@ -2580,7 +2727,7 @@ def test_ext_authz_json_smuggling_oversized_bodies_and_client_disconnect(monkeyp
         {
             "type": "http",
             "method": "POST",
-            "path": "/api/v1/internal/model-gateway/authorize",
+            "path": "/api/v1/internal/model-gateway/authorize/cluster/cluster-a",
             "headers": [(b"content-length", str(router_module.MAX_EXT_AUTHZ_BODY_BYTES + 1).encode())],
             "client": ("127.0.0.1", 1234),
         }
@@ -2598,7 +2745,7 @@ def test_ext_authz_json_smuggling_oversized_bodies_and_client_disconnect(monkeyp
         {
             "type": "http",
             "method": "POST",
-            "path": "/api/v1/internal/model-gateway/authorize",
+            "path": "/api/v1/internal/model-gateway/authorize/cluster/cluster-a",
             "headers": [(b"transfer-encoding", b"chunked")],
             "client": ("127.0.0.1", 1234),
         }
@@ -2611,7 +2758,7 @@ def test_ext_authz_json_smuggling_oversized_bodies_and_client_disconnect(monkeyp
         {
             "type": "http",
             "method": "POST",
-            "path": "/api/v1/internal/model-gateway/authorize",
+            "path": "/api/v1/internal/model-gateway/authorize/cluster/cluster-a",
             "headers": [(b"content-length", b"not-an-int")],
             "client": ("127.0.0.1", 1234),
         }
@@ -2628,7 +2775,7 @@ def test_ext_authz_json_smuggling_oversized_bodies_and_client_disconnect(monkeyp
         {
             "type": "http",
             "method": "POST",
-            "path": "/api/v1/internal/model-gateway/authorize",
+            "path": "/api/v1/internal/model-gateway/authorize/cluster/cluster-a",
             "headers": [(b"transfer-encoding", b"chunked")],
             "client": ("127.0.0.1", 1234),
         }
@@ -3050,3 +3197,225 @@ def test_ext_authz_delegated_token_expires_during_single_flight(monkeypatch):
     monkeypatch.setattr(service.groups, "load_authz_snapshot", expiring_load)
     with pytest.raises(ModelServiceUnauthorizedError):
         service.authorize_request(AuthorizeRequest(token=delegated, model="sf-model"), cluster_id=cluster)
+
+
+def test_model_service_connection_ready_requires_a_reachable_gateway(monkeypatch):
+    import asyncio
+
+    from llm_d_lens.model_service import router as router_module
+    from llm_d_lens.model_service.gateway_contracts import GatewayStatus, GatewayStatusCluster
+
+    async def fake_status():
+        return GatewayStatus(
+            clusters=[
+                GatewayStatusCluster(
+                    cluster_id="sprocean-min",
+                    cluster_name="sprocean-min",
+                    gateway_provider="envoy-ai-gateway",
+                    gateway_name="lens-inference-gateway",
+                    gateway_address=None,
+                    gateway_node_address="10.239.11.206",
+                    gateway_port=31871,
+                    gateway_ready=True,
+                    reconcile_status="synced",
+                    access_mode="non_admin",
+                )
+            ]
+        )
+
+    monkeypatch.setattr(router_module._gateway_ops, "status", fake_status)
+    monkeypatch.setattr(
+        router_module._gateway_ops,
+        "_probe_gateway_http",
+        AsyncMock(return_value=(False, None)),
+    )
+    monkeypatch.delenv("LENS_MODEL_GATEWAY_PUBLIC_URL", raising=False)
+    monkeypatch.delenv("LENS_PUBLIC_HOST", raising=False)
+
+    conn = asyncio.run(router_module.model_service_connection(_fake_request(_cluster_principal("sprocean-min"))))
+    entry = conn["clusters"][0]
+    assert entry["baseUrl"] == "http://10.239.11.206:31871/v1"
+    assert entry["ready"] is False
+
+
+def test_model_service_connection_skips_probe_when_gateway_not_ready(monkeypatch):
+    import asyncio
+
+    from llm_d_lens.model_service import router as router_module
+    from llm_d_lens.model_service.gateway_contracts import GatewayStatus, GatewayStatusCluster
+
+    async def fake_status():
+        return GatewayStatus(
+            clusters=[
+                GatewayStatusCluster(
+                    cluster_id="stopped",
+                    cluster_name="Stopped",
+                    gateway_provider="envoy-ai-gateway",
+                    gateway_name="lens-inference-gateway",
+                    gateway_address=None,
+                    gateway_node_address="10.239.11.206",
+                    gateway_port=31871,
+                    gateway_ready=False,
+                    reconcile_status="synced",
+                    access_mode="non_admin",
+                )
+            ]
+        )
+
+    probe = AsyncMock(side_effect=AssertionError("unready cluster must not be probed"))
+    monkeypatch.setattr(router_module._gateway_ops, "status", fake_status)
+    monkeypatch.setattr(router_module._gateway_ops, "_probe_gateway_http", probe)
+    monkeypatch.delenv("LENS_MODEL_GATEWAY_PUBLIC_URL", raising=False)
+    monkeypatch.delenv("LENS_PUBLIC_HOST", raising=False)
+
+    conn = asyncio.run(router_module.model_service_connection(_fake_request(_cluster_principal("stopped"))))
+    entry = conn["clusters"][0]
+    assert entry["baseUrl"] == "http://10.239.11.206:31871/v1"
+    assert entry["ready"] is False
+    probe.assert_not_awaited()
+
+
+def test_model_service_connection_probes_clusters_concurrently(monkeypatch):
+    import asyncio
+
+    from llm_d_lens.model_service import router as router_module
+    from llm_d_lens.model_service.gateway_contracts import GatewayStatus, GatewayStatusCluster
+
+    async def fake_status():
+        return GatewayStatus(
+            clusters=[
+                GatewayStatusCluster(
+                    cluster_id=cluster_id,
+                    cluster_name=cluster_id,
+                    gateway_provider="envoy-ai-gateway",
+                    gateway_name="lens-inference-gateway",
+                    gateway_address=None,
+                    gateway_node_address=f"10.239.11.{index}",
+                    gateway_port=31871,
+                    gateway_ready=True,
+                    reconcile_status="synced",
+                    access_mode="non_admin",
+                )
+                for index, cluster_id in enumerate(("cluster-a", "cluster-b"), start=1)
+            ]
+        )
+
+    started = 0
+    both_started = asyncio.Event()
+
+    async def probe(_url, **_kwargs):
+        nonlocal started
+        started += 1
+        if started == 2:
+            both_started.set()
+        await asyncio.wait_for(both_started.wait(), timeout=1)
+        return (True, 200)
+
+    monkeypatch.setattr(router_module._gateway_ops, "status", fake_status)
+    monkeypatch.setattr(router_module._gateway_ops, "_probe_gateway_http", probe)
+    monkeypatch.delenv("LENS_MODEL_GATEWAY_PUBLIC_URL", raising=False)
+    monkeypatch.delenv("LENS_PUBLIC_HOST", raising=False)
+
+    principal = _cluster_principal("cluster-a")
+    monkeypatch.setattr(router_module, "visible_cluster_ids", lambda _principal: None)
+    conn = asyncio.run(router_module.model_service_connection(_fake_request(principal)))
+    assert [entry["clusterId"] for entry in conn["clusters"]] == ["cluster-a", "cluster-b"]
+    assert all(entry["ready"] is True for entry in conn["clusters"])
+
+
+def test_model_service_connection_not_ready_without_a_known_serving_port(monkeypatch):
+    import asyncio
+
+    from llm_d_lens.model_service import router as router_module
+    from llm_d_lens.model_service.gateway_contracts import GatewayStatus, GatewayStatusCluster
+
+    async def fake_status():
+        return GatewayStatus(
+            clusters=[
+                GatewayStatusCluster(
+                    cluster_id="pre-handoff",
+                    cluster_name="Pre-handoff",
+                    gateway_provider="envoy-ai-gateway",
+                    gateway_name="lens-inference-gateway",
+                    gateway_address="10.112.228.229",
+                    gateway_node_address=None,
+                    gateway_port=None,
+                    gateway_public_url=None,
+                    gateway_ready=True,
+                    reconcile_status="synced",
+                    access_mode="non_admin",
+                )
+            ]
+        )
+
+    kubeconfig = "apiVersion: v1\nkind: Config\nclusters: [{name: c, cluster: {server: https://10.112.228.229:6443}}]\n"
+    from llm_d_lens.model_service import gateway_ops as gateway_ops_module
+
+    monkeypatch.setattr(gateway_ops_module, "read_kubeconfig", lambda _cid: kubeconfig)
+    probe = AsyncMock(side_effect=AssertionError("portless address must not be probed as ready"))
+    monkeypatch.setattr(router_module._gateway_ops, "status", fake_status)
+    monkeypatch.setattr(router_module._gateway_ops, "_probe_gateway_http", probe)
+    monkeypatch.delenv("LENS_MODEL_GATEWAY_PUBLIC_URL", raising=False)
+    monkeypatch.delenv("LENS_PUBLIC_HOST", raising=False)
+
+    conn = asyncio.run(router_module.model_service_connection(_fake_request(_cluster_principal("pre-handoff"))))
+    entry = conn["clusters"][0]
+    assert entry["baseUrl"] == ""
+    assert entry["ready"] is False
+    assert entry["port"] is None
+    probe.assert_not_awaited()
+
+
+def test_model_service_connection_keeps_the_api_server_host_nodeport_candidate(monkeypatch):
+    import asyncio
+
+    from llm_d_lens.model_service import gateway_ops as gateway_ops_module
+    from llm_d_lens.model_service import router as router_module
+    from llm_d_lens.model_service.gateway_contracts import GatewayStatus, GatewayStatusCluster
+
+    def status(port):
+        async def fake_status():
+            return GatewayStatus(
+                clusters=[
+                    GatewayStatusCluster(
+                        cluster_id="api-host",
+                        cluster_name="API host",
+                        gateway_provider="envoy-ai-gateway",
+                        gateway_name="lens-inference-gateway",
+                        gateway_address="10.112.228.229",
+                        gateway_node_address=None,
+                        gateway_port=port,
+                        gateway_public_url=None,
+                        gateway_ready=True,
+                        reconcile_status="synced",
+                        access_mode="non_admin",
+                    )
+                ]
+            )
+
+        return fake_status
+
+    kubeconfig = "apiVersion: v1\nkind: Config\nclusters: [{name: c, cluster: {server: https://10.112.228.229:6443}}]\n"
+    monkeypatch.setattr(gateway_ops_module, "read_kubeconfig", lambda _cid: kubeconfig)
+    monkeypatch.setattr(
+        router_module._gateway_ops,
+        "_probe_gateway_http",
+        AsyncMock(return_value=(True, 200)),
+    )
+    monkeypatch.delenv("LENS_MODEL_GATEWAY_PUBLIC_URL", raising=False)
+    monkeypatch.delenv("LENS_PUBLIC_HOST", raising=False)
+
+    # A discovered NodePort with an explicit port is retained even when its node
+    # is the API-server host.
+    monkeypatch.setattr(router_module._gateway_ops, "status", status(32317))
+    conn = asyncio.run(router_module.model_service_connection(_fake_request(_cluster_principal("api-host"))))
+    entry = conn["clusters"][0]
+    assert entry["baseUrl"] == "http://10.112.228.229:32317/v1"
+    assert entry["ready"] is True
+
+    # Without a port, the bare unconfigured API-host address is still dropped.
+    monkeypatch.setattr(router_module._gateway_ops, "status", status(None))
+    conn = asyncio.run(router_module.model_service_connection(_fake_request(_cluster_principal("api-host"))))
+    entry = conn["clusters"][0]
+    assert entry["baseUrl"] == ""
+    assert entry["ready"] is False

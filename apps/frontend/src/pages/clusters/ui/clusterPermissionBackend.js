@@ -58,6 +58,27 @@ export function getPlan(clusterId) {
     return requestJson(clusterUrl(clusterId, '/plan'));
 }
 
+/**
+ * GET /api/cluster/clusters/{id}/component-detection — read-only detection of
+ * existing components across namespaces plus the deployment namespace pool.
+ */
+export function componentDetection(clusterId, { signal } = {}) {
+    return requestJson(clusterUrl(clusterId, '/component-detection'), { signal });
+}
+
+/**
+ * POST /api/cluster/clusters/{id}/inspect-lens-namespace — read-only discovery
+ * of an existing Lens namespace the wizard wants to reuse.
+ */
+export function inspectLensNamespace(clusterId, lensNamespace, { signal } = {}) {
+    return requestJson(clusterUrl(clusterId, '/inspect-lens-namespace'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ lensNamespace }),
+        signal,
+    });
+}
+
 /** PUT /api/cluster/clusters/{id}/plan — validate, normalize and store a plan. */
 export function putPlan(clusterId, plan, { ifMatch } = {}) {
     const headers = new Headers({ 'Content-Type': 'application/json' });
@@ -139,21 +160,77 @@ export function executeOperation(clusterId, operationId, { planHash, token, secr
     );
 }
 
-/** POST /api/cluster/clusters/{id}/execution/complete — lens operations + finalize. */
-export function completeExecution(clusterId, { planHash, token } = {}) {
+/** POST /api/cluster/clusters/{id}/execution/complete — lens operations + finalize.
+ *
+ * With ``background`` the backend returns a 202 progress record immediately and
+ * the wizard polls :func:`executionCompletionProgress`.
+ */
+export function completeExecution(clusterId, { planHash, token, background = false } = {}) {
+    const headers = executionHeaders({ planHash, token });
+    if (background) headers.set('X-Lens-Async-Completion', '1');
     return requestJson(clusterUrl(clusterId, '/execution/complete'), {
         method: 'POST',
-        headers: executionHeaders({ planHash, token }),
+        headers,
     });
 }
 
+/** GET /api/cluster/clusters/{id}/execution/complete/progress — polled completion record. */
+export function executionCompletionProgress(clusterId) {
+    return requestJson(clusterUrl(clusterId, '/execution/complete/progress'));
+}
+
 /**
- * DELETE /api/cluster/clusters/{id} — delete a cluster registration, optionally
- * confirming removal when admin cleanup cannot be verified or the cluster is unreachable.
+ * GET /api/cluster/clusters/{id}/deletion-preview — deployments, lens namespace,
+ * CRDs Lens can prove it installed, and warnings for the selected delete options.
  */
-export function deleteCluster(clusterId, { confirmAdminCleanup = false } = {}) {
-    const query = confirmAdminCleanup ? '?confirmAdminCleanup=true' : '';
-    return requestJson(clusterUrl(clusterId, query), { method: 'DELETE' });
+export function previewClusterDeletion(
+    clusterId,
+    {
+        cleanDeployments = false,
+        deleteLensNamespace = false,
+        deleteCrds = false,
+    } = {},
+) {
+    const query = new URLSearchParams();
+    if (cleanDeployments) query.set('cleanDeployments', 'true');
+    if (deleteLensNamespace) query.set('deleteLensNamespace', 'true');
+    if (deleteCrds) query.set('deleteCrds', 'true');
+    const params = query.toString();
+    const suffix = `/deletion-preview${params ? `?${params}` : ''}`;
+    return requestJson(clusterUrl(clusterId, suffix)).then((body) => ({
+        ...body,
+        deployments: Array.isArray(body.deployments) ? body.deployments : [],
+        crds: Array.isArray(body.crds) ? body.crds : [],
+        crdsNotDeleted: Array.isArray(body.crdsNotDeleted) ? body.crdsNotDeleted : [],
+        operations: Array.isArray(body.operations) ? body.operations : [],
+        notDeleted: Array.isArray(body.notDeleted) ? body.notDeleted : [],
+        warnings: Array.isArray(body.warnings) ? body.warnings : [],
+    }));
+}
+
+/**
+ * DELETE /api/cluster/clusters/{id} — delete a cluster registration. The three
+ * cleanup options are independent and default to false (unchecked in the UI).
+ */
+export function deleteCluster(
+    clusterId,
+    {
+        confirmAdminCleanup = false,
+        cleanDeployments = false,
+        deleteLensNamespace = false,
+        deleteCrds = false,
+        discard = false,
+    } = {},
+) {
+    const query = new URLSearchParams();
+    if (confirmAdminCleanup) query.set('confirmAdminCleanup', 'true');
+    if (cleanDeployments) query.set('cleanDeployments', 'true');
+    if (deleteLensNamespace) query.set('deleteLensNamespace', 'true');
+    if (deleteCrds) query.set('deleteCrds', 'true');
+    if (discard) query.set('discard', 'true');
+    const params = query.toString();
+    const suffix = params ? `?${params}` : '';
+    return requestJson(clusterUrl(clusterId, suffix), { method: 'DELETE' });
 }
 
 /**
