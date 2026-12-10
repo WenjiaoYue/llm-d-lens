@@ -39,7 +39,7 @@ from .models import (
 async def _isolated_aisimulate(request: EstimateRequest | OptimizeRequest, operation: str):
     if os.name != "posix":
         raise ValueError("Bounded exact evaluation requires POSIX process groups")
-    encoded = request.model_dump_json().encode()
+    encoded = request.model_dump_json(exclude_unset=operation == "recommend").encode()
     if len(encoded) > 1024 * 1024:
         raise ValueError("Estimate input exceeds the worker input limit")
     proxy = (
@@ -196,7 +196,11 @@ async def support(
         else:
             from .blis import service as blis
 
-            results.append(_public_blis_support(blis.support(request, profiles)))
+            results.append(
+                _public_blis_support(
+                    blis.support(_blis_request_with_default_engine_version(request, profiles), profiles)
+                )
+            )
     return results
 
 
@@ -207,6 +211,25 @@ async def estimate(
 ) -> BatchResult:
     estimator = EstimateService(blis_profiles=blis_profiles) if blis_profiles else default_estimator()
     return await estimator.estimate(request)
+
+
+def _blis_request_with_default_engine_version(
+    request: EstimateRequest | OptimizeRequest,
+    profiles: tuple[RuntimeProfile, ...],
+):
+    from .blis import service as blis
+
+    if request.configuration.engine_version is not None:
+        return request
+    profile = blis.resolve(request, profiles)
+    if not isinstance(profile, RuntimeProfile):
+        return request
+    expected = profile.verified_request.configuration
+    if request.configuration.engine != expected.engine or not expected.engine_version:
+        return request
+    updated = request.model_copy(deep=True)
+    updated.configuration.engine_version = expected.engine_version
+    return updated
 
 
 def _failure(request: EstimateRequest, tool: ToolId, status: ExecutionStatus, code: str, message: str) -> Evaluation:
@@ -261,18 +284,39 @@ class EstimateService:
             results = []
             for tool in request.tools:
                 if tool == "blis":
-                    results.append(_public_blis_support(self._execution_support(blis.support(request, self.profiles))))
+                    results.append(
+                        _public_blis_support(
+                            self._execution_support(
+                                blis.support(
+                                    _blis_request_with_default_engine_version(request, self.profiles), self.profiles
+                                )
+                            )
+                        )
+                    )
                     continue
                 try:
                     async with asyncio.timeout(self.wall_timeout_s):
                         results.append(await self._aisimulate(request, "support"))
-                except Exception:
+                except TimeoutError:
                     results.append(
                         ToolSupport(
                             tool="aisimulate",
                             available=False,
                             status="unknown",
-                            reason=Problem(code="support_probe_failed", message="AISimulate support probe failed"),
+                            reason=Problem(code="support_probe_timeout", message="AISimulate support probe timed out"),
+                        )
+                    )
+                except Exception as error:
+                    logging.getLogger(__name__).warning("AISimulate support worker failed: %s", type(error).__name__)
+                    results.append(
+                        ToolSupport(
+                            tool="aisimulate",
+                            available=False,
+                            status="unknown",
+                            reason=Problem(
+                                code="support_probe_failed",
+                                message="AISimulate support worker failed. Check the backend logs for details.",
+                            ),
                         )
                     )
             return results
@@ -298,6 +342,7 @@ class EstimateService:
     async def _blis(self, request: EstimateRequest, profile: RuntimeProfile | Problem | None = None) -> Evaluation:
         from .blis import service as blis
 
+        request = _blis_request_with_default_engine_version(request, self.profiles)
         if profile is None:
             profile = blis.resolve(request, self.profiles)
         if isinstance(profile, Problem):
@@ -319,6 +364,7 @@ class EstimateService:
                 evidence_maturity=supported.evidence_maturity,
                 warnings=supported.warnings,
             )
+
         scratch = storage_path("scratch", "estimate-tools")
         scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
         with TemporaryDirectory(prefix="exact-", dir=scratch) as temporary:
@@ -415,6 +461,20 @@ class EstimateService:
     async def _recommend_blis(self, request: RecommendationRequest, deadline: float) -> ToolRecommendations:
         from .blis import service as blis
 
+        if (
+            request.space.mode != "find_configuration"
+            or request.configuration.mode != "agg"
+            or request.space.role_grids
+            or any(role.pp != 1 or role.dp != 1 or role.expert_parallel for role in request.configuration.roles)
+        ):
+            return ToolRecommendations(
+                tool="blis",
+                status="unsupported",
+                reason=Problem(
+                    code="search_not_verified", message="BLIS recommendation requires an aggregated TP/replica grid"
+                ),
+            )
+        request = _blis_request_with_default_engine_version(request, self.profiles)
         profile = blis.resolve(request, self.profiles)
         if isinstance(profile, Problem):
             status = "unavailable" if profile.code == "runtime_not_configured" else "unsupported"
@@ -433,7 +493,9 @@ class EstimateService:
         remaining = deadline - asyncio.get_running_loop().time()
         if remaining <= 0:
             raise TimeoutError
-        sweep = OptimizeRequest.model_validate(request.model_dump(include=set(OptimizeRequest.model_fields)))
+        sweep = OptimizeRequest.model_validate(
+            request.model_dump(include=set(OptimizeRequest.model_fields), exclude={"space": {"role_grids"}})
+        )
         sweep.run = RunControls.model_validate(
             {**profile.verified_request.run.model_dump(), **request.run.model_dump(exclude_none=True)}
         )

@@ -1669,6 +1669,7 @@ def result_case(bundle_profile, tmp_path):
             ("ttft_p99_ms", 15, 8),
             ("e2e_mean_ms", 20, 8),
             ("tpot_mean_ms", 2, 8),
+            ("itl_mean_ms", 1.5, 248),
             ("request_throughput", 2, 8),
         )
     }
@@ -1758,9 +1759,15 @@ def test_result_parser_preserves_native_metric_semantics_and_provenance(result_c
     assert result.request_accounting["completed"] == payload["requests"]["completed"]
     assert result.request_accounting["dropped"] == 0
     metrics = {metric.name: metric for metric in result.metrics}
-    assert metrics["tpot_mean_ms"].formula == "tpot_excl_first"
-    assert metrics["tpot_mean_ms"].statistic == "mean"
-    assert metrics["tpot_mean_ms"].population == "per_token_gap"
+    tpot = metrics["tpot_mean_ms"]
+    assert (tpot.formula, tpot.statistic, tpot.population, tpot.value) == (
+        "tpot",
+        "mean",
+        "requests_min_2_output_tokens",
+        2,
+    )
+    itl = metrics["itl_mean_ms"]
+    assert (itl.formula, itl.statistic, itl.population, itl.value) == ("itl", "mean", "tokens", 1.5)
     assert metrics["request_throughput"].statistic == "rate"
     assert metrics["request_throughput"].unit == "requests_per_s"
     assert metrics["ttft_p99_ms"].window == "simulated:first_arrival_after_warmup:last_completion"
@@ -2695,6 +2702,25 @@ def test_compile_workload_no_prefix_or_deadline_has_no_hidden_defaults():
     assert spec["horizon"] == 1
 
 
+def test_compile_workload_preserves_independent_native_blis_distributions():
+    input_lengths = {"type": "gaussian", "params": {"mean": 128, "std_dev": 12, "min": 96, "max": 160}}
+    output_lengths = {"type": "empirical", "params": {"8": 1, "32": 3}}
+    workload = Workload.model_validate(
+        {
+            "distribution": "blis_native",
+            "request_rate": 2,
+            "blis_input_distribution": input_lengths,
+            "blis_output_distribution": output_lengths,
+        }
+    )
+    spec = _compile_workload(workload, RunControls(seed=42, num_requests=8, horizon_s=60))
+    assert not isinstance(spec, Problem)
+    assert spec["clients"][0]["input_distribution"] == input_lengths
+    assert spec["clients"][0]["output_distribution"] == output_lengths
+    with pytest.raises(ValidationError, match="no shared prefix"):
+        Workload.model_validate({**workload.model_dump(), "prefix_tokens": 1})
+
+
 def test_compile_native_concurrency_has_no_rate_conversion():
     spec = _compile_workload(
         Workload(distribution="constant", concurrency=3),
@@ -2811,6 +2837,35 @@ def test_support_accepts_compilable_configuration_and_workload_changes(bundle_pr
     assert result.execution_confirmed is False
 
 
+def test_explicit_catalog_family_variants(bundle_profile):
+    bundle_profile.catalog_execution = True
+    (bundle_profile.inputs / "catalog/models/fixture-model/model.yaml").write_text("name: fixture-model\n")
+    request = bundle_profile.verified_request.model_copy(deep=True)
+    family = "qwen3.5-397b-a17b"
+    for model_id, dtype in ((family, "bf16"), (f"{family}-fp8", "fp8"), (f"{family}-nvfp4", "bf16")):
+        directory = bundle_profile.inputs / "catalog/models" / model_id
+        directory.mkdir()
+        (directory / "model.yaml").write_text(f"name: {model_id}\n")
+        (directory / "graph.yaml").write_text(
+            f"kind: ModelGraph\nname: {model_id}\nglobal: {{weight_dtype: {dtype}}}\n"
+        )
+
+    request.model.name = family
+    request.model.precision = "bf16"
+    request.model.quantization = None
+    assert _catalog_profile(request, bundle_profile).code == "model_variant_ambiguous"
+    request.model.quantization = "awq"
+    assert _catalog_profile(request, bundle_profile).code == "model_variant_unsupported"
+    request.model.precision = "fp8"
+    request.model.quantization = "fp8_block"
+    assert _catalog_profile(request, bundle_profile).catalog_model == f"{family}-fp8"
+    request.model.name = f"{family}-nvfp4"
+    request.model.precision = request.model.quantization = None
+    resolved = _catalog_profile(request, bundle_profile)
+    assert not isinstance(resolved, Problem), resolved
+    assert resolved.catalog_model == f"{family}-nvfp4"
+
+
 def test_catalog_mapping_compiles_source_alias_without_rewriting_request(bundle_profile, tmp_path):
     bundle_profile.catalog_execution = True
     model = bundle_profile.inputs / "catalog/models/another-model"
@@ -2900,6 +2955,45 @@ def test_catalog_a100_sxm4_alias_does_not_match_pcie(bundle_profile, device):
     else:
         assert not isinstance(result, Problem), result
         assert result.catalog_hardware == "a100-sxm"
+
+
+@pytest.mark.parametrize(
+    ("device", "expected_hardware"),
+    [
+        ("NVIDIA-A100-80GB-PCIe", "a100-pcie"),
+        ("a100 pcie", "a100-pcie"),
+        ("NVIDIA A100 SXM4", "a100-sxm"),
+        ("NVIDIA H100 SXM", "h100"),
+        ("NVIDIA H200 SXM", "h200"),
+        ("NVIDIA B200", "b200"),
+    ],
+)
+def test_catalog_hardware_uses_profile_canonical_system_mapping(bundle_profile, device, expected_hardware):
+    bundle_profile.catalog_execution = True
+    bundle_profile.verified_request.hardware.profile_id = "nvidia"
+    bundle_profile.hardware_aliases = baseline_profile(
+        binary=bundle_profile.binary, inputs=bundle_profile.inputs
+    ).hardware_aliases
+    for name in ("a100-pcie", "a100-sxm", "h100", "h200", "b200"):
+        (bundle_profile.inputs / f"catalog/hardware/{name}.yaml").write_text(f"name: {name}\n")
+    request = bundle_profile.verified_request.model_copy(deep=True)
+    request.hardware.profile_id = "nvidia"
+    request.hardware.model = device
+    result = _catalog_profile(request, bundle_profile)
+    assert not isinstance(result, Problem), result
+    assert result.catalog_hardware == expected_hardware
+
+
+def test_catalog_hardware_does_not_map_pcie_to_sxm_or_generic(bundle_profile):
+    bundle_profile.catalog_execution = True
+    bundle_profile.verified_request.hardware.profile_id = "nvidia"
+    (bundle_profile.inputs / "catalog/hardware/b200.yaml").write_text("name: b200\n")
+    request = bundle_profile.verified_request.model_copy(deep=True)
+    request.hardware.profile_id = "nvidia"
+    request.hardware.model = "NVIDIA B200 PCIe"
+    result = _catalog_profile(request, bundle_profile)
+    assert isinstance(result, Problem)
+    assert result.code == "hardware_mapping_missing"
 
 
 @pytest.mark.parametrize("device", ["fixture sxm", "FIXTURE_SXM", "fixture-sxm"])
