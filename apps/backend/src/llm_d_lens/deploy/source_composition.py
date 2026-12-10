@@ -50,6 +50,14 @@ logger = logging.getLogger(__name__)
 timing_logger = logging.getLogger("uvicorn.error").getChild("guide_composition")
 _CACHE_LOCKS: dict[str, asyncio.Lock] = {}
 
+# Production deployments opt in to workload autoscaling explicitly (autoscalingEnabled),
+# and only the in-flight-request signal is supported today; the other KEDA signals and
+# the WVA/slo-aware/multi-inference-pool/kueue-rebalancing Guides require Flow Control or
+# an existing pool and are not yet validated end-to-end.
+AUTOSCALING_GUIDE_PREFIX = "workload-autoscaling/"
+SUPPORTED_AUTOSCALING_GUIDE = "workload-autoscaling/keda-epp"
+SUPPORTED_AUTOSCALING_SIGNAL = "inflight"
+
 CLUSTER_KINDS = {
     "Namespace",
     "Node",
@@ -1672,6 +1680,39 @@ def apply_reviewed_placement(parsed: list[dict], runtime: dict, placement: dict 
     return documents(content)
 
 
+def validate_autoscaling_request(units: list[dict], catalog: dict, body: dict) -> None:
+    """Reject workload-autoscaling Guides for production composition unless explicitly enabled.
+
+    Only ``workload-autoscaling/keda-epp`` with the ``inflight`` signal is supported today; the
+    other KEDA signals and the WVA/slo-aware/multi-inference-pool/kueue-rebalancing Guides
+    require Flow Control or an existing pool and are not yet validated end-to-end.
+    """
+    requested_autoscaling_guides = {
+        asset["guide"]
+        for selection in units
+        if (asset := next((item for item in catalog["assets"] if item["path"] == selection.get("path")), None))
+        and asset["guide"].startswith(AUTOSCALING_GUIDE_PREFIX)
+    }
+    if not requested_autoscaling_guides:
+        return
+    if body.get("autoscalingEnabled") is not True:
+        raise GuideError(
+            "Automatic scaling is disabled for this deployment; enable it explicitly before including a "
+            "workload-autoscaling Guide."
+        )
+    unsupported = requested_autoscaling_guides - {SUPPORTED_AUTOSCALING_GUIDE}
+    if unsupported:
+        raise GuideError(
+            f"Only {SUPPORTED_AUTOSCALING_GUIDE} with the in-flight signal is supported for production "
+            f"autoscaling today; remove {', '.join(sorted(unsupported))}."
+        )
+    signal = ((body.get("variables") or {}).get(SUPPORTED_AUTOSCALING_GUIDE) or {}).get(
+        "SIGNAL", SUPPORTED_AUTOSCALING_SIGNAL
+    )
+    if signal != SUPPORTED_AUTOSCALING_SIGNAL:
+        raise GuideError("Only the in-flight scaling signal is supported for production autoscaling today.")
+
+
 async def compose(request, body: dict, shared: dict | None = None) -> dict:
     if not isinstance(body.get("clusterId"), str) or not body["clusterId"]:
         raise GuideError("Select a target cluster.")
@@ -1719,6 +1760,7 @@ async def compose(request, body: dict, shared: dict | None = None) -> dict:
         raise GuideError("Existing-workload mutations require a separate operational workflow.")
     cluster_vllm_image = resolve_cluster_vllm_image(body["clusterId"])
     effective_unit_image = explicit_image or cluster_vllm_image
+    validate_autoscaling_request(units, catalog, body)
     for selection in units:
         asset = next((item for item in catalog["assets"] if item["path"] == selection.get("path")), None)
         if not asset:

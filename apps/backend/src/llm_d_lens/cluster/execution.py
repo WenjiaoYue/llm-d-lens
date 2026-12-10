@@ -2260,6 +2260,16 @@ async def execute_lens_operation(
         from llm_d_lens.storage.service import invalidate_satellite_readiness_cache  # noqa: PLC0415
 
         invalidate_satellite_readiness_cache(cluster_id)
+    elif action is None and getattr(operation.apply, "kind", None) == "manifests":
+        # A lens_fallback operation (e.g. gateway.authz) without a dedicated
+        # lens_action is a plain manifest apply; Lens runs it the same way a
+        # user-owned operation would.
+        await _execute_operation_apply(
+            cluster_id,
+            operation,
+            runner=active_runner,
+            secret_values={},
+        )
     else:
         raise OperationExecutionError(
             f"unsupported Lens operation {action!r}",

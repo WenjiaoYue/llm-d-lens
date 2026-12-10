@@ -17,6 +17,11 @@ const VARIABLE_LABELS = {
 const variableLabel = key => VARIABLE_LABELS[key]?.[0] || key.toLowerCase().replaceAll('_', ' ').replace(/^./, letter => letter.toUpperCase());
 const variableHint = key => VARIABLE_LABELS[key]?.[1];
 
+// Production deployments opt in to workload autoscaling explicitly, off by default, and only
+// the in-flight signal (workload-autoscaling/keda-epp) is supported today.
+const AUTOSCALING_GUIDE_PREFIX = 'workload-autoscaling/';
+const SUPPORTED_AUTOSCALING_GUIDE = 'workload-autoscaling/keda-epp';
+
 /** Official presets and independent optimization choices share one validated intent. */
 export function InferenceGuidePresets({ catalog, draft, change, plan, onFocus, includedGuides = [], embedded = false }) {
     const [expanded, setExpanded] = useState('');
@@ -24,12 +29,16 @@ export function InferenceGuidePresets({ catalog, draft, change, plan, onFocus, i
     const official = catalog.officialGuides || [];
     const selected = draft.selectedGuides || [];
     const selectedSet = new Set(includedGuides);
+    const autoscalingEnabled = draft.autoscalingEnabled === true;
     const optimizations = optimizationCatalog(catalog).items;
     const entries = official.map(item => ({ ...catalog.guides.find(guide => guide.id === item.id), ...item,
         optimization: optimizations.find(option => option.guide === item.id) }));
+    // keda-epp is only ever added via the toggle below, never through the general Guide picker
+    // (the bare 'workload-autoscaling' category placeholder is excluded too; it is not deployable).
+    const dropdownEntries = entries.filter(guide => guide.id !== 'workload-autoscaling' && !guide.id.startsWith(AUTOSCALING_GUIDE_PREFIX));
     const unsupported = new Set(entries.filter(guide => ['external', 'operation'].includes(guide.disposition?.kind)
         || guide.optimization?.generation === 'requires-adapter').map(guide => guide.id));
-    const conflicts = Object.fromEntries(entries.filter(guide => !selectedSet.has(guide.id)).map(guide => [guide.id, selectionConflicts(catalog, draft, { selectedGuides: [...selected, guide.id] }).join(' ')]));
+    const conflicts = Object.fromEntries(dropdownEntries.filter(guide => !selectedSet.has(guide.id)).map(guide => [guide.id, selectionConflicts(catalog, draft, { selectedGuides: [...selected, guide.id] }).join(' ')]));
     const automatic = new Set(includedGuides.filter(id => !selected.includes(id)));
     const status = guide => unsupported.has(guide.id) ? guide.optimization?.reason || 'No YAML generator'
         : guide.optimization?.maturity === 'deprecated' ? 'Deprecated by this source revision'
@@ -41,12 +50,19 @@ export function InferenceGuidePresets({ catalog, draft, change, plan, onFocus, i
         {embedded ? <p className="mb-2 text-xs font-semibold uppercase tracking-wider text-theme-muted">Guide recipe · revision {catalog.commit.slice(0, 8)}</p> : <>
         <div className="inference-presets-summary"><strong>{includedGuides.length} Guides in this plan</strong><span>Source revision {catalog.commit.slice(0, 8)}</span></div>
         <p className="mb-3 text-xs leading-relaxed text-theme-muted">Guides are the pinned llm-d recipes rendered into the YAML. Your optimization choices already select them; use this tab only for Guide-level settings such as the model server or infrastructure provider.</p></>}
+        <label className="mb-3 flex items-center gap-2 text-xs text-theme-muted">
+            <input type="checkbox" checked={autoscalingEnabled} onChange={event => { const enabled = event.target.checked;
+                change({ autoscalingEnabled: enabled, selectedGuides: enabled
+                    ? [...new Set([...selected, SUPPORTED_AUTOSCALING_GUIDE])]
+                    : selected.filter(id => !id.startsWith(AUTOSCALING_GUIDE_PREFIX)) }); }} />
+            Enable automatic scaling (in-flight signal only)
+        </label>
         <details className="mb-3"><summary className="cursor-pointer text-xs font-medium">Add or remove Guides (advanced)</summary><div className="mt-2">
-        <MultiSelectDropdown label="Guides" options={entries.map(guide => guide.id)} selected={selectedSet} searchable inlineMenu defaultOpen
+        <MultiSelectDropdown label="Guides" options={dropdownEntries.map(guide => guide.id)} selected={selectedSet} searchable inlineMenu defaultOpen
             searchPlaceholder="Find an official Guide" clearLabel="Reset to baseline" emptyLabel="Choose Guides"
-            disabledOptions={new Set([...unsupported, ...automatic, ...Object.keys(conflicts).filter(id => conflicts[id])])} formatLabel={id => entries.find(guide => guide.id === id)?.title || id}
-            optionGroup={id => entries.find(guide => guide.id === id)?.group}
-            optionDescription={id => { const guide = entries.find(guide => guide.id === id); return conflicts[id] || `${automatic.has(id) ? id === 'optimized-baseline' ? 'Default serving Guide' : (plan?.reasons?.[id] || ['Included by the current plan']).join('; ') : status(guide)}${['rollouts', 'multi-model-routing'].includes(id) ? ' · Requires existing deployment' : ''}`; }}
+            disabledOptions={new Set([...unsupported, ...automatic, ...Object.keys(conflicts).filter(id => conflicts[id])])} formatLabel={id => dropdownEntries.find(guide => guide.id === id)?.title || id}
+            optionGroup={id => dropdownEntries.find(guide => guide.id === id)?.group}
+            optionDescription={id => { const guide = dropdownEntries.find(guide => guide.id === id); return conflicts[id] || `${automatic.has(id) ? id === 'optimized-baseline' ? 'Default serving Guide' : (plan?.reasons?.[id] || ['Included by the current plan']).join('; ') : status(guide)}${['rollouts', 'multi-model-routing'].includes(id) ? ' · Requires existing deployment' : ''}`; }}
             onChange={id => change(!id ? { selectedGuides: [], capabilityOverrides: {}, guideChoices: {}, sourceVariables: {}, sourceUnits: [], sourceRouter: { ...draft.sourceRouter, values: [] } } : { sourceMode: true, selectedGuides: selected.includes(id) ? selected.filter(value => value !== id) : [...selected, id] })} />
         </div></details>
         {!official.length && <p role="alert">This source revision has no readable official Guide index. Reload the source catalog.</p>}
@@ -62,7 +78,7 @@ export function InferenceGuidePresets({ catalog, draft, change, plan, onFocus, i
                 {existing && <Badge size="xs" tone="warning">Requires existing deployment</Badge>}
                 {active && <div className="inference-preset-options sm:grid-cols-2">
                     {choices.map(choice => <label key={choice.key} title={variableHint(choice.key)}>{VARIABLE_LABELS[choice.key]?.[0] || choice.label || variableLabel(choice.key)}{choice.multiple ? <MultiSelectDropdown label={choice.label} options={choice.options.map(option => option.value)} selected={new Set(choice.value)} formatLabel={id => choice.options.find(option => option.value === id)?.label || id} clearLabel="Clear strategies" emptyLabel="Choose strategies" inlineMenu onChange={id => change({ guideChoices: { ...draft.guideChoices, [guide.id]: !id ? [] : choice.value.includes(id) ? choice.value.filter(value => value !== id) : [...choice.value, id] } })} /> : <Select aria-label={`${guide.id} ${choice.key}`} value={choice.value} onChange={event => setVariable(guide.id, choice.key, event.target.value)}><option value="">Select…</option>{choice.options.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}</Select>}{variableHint(choice.key) && <small>{variableHint(choice.key)}</small>}</label>)}
-                    {Object.entries(guide.variables || {}).filter(([key]) => !choices.some(choice => choice.key === key) && !['REPO_ROOT', 'HF_TOKEN', 'GUIDE_NAME', 'NAMESPACE', 'MODEL', 'MODEL_NAME', 'ACCELERATOR_TYPE'].includes(key)).map(([key, spec]) => <label key={key}>{variableLabel(key)}{spec?.values ? <Select aria-label={`${guide.id} ${key}`} value={settings[key] || ''} onChange={event => setVariable(guide.id, key, event.target.value)}>{spec.values.map(value => <option key={String(value)} value={String(value)}>{String(value)}</option>)}</Select> : <Input aria-label={`${guide.id} ${key}`} placeholder="Guide default" value={settings[key] || ''} onChange={event => setVariable(guide.id, key, event.target.value)} />}{variableHint(key) && <small>{variableHint(key)}</small>}</label>)}
+                    {Object.entries(guide.variables || {}).filter(([key]) => !choices.some(choice => choice.key === key) && !['REPO_ROOT', 'HF_TOKEN', 'GUIDE_NAME', 'NAMESPACE', 'MODEL', 'MODEL_NAME', 'ACCELERATOR_TYPE'].includes(key)).map(([key, spec]) => { const values = guide.id === SUPPORTED_AUTOSCALING_GUIDE && key === 'SIGNAL' ? ['inflight'] : spec?.values; return <label key={key}>{variableLabel(key)}{values ? <Select aria-label={`${guide.id} ${key}`} value={settings[key] || ''} onChange={event => setVariable(guide.id, key, event.target.value)}>{values.map(value => <option key={String(value)} value={String(value)}>{String(value)}</option>)}</Select> : <Input aria-label={`${guide.id} ${key}`} placeholder="Guide default" value={settings[key] || ''} onChange={event => setVariable(guide.id, key, event.target.value)} />}{variableHint(key) && <small>{variableHint(key)}</small>}</label>; })}
                     {problems.map(error => <p className="text-theme-danger" key={error}>{error}</p>)}
                     <a href={`https://github.com/llm-d/llm-d/blob/${catalog.commit}/guides/${guide.id}/README.md`} target="_blank" rel="noreferrer">Guide documentation ↗</a>
                 </div>}

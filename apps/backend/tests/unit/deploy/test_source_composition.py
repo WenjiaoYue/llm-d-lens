@@ -2831,3 +2831,50 @@ def test_check_target_403_fallback_regressions_401_502_insufficient_gpus_and_bud
     budget_body = {**body, "deploymentIntent": {"maxDevices": 1}}
     with pytest.raises(GuideError, match="above the budget"):
         asyncio.run(composition.check_target(None, budget_body, parsed))
+
+
+def _autoscaling_catalog(guide="workload-autoscaling/keda-epp"):
+    return {"assets": [{"path": "guides/scaling/unit", "guide": guide}]}
+
+
+def _autoscaling_units():
+    return [{"path": "guides/scaling/unit"}]
+
+
+def test_validate_autoscaling_request_allows_requests_without_autoscaling_guides():
+    composition.validate_autoscaling_request(
+        [{"path": "guides/optimized-baseline/unit"}],
+        {"assets": [{"path": "guides/optimized-baseline/unit", "guide": "optimized-baseline"}]},
+        {},
+    )
+
+
+def test_validate_autoscaling_request_rejects_disabled_autoscaling():
+    with pytest.raises(GuideError, match="Automatic scaling is disabled"):
+        composition.validate_autoscaling_request(_autoscaling_units(), _autoscaling_catalog(), {})
+
+
+def test_validate_autoscaling_request_rejects_unsupported_autoscaling_guide():
+    catalog = _autoscaling_catalog(guide="workload-autoscaling/keda-epp-token-aware")
+    with pytest.raises(GuideError, match="Only workload-autoscaling/keda-epp"):
+        composition.validate_autoscaling_request(_autoscaling_units(), catalog, {"autoscalingEnabled": True})
+
+
+def test_validate_autoscaling_request_rejects_non_inflight_signal():
+    body = {
+        "autoscalingEnabled": True,
+        "variables": {"workload-autoscaling/keda-epp": {"SIGNAL": "saturation"}},
+    }
+    with pytest.raises(GuideError, match="in-flight scaling signal"):
+        composition.validate_autoscaling_request(_autoscaling_units(), _autoscaling_catalog(), body)
+
+
+def test_validate_autoscaling_request_allows_inflight_keda_epp():
+    composition.validate_autoscaling_request(
+        _autoscaling_units(), _autoscaling_catalog(), {"autoscalingEnabled": True}
+    )
+    composition.validate_autoscaling_request(
+        _autoscaling_units(),
+        _autoscaling_catalog(),
+        {"autoscalingEnabled": True, "variables": {"workload-autoscaling/keda-epp": {"SIGNAL": "inflight"}}},
+    )
