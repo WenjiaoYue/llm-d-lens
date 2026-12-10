@@ -37,7 +37,11 @@ def _executable(directory: Path, name: str) -> Path:
 def _environment(tmp_path: Path) -> tuple[dict[str, str], Path]:
     root = tmp_path / "llm-d"
     (root / "guides").mkdir(parents=True)
-    for relative in ("recipes/router/base.values.yaml", "optimized-baseline/router/optimized-baseline.values.yaml", "predicted-latency-routing/router/predicted-latency.values.yaml"):
+    for relative in (
+        "recipes/router/base.values.yaml",
+        "optimized-baseline/router/optimized-baseline.values.yaml",
+        "predicted-latency-routing/router/predicted-latency.values.yaml",
+    ):
         path = root / "guides" / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("{}")
