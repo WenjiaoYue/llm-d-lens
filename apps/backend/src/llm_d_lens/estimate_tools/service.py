@@ -526,6 +526,14 @@ class EstimateService:
 _default: EstimateService | None = None
 
 
+def activate_managed_blis(profile: RuntimeProfile) -> None:
+    global _default
+    if _default is None:
+        _default = EstimateService(blis_profiles=(profile,))
+    else:
+        _default.profiles = (profile,)
+
+
 def default_estimator() -> EstimateService:
     global _default
     if _default is None:
