@@ -25,6 +25,10 @@ ROUTER_PATHS = {
     "pd-disaggregation": "pd-disaggregation.values.yaml",
     "tiered-prefix-cache": "tiered-prefix-cache-cpu.values.yaml",
     "precise-prefix-cache-routing": "precise-prefix-cache-routing.values.yaml",
+    # The upstream guide layers an accelerator override (router/{gpu,xpu}.values.yaml) on top
+    # of this file; the pinned-source bundle flow here applies only this common layer, while
+    # the registered WideEpAdapter (deploy/providers/wide_ep.py) applies all three layers.
+    "wide-ep": "wide-ep.values.yaml",
 }
 
 
