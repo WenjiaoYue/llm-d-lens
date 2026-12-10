@@ -163,19 +163,21 @@ def _profiles(profiles: tuple[RuntimeProfile, ...]) -> tuple[RuntimeProfile, ...
     return profiles
 
 
-def discover(*, blis_profiles: tuple[RuntimeProfile, ...] = ()) -> list[ToolSupport]:
+def _public_blis_support(result: ToolSupport) -> ToolSupport:
+    if result.tool != "blis":
+        return result
+    return result.model_copy(update={"runtime_profile": None, "resolved_input_digest": None, "revisions": {}})
+
+
+def _discover(profiles: tuple[RuntimeProfile, ...]) -> list[ToolSupport]:
     from .aic import adapter
     from .blis import service as blis
 
-    profiles = _profiles(blis_profiles)
-    return (
-        [adapter.availability(), *(blis.availability(profile) for profile in profiles)]
-        if profiles
-        else [
-            adapter.availability(),
-            blis.availability(),
-        ]
-    )
+    return [adapter.availability(), *(blis.availability(profile) for profile in profiles or (None,))]
+
+
+def discover(*, blis_profiles: tuple[RuntimeProfile, ...] = ()) -> list[ToolSupport]:
+    return [_public_blis_support(item) for item in _discover(_profiles(blis_profiles))]
 
 
 async def support(
@@ -194,7 +196,7 @@ async def support(
         else:
             from .blis import service as blis
 
-            results.append(blis.support(request, profiles))
+            results.append(_public_blis_support(blis.support(request, profiles)))
     return results
 
 
@@ -211,7 +213,7 @@ def _failure(request: EstimateRequest, tool: ToolId, status: ExecutionStatus, co
     return Evaluation(
         tool=tool,
         strategy="exact" if tool == "blis" else "engine_replay",
-        runtime_profile=request.runtime_profiles.get(tool),
+        runtime_profile=None if tool == "blis" else request.runtime_profiles.get(tool),
         configuration_fingerprint=EffectiveConfiguration.from_request(request).fingerprint,
         status=status,
         error=Problem(code=code, message=message),
@@ -238,7 +240,7 @@ class EstimateService:
         self._active = 0
 
     def discover(self) -> list[ToolSupport]:
-        return [self._execution_support(item) for item in discover(blis_profiles=self.profiles)]
+        return [_public_blis_support(self._execution_support(item)) for item in _discover(self.profiles)]
 
     async def support(self, request: EstimateRequest | OptimizeRequest | dict) -> list[ToolSupport]:
         from .blis import service as blis
@@ -259,7 +261,7 @@ class EstimateService:
             results = []
             for tool in request.tools:
                 if tool == "blis":
-                    results.append(self._execution_support(blis.support(request, self.profiles)))
+                    results.append(_public_blis_support(self._execution_support(blis.support(request, self.profiles))))
                     continue
                 try:
                     async with asyncio.timeout(self.wall_timeout_s):
@@ -293,42 +295,43 @@ class EstimateService:
             ]
         return item
 
-    async def _blis(self, request: EstimateRequest) -> Evaluation:
+    async def _blis(self, request: EstimateRequest, profile: RuntimeProfile | Problem | None = None) -> Evaluation:
         from .blis import service as blis
 
-        supported = blis.support(request, self.profiles)
+        if profile is None:
+            profile = blis.resolve(request, self.profiles)
+        if isinstance(profile, Problem):
+            return Evaluation(
+                tool="blis",
+                strategy="exact",
+                configuration_fingerprint=EffectiveConfiguration.from_request(request).fingerprint,
+                status="unavailable" if profile.code == "runtime_not_configured" else "unsupported",
+                error=profile,
+            )
+        supported = blis.support(request, (profile,))
         if supported.status != "supported":
             return Evaluation(
                 tool="blis",
                 strategy="exact",
-                runtime_profile=supported.runtime_profile,
                 configuration_fingerprint=EffectiveConfiguration.from_request(request).fingerprint,
                 status="unsupported" if supported.available or supported.status == "unsupported" else "unavailable",
                 error=supported.reason or Problem(code="execution_not_verified", message="BLIS input is not verified"),
-                resolved_input_digest=supported.resolved_input_digest,
-                revisions=supported.revisions,
                 evidence_maturity=supported.evidence_maturity,
                 warnings=supported.warnings,
             )
-        profile = blis.resolve(request, self.profiles)
-        assert isinstance(profile, RuntimeProfile)
         scratch = storage_path("scratch", "estimate-tools")
         scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
         with TemporaryDirectory(prefix="exact-", dir=scratch) as temporary:
             directory = Path(temporary) / "bundle"
             executed = await blis._execute_bundle(request, profile, directory, asyncio.Event())
             if isinstance(executed, Problem):
-                return _failure(request, "blis", "failed", executed.code, executed.message)
+                return blis.public_estimate_result(
+                    _failure(request, "blis", "failed", executed.code, executed.message), profile
+                )
             stderr_text = ""
             if executed.returncode != 0:
                 stderr = directory / "stderr.log"
-                stderr_text = stderr.read_text(errors="replace")[-8192:] if stderr.is_file() else "No stderr captured"
-                logging.getLogger(__name__).warning(
-                    "BLIS execution failed (profile=%s, exit=%s): %s",
-                    profile.id,
-                    executed.returncode,
-                    stderr_text,
-                )
+                stderr_text = stderr.read_text(errors="replace")[-8192:] if stderr.is_file() else ""
             result = blis._parse_result(
                 request,
                 profile,
@@ -353,18 +356,26 @@ class EstimateService:
                         "check model size, TP and explicit expert parallelism. No memory budget was guessed"
                     ),
                 )
-            return result
+            return blis.public_estimate_result(result, profile)
 
     async def _one(self, request: EstimateRequest, tool: ToolId, deadline: float) -> Evaluation:
+        profile: RuntimeProfile | Problem | None = None
+        if tool == "blis":
+            from .blis import service as blis
+
+            profile = blis.resolve(request, self.profiles)
         try:
             async with asyncio.timeout_at(deadline):
                 if tool == "blis":
-                    return await self._blis(request)
+                    return await self._blis(request, profile)
                 return await self._aisimulate(request, "estimate")
         except TimeoutError:
-            return _failure(request, tool, "timed_out", "execution_timed_out", "Estimate deadline exceeded")
+            result = _failure(request, tool, "timed_out", "execution_timed_out", "Estimate deadline exceeded")
         except Exception:
-            return _failure(request, tool, "failed", "tool_estimate_failed", f"{tool} estimation failed")
+            result = _failure(request, tool, "failed", "tool_estimate_failed", f"{tool} estimation failed")
+        if tool == "blis" and isinstance(profile, RuntimeProfile):
+            return blis.public_estimate_result(result, profile)
+        return result
 
     async def estimate(self, request: EstimateRequest | dict) -> BatchResult:
         request = EstimateRequest.model_validate(request)

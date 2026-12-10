@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import shutil
 import sys
@@ -1872,6 +1873,15 @@ def test_result_parser_refuses_tampered_bundle(result_case, relative):
     assert result.error.code == "result_input_mismatch"
 
 
+def test_result_parser_does_not_echo_validation_details(result_case):
+    request, profile, directory, payload = result_case
+    private_marker = "/private/blis/operator-bundle"
+    (directory / "manifest.json").write_text(json.dumps(private_marker))
+    result = _parse_result(request, profile, directory, json.dumps(payload))
+    assert result.error.code == "result_input_mismatch"
+    assert private_marker not in result.model_dump_json()
+
+
 @pytest.mark.parametrize(
     "changes,expected",
     [
@@ -3391,6 +3401,142 @@ def test_discovery_exposes_approved_settings_but_no_host_paths(profile):
     assert result[1].approved_inputs[0].configuration == profile.verified_request.configuration
     assert str(profile.binary) not in result[1].model_dump_json()
     assert str(profile.inputs) not in result[1].model_dump_json()
+    assert result[1].runtime_profile is None
+    assert result[1].resolved_input_digest is None
+    assert not result[1].revisions
+
+
+@pytest.mark.asyncio
+async def test_public_estimate_exposes_only_safe_evidence_and_opaque_run_ids(result_case, monkeypatch, caplog):
+    from llm_d_lens.estimate_tools.blis import service as blis
+
+    request, profile, bundle, payload = result_case
+    private_path = "/private/blis/operator-build"
+    private_host = "blis-node.internal.invalid"
+    private_credential = "example-secret-marker"
+    payload["frame"]["phases"]["measured"]["start"] = private_path
+    payload["reports"] = {"kernel": {"node": private_host, "diagnostic": private_credential}}
+
+    async def execute(request, profile, directory, cancelled):
+        shutil.copytree(bundle, directory)
+        (directory / "stdout.log").write_text(json.dumps(payload))
+        (directory / "stderr.log").write_text(private_credential)
+        return blis._ExecutionResult(
+            status="failed" if failed else "exited",
+            returncode=7 if failed else 0,
+            stdout_bytes=0,
+            stderr_bytes=len(private_credential),
+            stderr_tail=private_credential,
+            output_truncated=False,
+        )
+
+    monkeypatch.setattr(
+        blis,
+        "support",
+        lambda *_: blis.ToolSupport(
+            tool="blis",
+            available=True,
+            status="supported",
+            matching="matched",
+            capabilities=blis.capabilities(exact_enabled=True),
+        ),
+    )
+    monkeypatch.setattr(blis, "_execute_bundle", execute)
+    caplog.set_level(logging.INFO, logger="uvicorn.error.blis_audit")
+    run_ids = set()
+    for failed in (False, True):
+        result = (await service.estimate(request, blis_profiles=(profile,))).evaluations[0]
+        assert result.status == ("failed" if failed else "succeeded")
+        assert result.run_id and len(result.run_id) == 32
+        run_ids.add(result.run_id)
+        serialized = result.model_dump_json()
+        for private_value in (private_path, private_host, private_credential, profile.binary_digest, profile.id):
+            assert private_value not in serialized
+        assert any(
+            result.run_id in record.message and profile.binary_digest in record.message for record in caplog.records
+        )
+
+    assert len(run_ids) == 2
+    for private_value in (private_path, private_host, private_credential):
+        assert private_value not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_public_estimate_audits_timeouts_and_exceptions(result_case, monkeypatch, caplog):
+    from llm_d_lens.estimate_tools.blis import service as blis
+
+    request, profile, _bundle, _payload = result_case
+    monkeypatch.setattr(
+        blis,
+        "support",
+        lambda *_: blis.ToolSupport(
+            tool="blis",
+            available=True,
+            status="supported",
+            matching="matched",
+            capabilities=blis.capabilities(exact_enabled=True),
+        ),
+    )
+
+    async def raise_timeout(request, profile, directory, cancelled):
+        raise TimeoutError("timed out")
+
+    async def raise_unexpected(request, profile, directory, cancelled):
+        raise RuntimeError("/private/blis/unexpected")
+
+    caplog.set_level(logging.INFO, logger="uvicorn.error.blis_audit")
+    for impl, expected_status, expected_code in (
+        (raise_timeout, "timed_out", "execution_timed_out"),
+        (raise_unexpected, "failed", "tool_estimate_failed"),
+    ):
+        monkeypatch.setattr(blis, "_execute_bundle", impl)
+        result = (await service.estimate(request, blis_profiles=(profile,))).evaluations[0]
+        assert result.status == expected_status
+        assert result.error and result.error.code == expected_code
+        assert result.run_id and len(result.run_id) == 32
+        assert result.runtime_profile is None
+        assert "/private/blis/unexpected" not in result.model_dump_json()
+        assert any(
+            result.run_id in record.message
+            and profile.binary_digest in record.message
+            and f"error_code={expected_code}" in record.message
+            for record in caplog.records
+        )
+
+
+@pytest.mark.asyncio
+async def test_timeout_reuses_initial_blis_profile_without_rechecking_support(result_case, monkeypatch, caplog):
+    from llm_d_lens.estimate_tools.blis import service as blis
+
+    request, profile, _bundle, _payload = result_case
+    swapped = profile.model_copy(update={"binary_digest": "f" * 64})
+    estimator = service.EstimateService(blis_profiles=(profile,))
+    support_calls = 0
+
+    def fake_support(*_):
+        nonlocal support_calls
+        support_calls += 1
+        return blis.ToolSupport(
+            tool="blis",
+            available=True,
+            status="supported",
+            matching="matched",
+            capabilities=blis.capabilities(exact_enabled=True),
+        )
+
+    async def swap_and_timeout(req, prof, directory, cancelled):
+        estimator.profiles = (swapped,)
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(blis, "support", fake_support)
+    monkeypatch.setattr(blis, "_execute_bundle", swap_and_timeout)
+    caplog.set_level(logging.INFO, logger="uvicorn.error.blis_audit")
+
+    result = (await estimator.estimate(request)).evaluations[0]
+    assert result.status == "timed_out"
+    assert support_calls == 1
+    assert any(result.run_id in record.message and profile.binary_digest in record.message for record in caplog.records)
+    assert swapped.binary_digest not in caplog.text
 
 
 def test_multiple_profiles_require_explicit_selection(profile):

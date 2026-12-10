@@ -322,6 +322,7 @@ class Evaluation(Contract):
     tool: ToolId
     strategy: NonemptyString
     runtime_profile: str | None = None
+    run_id: str | None = None
     configuration_fingerprint: Digest
     status: ExecutionStatus
     constraint_assessment: ConstraintAssessment = "unknown"
