@@ -162,7 +162,7 @@ async def _discover_non_admin_status(
         "release": HelmReleaseSummary(name=cap.release_name),
         "observed_at": observed_at,
     }
-    endpoint = await resolve_prometheus_endpoint(cluster_id, allow_port_forward=False, use_cache=False)
+    endpoint = await resolve_prometheus_endpoint(cluster_id, allow_port_forward=True, use_cache=False)
     if endpoint is None:
         return AcceleratorStatusResponse(
             **base_kwargs,
@@ -896,7 +896,25 @@ async def install(
         active_runner = None
     if active_runner is not None:
         await k8s.recover_pending_helm_release(active_runner, cap.release_name, request.namespace)
-    argv = provider.install_argv(request, monitoring_namespace=namespace, monitoring_release=release)
+    from llm_d_lens.monitoring.service_links import (  # noqa: PLC0415
+        grafana_dashboard_placement,
+        prometheus_monitor_labels,
+    )
+
+    placement = grafana_dashboard_placement(
+        cluster_id,
+        default_namespace=namespace,
+        lens_namespace=namespace,
+    )
+    argv = provider.install_argv(
+        request,
+        monitoring_namespace=namespace,
+        monitoring_release=release,
+        dashboard_namespace=placement.namespace,
+        dashboard_label=placement.label,
+        dashboard_label_value=placement.label_value,
+        monitoring_labels=prometheus_monitor_labels(cluster_id),
+    )
     configure_monitoring = getattr(provider, "configure_monitoring", None)
     post_install = (lambda: configure_monitoring(namespace, cluster_id)) if callable(configure_monitoring) else None
     try:

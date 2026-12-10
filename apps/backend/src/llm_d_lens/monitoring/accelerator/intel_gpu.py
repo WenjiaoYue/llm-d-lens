@@ -11,11 +11,12 @@ from __future__ import annotations
 import json
 import re
 import shlex
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 
-import yaml
-
+from llm_d_lens.cluster.models import LENS_HELM_RELEASE_LABELS
+from llm_d_lens.infrastructure import yaml_dumps
 from llm_d_lens.infrastructure.kubernetes import (
     DAEMONSET_NOSCHEDULE_TOLERATIONS,
     cluster_info,
@@ -50,7 +51,12 @@ from .models import (
     GpuAccess,
     PreflightCheck,
 )
-from .registry import AcceleratorCleanupSpec, register
+from .registry import (
+    AcceleratorCleanupSpec,
+    AcceleratorMonitorSpec,
+    accelerator_monitor_name,
+    register,
+)
 
 _CHART_REPO = "oci://ghcr.io/intel/xpumanager/charts/xpumd"
 _CHART_VERSION = "2.1.0"
@@ -89,6 +95,35 @@ def _profile_tuple(field: str, fallback: tuple[str, ...]) -> tuple[str, ...]:
     except Exception:  # pragma: no cover - discovery failure must not break preflight
         value = None
     return tuple(value) if value else fallback
+
+
+def _node_label_key() -> str:
+    """The Prometheus label the intel_xpu profile uses for the node name."""
+    try:
+        from llm_d_lens.hardware.registry import get_profile
+
+        telemetry = get_profile("intel-xpu").telemetry
+        label = (telemetry.label_schema or {}).get("node") if telemetry is not None else None
+    except Exception:  # pragma: no cover - discovery failure must not break scraping
+        label = None
+    key = str(label).strip() if label else ""
+    return key if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) else "node"
+
+
+def _endpoint_relabelings() -> tuple[Mapping[str, Any], ...]:
+    """Copy the exporter's pod-node relabeling onto Lens's ServiceMonitor.
+
+    The xpumd metrics have no node label; the node name must come from the
+    scrape target Pod. The target label is profile-driven so the synthesis
+    label schema and the relabeling can never drift apart.
+    """
+    return (
+        {
+            "action": "replace",
+            "sourceLabels": ["__meta_kubernetes_pod_node_name"],
+            "targetLabel": _node_label_key(),
+        },
+    )
 
 
 def _device_classes() -> tuple[str, ...]:
@@ -521,10 +556,29 @@ class IntelGpuProvider:
 
     async def configure_monitoring(self, monitoring_namespace: str, cluster_id: str | None) -> None:
         """Make xpumd's Grafana GPU overview report compute-engine utilization."""
+        from llm_d_lens.monitoring.service_links import grafana_dashboard_placement  # noqa: PLC0415
+
+        lens_namespace: str | None = None
+        if cluster_id:
+            try:
+                from llm_d_lens.cluster.registry import get_cluster  # noqa: PLC0415
+
+                cluster = get_cluster(cluster_id)
+                lens_namespace = getattr(cluster, "lens_namespace", None) if cluster is not None else None
+            except Exception:  # noqa: BLE001 - detection/dashboard placement must not fail the install
+                lens_namespace = None
+        placement = grafana_dashboard_placement(
+            cluster_id,
+            default_namespace=monitoring_namespace,
+            lens_namespace=lens_namespace,
+        )
+        if not placement.sidecar:
+            return
+        dashboard_namespace = placement.namespace or monitoring_namespace
         dashboards = await list_resources(
             "configmaps",
-            namespace=monitoring_namespace,
-            selector="grafana_dashboard=1",
+            namespace=dashboard_namespace,
+            selector=f"{placement.label}={placement.label_value}",
             cluster_id=cluster_id,
         )
         runner = scoped_runner(cluster_id)
@@ -545,7 +599,7 @@ class IntelGpuProvider:
                     "configmap",
                     name,
                     "--namespace",
-                    monitoring_namespace,
+                    dashboard_namespace,
                     "--type=merge",
                     "--patch",
                     json.dumps({"data": {"dashboard.json": normalized}}),
@@ -714,17 +768,29 @@ class IntelGpuProvider:
         ``gpu.intel.com/*`` extended resources) so the xpumd DaemonSet nodeSelector
         matches without requiring NFD to have pre-labeled the nodes.
         """
+        nodes = await list_resources("nodes", cluster_id=cluster_id)
         if access_mode == "dra":
-            items = await list_resources("resourceslices", cluster_id=cluster_id)
-            node_names = _resource_slice_node_names(items)
+            slices = await list_resources("resourceslices", cluster_id=cluster_id)
+            node_names = _resource_slice_node_names(slices)
         else:
-            items = await list_resources("nodes", cluster_id=cluster_id)
-            node_names = _extended_resource_node_names(items)
+            node_names = _extended_resource_node_names(nodes)
+        labels_by_node = {
+            str((item.get("metadata") or {}).get("name") or ""): {
+                str(key): str(value) for key, value in ((item.get("metadata") or {}).get("labels") or {}).items()
+            }
+            for item in nodes
+        }
+        required = _gpu_node_label_selector()
         for node_name in sorted(node_names):
+            existing = labels_by_node.get(node_name, {})
+            missing = {key: value for key, value in required.items() if key not in existing}
+            if not missing:
+                continue
             label = await label_node(
                 node_name,
-                _gpu_node_label_selector(),
+                missing,
                 cluster_id=cluster_id,
+                overwrite=False,
             )
             if label.returncode != 0:
                 raise AcceleratorError(
@@ -740,7 +806,13 @@ class IntelGpuProvider:
         *,
         monitoring_namespace: str,
         monitoring_release: str,
+        dashboard_namespace: str | None = None,
+        dashboard_label: str | None = None,
+        dashboard_label_value: str | None = None,
+        monitoring_labels: Mapping[str, str] | None = None,
     ) -> list[str]:
+        dash_ns = dashboard_namespace or monitoring_namespace
+        monitor_label_value = (monitoring_labels or {}).get("release") or monitoring_release
         return [
             "helm",
             "upgrade",
@@ -756,17 +828,29 @@ class IntelGpuProvider:
             "--set",
             "prometheus.monitor=true",
             "--set",
-            f"prometheus.release={monitoring_release}",
+            f"prometheus.release={monitor_label_value}",
             "--set",
             "grafana.dashboards=true",
             "--set",
-            f"grafana.namespace={monitoring_namespace}",
+            f"grafana.namespace={dash_ns}",
+            *(
+                [
+                    "--set",
+                    f"grafana.dashboardLabel={dashboard_label}",
+                    "--set",
+                    f"grafana.dashboardLabelValue={dashboard_label_value}",
+                ]
+                if dashboard_label
+                else []
+            ),
             "--set",
             "config.service.pipelines.metrics.exporters={intel_xpu_info,prometheus}",
             "--set",
             "tolerations[0].operator=Exists",
             "--set",
             "tolerations[0].effect=NoSchedule",
+            "--labels",
+            LENS_HELM_RELEASE_LABELS,
             "--namespace",
             request.namespace,
         ]
@@ -777,6 +861,27 @@ class IntelGpuProvider:
             display_name="Intel GPU",
             release_name=_RELEASE_NAME,
             namespace=validate_namespace(namespace or _DEFAULT_NAMESPACE),
+        )
+
+    def monitor_spec(
+        self,
+        cluster_id: str | None = None,
+        *,
+        lens_namespace: str | None = None,
+        shared_namespace: bool = False,
+    ) -> AcceleratorMonitorSpec:
+        return AcceleratorMonitorSpec(
+            provider_id="intel_gpu",
+            monitor_name=accelerator_monitor_name(
+                "intel_gpu",
+                cluster_id,
+                lens_namespace=lens_namespace,
+                shared_namespace=shared_namespace,
+            ),
+            service_name_pattern="xpumd|intel-xpumanager",
+            metrics_port_names=("metrics",),
+            metrics_port_numbers=(8080, 29999),
+            endpoint_relabelings=_endpoint_relabelings(),
         )
 
     @staticmethod
@@ -892,17 +997,25 @@ class IntelGpuProvider:
             "kind: ServiceMonitor",
             "metadata:",
             "  name: lens-managed-xpumd",
-            "  namespace: ${EXISTING_NS}",
+            "  namespace: ${MONITORING_NS}",
             "  labels:",
             "    app.kubernetes.io/managed-by: lens",
             f"    release: {mon_rel}",
             "spec:",
+            "  namespaceSelector:",
+            "    matchNames:",
+            "      - ${EXISTING_NS}",
             "  selector:",
             "    matchLabels:",
             '      ${SM_SELECTOR_KEY}: "${SM_SELECTOR_VAL}"',
             "  endpoints:",
             '    - port: "${METRICS_PORT_NAME}"',
             "      path: /metrics",
+            "      relabelings:",
+            "        - action: replace",
+            "          sourceLabels:",
+            "            - __meta_kubernetes_pod_node_name",
+            f"          targetLabel: {_node_label_key()}",
             "LENS_FALLBACK_SM",
             "          fi",
             "        fi",
@@ -919,12 +1032,27 @@ class IntelGpuProvider:
         ]
 
     @staticmethod
-    def _fallback_dashboard_lines(mon_ns: str) -> list[str]:
+    def _fallback_dashboard_lines(
+        mon_ns: str,
+        placement: object | None = None,
+        cluster_id: str | None = None,
+    ) -> list[str]:
         """Reconcile missing xpumd Grafana dashboard ConfigMap in MONITORING_NS when Helm install is skipped."""
-        dash_values_yaml = yaml.safe_dump(
+        if placement is not None and not getattr(placement, "sidecar", True):
+            return []
+        dash_ns = str(getattr(placement, "namespace", "") or mon_ns) if placement is not None else mon_ns
+        dash_label = (
+            str(getattr(placement, "label", "grafana_dashboard")) if placement is not None else "grafana_dashboard"
+        )
+        dash_value = str(getattr(placement, "label_value", "1")) if placement is not None else "1"
+        owned = (
+            placement.owned_labels(cluster_id) if placement is not None else {"app.kubernetes.io/managed-by": "lens"}
+        )
+        owned_lines = [f'    {key}: "{value}"' for key, value in dict(owned).items()]
+        dash_values_yaml = yaml_dumps(
             {
                 "prometheus": {"monitor": False},
-                "grafana": {"dashboards": True, "namespace": mon_ns},
+                "grafana": {"dashboards": True, "namespace": dash_ns},
             },
             sort_keys=False,
         ).rstrip()
@@ -958,22 +1086,24 @@ class IntelGpuProvider:
             "END { flush_doc() }"
         )
         return [
-            '  if kubectl get namespace "$MONITORING_NS" >/dev/null 2>&1; then',
+            f"  DASH_NS={shlex.quote(dash_ns)}",
+            f"  DASH_SELECTOR={shlex.quote(f'{dash_label}={dash_value}')}",
+            '  if kubectl get namespace "$DASH_NS" >/dev/null 2>&1; then',
             (
-                '    EXISTING_MON_DASH="$(kubectl get configmap -n "$MONITORING_NS" -l grafana_dashboard=1 '
+                '    EXISTING_MON_DASH="$(kubectl get configmap -n "$DASH_NS" -l "$DASH_SELECTOR" '
                 f"-o jsonpath='{cm_mon_jp}' 2>/dev/null "
                 "| awk '!found && tolower($0) ~ /(xpumd|intel)/ { print $0; found=1 }' || true)\""
             ),
             '    if [[ -n "$EXISTING_MON_DASH" ]]; then',
             (
                 "      echo \"Grafana dashboard ConfigMap '$EXISTING_MON_DASH' already present "
-                "in '$MONITORING_NS'; skipping dashboard reconciliation.\""
+                "in '$DASH_NS'; skipping dashboard reconciliation.\""
             ),
             "    else",
             (
-                '      SRC_DASH_PAIR="$(kubectl get configmap --all-namespaces -l grafana_dashboard=1 '
+                '      SRC_DASH_PAIR="$(kubectl get configmap --all-namespaces -l "$DASH_SELECTOR" '
                 f"-o jsonpath='{cm_all_jp}' 2>/dev/null "
-                "| awk -F'\\t' -v mon_ns=\"$MONITORING_NS\" "
+                "| awk -F'\\t' -v mon_ns=\"$DASH_NS\" "
                 '\'!found && $1 != "" && $1 != mon_ns && tolower($2) ~ /(xpumd|intel)/ '
                 '{ print $1 "\\t" $2; found=1 }\' || true)"'
             ),
@@ -1006,10 +1136,10 @@ class IntelGpuProvider:
             "kind: ConfigMap",
             "metadata:",
             "  name: ${DASH_CM_NAME}",
-            "  namespace: ${MONITORING_NS}",
+            f"  namespace: {dash_ns}",
             "  labels:",
-            '    grafana_dashboard: "1"',
-            "    app.kubernetes.io/managed-by: lens",
+            f'    {dash_label}: "{dash_value}"',
+            *owned_lines,
             "data:",
             "  dashboard.json: |-",
             "LENS_XPUMD_DASH_HEADER",
@@ -1045,16 +1175,18 @@ class IntelGpuProvider:
         monitoring_namespace: str | None = _MONITORING_DEFAULT_NAMESPACE,
         monitoring_release: str = _MONITORING_DEFAULT_RELEASE,
         existing_monitoring: bool = False,
+        dashboard_placement: object | None = None,
+        monitoring_labels: Mapping[str, str] | None = None,
+        cluster_id: str | None = None,
     ) -> str:
         target_ns = validate_namespace(namespace or _DEFAULT_NAMESPACE)
         mon_ns = validate_namespace(monitoring_namespace or _MONITORING_DEFAULT_NAMESPACE)
-        mon_rel = validate_namespace(monitoring_release)
+        mon_rel = validate_namespace((monitoring_labels or {}).get("release") or monitoring_release)
         effective_mode: GpuAccess = access_mode or "dra"
         if effective_mode not in _ACCESS_MODES:
             raise ValueError(f"Unsupported Intel GPU access mode: {effective_mode!r}")
 
         node_selector = _gpu_node_label_selector()
-        label_args = " ".join(shlex.quote(f"{key}={value}") for key, value in node_selector.items())
 
         values_dict = {
             "gpuAccess": effective_mode,
@@ -1066,7 +1198,17 @@ class IntelGpuProvider:
             },
             "grafana": {
                 "dashboards": "__DASHBOARDS_ENABLED__",
-                "namespace": mon_ns,
+                "namespace": (
+                    getattr(dashboard_placement, "namespace", mon_ns) if dashboard_placement is not None else mon_ns
+                ),
+                **(
+                    {
+                        "dashboardLabel": getattr(dashboard_placement, "label", "grafana_dashboard"),
+                        "dashboardLabelValue": getattr(dashboard_placement, "label_value", "1"),
+                    }
+                    if dashboard_placement is not None
+                    else {}
+                ),
             },
             "config": {
                 "service": {
@@ -1078,20 +1220,20 @@ class IntelGpuProvider:
                 }
             },
         }
-        values_yaml = yaml.safe_dump(values_dict, sort_keys=False).rstrip()
+        values_yaml = yaml_dumps(values_dict, sort_keys=False).rstrip()
 
         if existing_monitoring:
             detect_block = [
                 'if [[ -n "$EXISTING_DS" ]]; then',
                 '  echo "Detected pre-existing Intel GPU exporter DaemonSet ($EXISTING_DS); skipping xpumd install."',
-                *self._fallback_dashboard_lines(mon_ns),
+                *self._fallback_dashboard_lines(mon_ns, dashboard_placement, cluster_id),
             ]
         else:
             detect_block = [
                 'if [[ -n "$EXISTING_DS" ]]; then',
                 '  echo "Detected ready Intel GPU exporter DaemonSet ($EXISTING_DS); skipping xpumd install."',
                 *self._fallback_servicemonitor_lines(mon_rel),
-                *self._fallback_dashboard_lines(mon_ns),
+                *self._fallback_dashboard_lines(mon_ns, dashboard_placement, cluster_id),
             ]
 
         prep_lines: list[str] = [
@@ -1129,11 +1271,23 @@ class IntelGpuProvider:
                 f"  GPU_NODES=\"$(kubectl get nodes -o jsonpath='{nodes_jp}' 2>/dev/null "
                 f"| grep -E {alloc_re} | cut -f1 | awk 'NF && !seen[$0]++' || true)\""
             )
+        node_label_lines: list[str] = []
+        for key, value in node_selector.items():
+            escaped_key = key.replace(".", "\\.")
+            node_label_lines.extend(
+                [
+                    '    current_label="$(kubectl get node "$node_name" -o jsonpath=\''
+                    f"{{.metadata.labels.{escaped_key}}}"
+                    "' 2>/dev/null || true)\"",
+                    '    if [[ -z "$current_label" ]]; then kubectl label node -- "$node_name" '
+                    f"{shlex.quote(f'{key}={value}')}; fi",
+                ]
+            )
         prep_lines.extend(
             [
                 "  while IFS= read -r node_name; do",
                 '    [[ "$node_name" =~ ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$ ]] || continue',
-                f'    kubectl label --overwrite node -- "$node_name" {label_args}',
+                *node_label_lines,
                 '  done <<< "$GPU_NODES"',
             ]
         )
@@ -1190,6 +1344,7 @@ class IntelGpuProvider:
             '  recover_pending_helm_release "$RELEASE_NAME" "$TARGET_NS"',
             '  helm upgrade --install "$RELEASE_NAME" "$CHART_REPO" \\',
             '    --version "$CHART_VERSION" \\',
+            f"    --labels {LENS_HELM_RELEASE_LABELS} \\",
             '    --namespace "$TARGET_NS" \\',
             "    --create-namespace \\",
             "    --cleanup-on-fail \\",

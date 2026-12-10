@@ -7,9 +7,12 @@ copying routes.
 
 from __future__ import annotations
 
+import hashlib
 import importlib
+import re
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from llm_d_lens.monitoring.cluster_stack.models import ClusterStackStatusResponse
 
@@ -35,6 +38,56 @@ class AcceleratorCleanupSpec:
     display_name: str
     release_name: str
     namespace: str
+    monitor_name: str | None = None
+
+
+@dataclass(frozen=True)
+class AcceleratorMonitorSpec:
+    """Profile/provider-driven scrape configuration for an accelerator exporter."""
+
+    provider_id: str
+    monitor_name: str
+    service_name_pattern: str
+    metrics_port_names: tuple[str, ...] = ()
+    metrics_port_numbers: tuple[int, ...] = ()
+    #: Prometheus ``relabelings`` copied onto the monitor endpoint. Exporters that
+    #: expose the node only through Kubernetes discovery metadata (Intel xpumd)
+    #: need these so the synthesized node inventory can attribute devices.
+    endpoint_relabelings: tuple[Mapping[str, Any], ...] = ()
+
+
+def accelerator_monitor_prefix(provider_id: str) -> str:
+    """The name prefix shared by the stable and legacy per-cluster monitors."""
+    provider_slug = re.sub(r"[^a-z0-9-]+", "-", provider_id.lower()).strip("-") or "accelerator"
+    return f"lens-{provider_slug}-exporter-monitor-"
+
+
+def accelerator_monitor_name(
+    provider_id: str,
+    cluster_id: str | None = None,
+    *,
+    lens_namespace: str | None = None,
+    shared_namespace: bool = False,
+) -> str:
+    """A namespace-stable ServiceMonitor name shared by clusters reusing a Lens namespace.
+
+    When the monitor lives in the lens namespace the name is fixed; when it
+    lives in a shared monitoring namespace the lens namespace hash keeps it
+    stable across Lens clusters while avoiding collisions.
+    """
+    prefix = accelerator_monitor_prefix(provider_id)
+    lens_ns = str(lens_namespace or "").strip()
+    if lens_ns:
+        if shared_namespace:
+            suffix = hashlib.sha256(lens_ns.encode("utf-8")).hexdigest()[:8]
+            return f"{prefix}{suffix}"
+        return prefix[:-1]
+    raw = str(cluster_id or "").lower()
+    cleaned = re.sub(r"[^a-z0-9-]+", "-", raw).strip("-")
+    suffix = cleaned[:8].strip("-")
+    if not suffix:
+        suffix = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
+    return f"{prefix}{suffix}"
 
 
 class AcceleratorProvider(Protocol):
@@ -71,6 +124,10 @@ class AcceleratorProvider(Protocol):
         *,
         monitoring_namespace: str,
         monitoring_release: str,
+        dashboard_namespace: str | None = None,
+        dashboard_label: str | None = None,
+        dashboard_label_value: str | None = None,
+        monitoring_labels: Mapping[str, str] | None = None,
     ) -> list[str]: ...
 
     def render_install_script(
@@ -81,9 +138,20 @@ class AcceleratorProvider(Protocol):
         monitoring_namespace: str | None = "llm-d-monitoring",
         monitoring_release: str = "llmd",
         existing_monitoring: bool = False,
+        dashboard_placement: object | None = None,
+        monitoring_labels: Mapping[str, str] | None = None,
+        cluster_id: str | None = None,
     ) -> str: ...
 
     def cleanup_spec(self, *, namespace: str | None = None) -> AcceleratorCleanupSpec: ...
+
+    def monitor_spec(
+        self,
+        cluster_id: str | None = None,
+        *,
+        lens_namespace: str | None = None,
+        shared_namespace: bool = False,
+    ) -> AcceleratorMonitorSpec: ...
 
 
 _ACCELERATOR_REGISTRY: dict[str, AcceleratorProvider] = {}
