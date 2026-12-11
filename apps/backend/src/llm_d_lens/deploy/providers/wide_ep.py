@@ -125,7 +125,9 @@ class WideEpAdapter:
             return ValidationResult(False, [str(error)])
         source = self._sources.get(parameters["variant"])
         if source is None:
-            return ValidationResult(False, [f"unsupported wide-ep variant for this accelerator: {parameters['variant']}"])
+            return ValidationResult(
+                False, [f"unsupported wide-ep variant for this accelerator: {parameters['variant']}"]
+            )
         if not source.is_dir():
             return ValidationResult(False, ["wide-ep variant source is unavailable for this accelerator"])
         return ValidationResult(True)
@@ -136,7 +138,8 @@ class WideEpAdapter:
             raise ValueError("wide-ep requires model.name and a tagged runtime.image")
         image = validate_container_image_ref(runtime.get("image"), field="runtime.image", allow_empty=False) or ""
         variant = str(
-            overrides.get("guideVariant") or default_guide_variant(self._sources, guide="wide-ep", accelerator=self._accelerator)
+            overrides.get("guideVariant")
+            or default_guide_variant(self._sources, guide="wide-ep", accelerator=self._accelerator)
         )
         mount_path = runtime.get("mountPath") or ""
         if not isinstance(mount_path, str) or (mount_path and not mount_path.startswith("/")):
@@ -291,7 +294,9 @@ class WideEpAdapter:
                     merged = _deep_merge(merged, accelerator_content)
             compatible = compatible_router_values(merged, router_chart_version())
             values_path = Path(artifact.manifest_ref).parent / "router-wide-ep.yaml"
-            values_path.write_text(yaml.safe_dump(compatible if compatible != merged else merged, sort_keys=False), encoding="utf-8")
+            values_path.write_text(
+                yaml.safe_dump(compatible if compatible != merged else merged, sort_keys=False), encoding="utf-8"
+            )
             helm_command = [
                 str(self._helm_path),
                 "upgrade",
@@ -440,7 +445,11 @@ class WideEpAdapter:
         artifact = execution.get("_artifact")
         manifest_ref = getattr(artifact, "manifest_ref", None)
         documents = (
-            [item for item in yaml.safe_load_all(Path(manifest_ref).read_text(encoding="utf-8")) if isinstance(item, dict)]
+            [
+                item
+                for item in yaml.safe_load_all(Path(manifest_ref).read_text(encoding="utf-8"))
+                if isinstance(item, dict)
+            ]
             if manifest_ref and Path(manifest_ref).is_file()
             else []
         )
@@ -463,10 +472,32 @@ class WideEpAdapter:
             "pods": await capture(["kubectl", "get", "pods", "--namespace", namespace, "-o", "wide"]),
             "events": await capture(["kubectl", "get", "events", "--namespace", namespace, "--sort-by=.lastTimestamp"]),
             "decode_modelserver_logs": await capture(
-                ["kubectl", "logs", "--namespace", namespace, "-l", "llm-d.ai/role=decode", "-c", container_name, "--tail=120", "--prefix=true"]
+                [
+                    "kubectl",
+                    "logs",
+                    "--namespace",
+                    namespace,
+                    "-l",
+                    "llm-d.ai/role=decode",
+                    "-c",
+                    container_name,
+                    "--tail=120",
+                    "--prefix=true",
+                ]
             ),
             "prefill_modelserver_logs": await capture(
-                ["kubectl", "logs", "--namespace", namespace, "-l", "llm-d.ai/role=prefill", "-c", container_name, "--tail=120", "--prefix=true"]
+                [
+                    "kubectl",
+                    "logs",
+                    "--namespace",
+                    namespace,
+                    "-l",
+                    "llm-d.ai/role=prefill",
+                    "-c",
+                    container_name,
+                    "--tail=120",
+                    "--prefix=true",
+                ]
             ),
             **{
                 key: value

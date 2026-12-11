@@ -198,8 +198,10 @@ def model_server_command_span(script: str, deployment_name: str = "guide") -> tu
         "find /dev/shm -type f -delete",
         "START_RANK=$(( ${LWS_WORKER_INDEX:-0} * DP_SIZE_LOCAL ))",
     }
-    if any(line and not line.startswith("#") and line not in supported_setup
-           for line in map(str.strip, script[:start].splitlines())):
+    if any(
+        line and not line.startswith("#") and line not in supported_setup
+        for line in map(str.strip, script[:start].splitlines())
+    ):
         raise ValueError(f"model server {deployment_name} uses a compound shell invocation")
     end = _command_end(script, start)
     if any(line.strip() and not line.strip().startswith("#") for line in script[end:].splitlines()):
@@ -275,7 +277,7 @@ def _invocation_tokens(container: dict[str, Any], deployment_name: str) -> list[
         if (
             option is None
             or option + 2 != len(combined)
-            or any(not (token.startswith("-") or token == "pipefail") for token in combined[1:option])
+            or any(not (word.startswith("-") or word == "pipefail") for word in combined[1:option])
         ):
             raise ValueError(f"model server {deployment_name} has an ambiguous shell invocation")
         return _shell_tokens(combined[option + 1], deployment_name)
@@ -637,8 +639,10 @@ def validate_manifest_facts(configuration_content: dict[str, Any], manifest: str
             raise ValueError(f"rendered manifest has no modelserver workload for configuration role {role}")
         if "replicaCount" in component:
             expected_replicas = _positive_int(component["replicaCount"], f"{role} replica count")
-            replica_counts = [_positive_int(workload.get("replicas", 1), f"{name} replica count")
-                              for workload, _container, name, _role_name, _tokens in role_workloads]
+            replica_counts = [
+                _positive_int(workload.get("replicas", 1), f"{name} replica count")
+                for workload, _container, name, _role_name, _tokens in role_workloads
+            ]
             wide_ep = isinstance(source, dict) and source.get("guide") == "wide-ep"
             for actual_replicas in replica_counts if wide_ep else [sum(replica_counts)]:
                 if actual_replicas == expected_replicas:

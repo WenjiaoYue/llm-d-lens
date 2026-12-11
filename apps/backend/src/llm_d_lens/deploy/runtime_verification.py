@@ -179,9 +179,7 @@ async def _metrics(cluster_id, namespace, pods):
     result = {}
     for pod in pods:
         containers = [
-            container
-            for container in pod.get("spec", {}).get("containers", [])
-            if is_model_server_container(container)
+            container for container in pod.get("spec", {}).get("containers", []) if is_model_server_container(container)
         ]
         ports = [
             port["containerPort"]

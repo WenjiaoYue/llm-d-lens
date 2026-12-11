@@ -47,6 +47,7 @@ from .guide_sources import require_internal_permission, validate_planning_sessio
 from .source_catalog import DEFINITION, authorized_inventory, checksum, command, documents, source_facts, source_file
 
 logger = logging.getLogger(__name__)
+HF_MODULES_PATH = "/hf-modules"
 # Uvicorn's handler is the only INFO sink configured for this service.
 timing_logger = logging.getLogger("uvicorn.error").getChild("guide_composition")
 _CACHE_LOCKS: dict[str, asyncio.Lock] = {}
@@ -634,14 +635,14 @@ def bind_model(parsed: list[dict], binding: dict, image: str | None = None) -> N
                 pod.setdefault("volumes", []).append(volume)
             if mount not in mounts:
                 mounts.append(mount)
-            # trust_remote_code models write generated modules under HF_MODULES_CACHE, which must not be the read-only cache.
+            # trust_remote_code models write generated modules to HF_MODULES_CACHE; keep it off the read-only cache.
             scratch = {"name": "lens-hf-modules", "emptyDir": {}}
             if scratch not in pod.setdefault("volumes", []):
                 pod["volumes"].append(scratch)
-            scratch_mount = {"name": scratch["name"], "mountPath": "/tmp/hf-modules"}
+            scratch_mount = {"name": scratch["name"], "mountPath": HF_MODULES_PATH}
             if scratch_mount not in mounts:
                 mounts.append(scratch_mount)
-            env = {**model_cache_environment("auto-cache"), "HF_MODULES_CACHE": "/tmp/hf-modules"}
+            env = {**model_cache_environment("auto-cache"), "HF_MODULES_CACHE": HF_MODULES_PATH}
             container["env"] = [
                 item for item in container.get("env", []) if item.get("name") not in env and not _is_hf_secret_env(item)
             ]
@@ -748,7 +749,9 @@ def apply_runtime(parsed: list[dict], runtime: dict, model: str, *, fixed_topolo
     counts = defaultdict(int)
     claim_sizes = {}
     for workload in workload_roles(parsed):
-        engines = [container for container in workload["pod"].get("containers", []) if is_model_server_container(container)]
+        engines = [
+            container for container in workload["pod"].get("containers", []) if is_model_server_container(container)
+        ]
         if not engines:
             continue
         if fixed_topology:
@@ -1701,11 +1704,13 @@ _SOURCE_PLACEHOLDER = re.compile(r"\$\{[A-Z][A-Z0-9_]*\}|REPLACE_MODEL_SERVER_IM
 
 
 def unresolved_placeholders(node, defined: frozenset = frozenset()):
-    """Yield source placeholders left in the YAML; `${NAME}` is a runtime shell reference when its container sets NAME."""
+    """Yield source placeholders left in the YAML; `${NAME}` is a shell reference when its container sets NAME."""
     if isinstance(node, dict):
         env = node.get("env")
         if isinstance(env, list):
-            defined = defined | {item["name"] for item in env if isinstance(item, dict) and isinstance(item.get("name"), str)}
+            defined = defined | {
+                item["name"] for item in env if isinstance(item, dict) and isinstance(item.get("name"), str)
+            }
         for value in node.values():
             yield from unresolved_placeholders(value, defined)
     elif isinstance(node, list):

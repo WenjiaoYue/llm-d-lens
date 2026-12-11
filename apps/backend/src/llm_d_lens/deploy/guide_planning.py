@@ -239,6 +239,7 @@ def runtime_argument(container: dict, name: str):
 
 def validate_manifest_capacity(documents: list[dict], budget: float, basis: str, errors: list[str]) -> float:
     from llm_d_lens.configuration.manifest_facts import manifest_tensor_parallel_size
+
     claims = [document for document in documents if document.get("kind") in {"ResourceClaimTemplate", "ResourceClaim"}]
     demand = 0
 
@@ -284,9 +285,7 @@ def validate_manifest_capacity(documents: list[dict], budget: float, basis: str,
                     ]
                 )
         model_tp = sum(
-            manifest_tensor_parallel_size(container)
-            for container in containers
-            if is_model_server_container(container)
+            manifest_tensor_parallel_size(container) for container in containers if is_model_server_container(container)
         )
         resource_demand = max(regular + persistent, peak, accelerator_total(effective_requests or {}))
         return max(resource_demand + claim_demand, model_tp)
@@ -296,7 +295,9 @@ def validate_manifest_capacity(documents: list[dict], budget: float, basis: str,
         document = workload["document"]
         if document.get("kind") in {"DisaggregatedSet", "LeaderWorkerSet"}:
             if id(document) not in expanded:
-                demand += sum(pod_demand(document, member["pod"], member["requests"]) for member in workload_pods([document]))
+                demand += sum(
+                    pod_demand(document, member["pod"], member["requests"]) for member in workload_pods([document])
+                )
                 expanded.add(id(document))
             continue
         demand += (

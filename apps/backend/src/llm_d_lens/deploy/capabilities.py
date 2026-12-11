@@ -230,7 +230,12 @@ _PROVIDER_CAPABILITIES = {
                 },
             ],
             "comparison_arms": ["aggregated", "wide-ep"],
-            "evidence": ["DP rank request distribution", "Expert load balance", "P/D routing decisions", "TTFT/ITL trade-off"],
+            "evidence": [
+                "DP rank request distribution",
+                "Expert load balance",
+                "P/D routing decisions",
+                "TTFT/ITL trade-off",
+            ],
             "validation": [
                 "Prefill role discovery",
                 "Decode role discovery",

@@ -56,7 +56,6 @@ def test_validate_inputs_rejects_amd_naturally_when_no_overlay_is_discovered(tmp
     assert "registered hardware profile" not in result.reasons[0]
 
 
-
 def test_validate_inputs_requires_model_name():
     adapter = WideEpAdapter.__new__(WideEpAdapter)
     adapter._accelerator = "gpu"
@@ -109,7 +108,10 @@ async def test_render_patches_model_image_and_env_for_every_rendered_role(tmp_pa
         container = document["spec"]["template"]["spec"]["containers"][0]
         assert container["args"][0] == "deepseek-ai/DeepSeek-V2-Lite-Chat"
         assert container["image"] == "example/vllm:latest"
-    assert sorted(artifact.deployment_contract["readinessDeployments"]) == ["wide-ep-vllm-decode", "wide-ep-vllm-prefill"]
+    assert sorted(artifact.deployment_contract["readinessDeployments"]) == [
+        "wide-ep-vllm-decode",
+        "wide-ep-vllm-prefill",
+    ]
 
 
 class _ReadinessRunner:
@@ -122,7 +124,11 @@ class _ReadinessRunner:
             return (
                 0,
                 json.dumps(
-                    {"items": [{"metadata": {"name": "wide-ep-epp"}, "spec": {"ports": [{"name": "http", "port": 80}]}}]}
+                    {
+                        "items": [
+                            {"metadata": {"name": "wide-ep-epp"}, "spec": {"ports": [{"name": "http", "port": 80}]}}
+                        ]
+                    }
                 ),
                 "",
             )
@@ -153,7 +159,12 @@ async def test_stop_patches_disaggregatedset_role_replicas(tmp_path):
             {
                 "kind": "DisaggregatedSet",
                 "metadata": {"name": "wide-ep"},
-                "spec": {"roles": [{"name": "prefill", "spec": {"replicas": 16}}, {"name": "decode", "spec": {"replicas": 16}}]},
+                "spec": {
+                    "roles": [
+                        {"name": "prefill", "spec": {"replicas": 16}},
+                        {"name": "decode", "spec": {"replicas": 16}},
+                    ]
+                },
             }
         )
     )
@@ -164,9 +175,9 @@ async def test_stop_patches_disaggregatedset_role_replicas(tmp_path):
         "wide-ep", "hash", manifest_ref=str(manifest), deployment_contract={"readinessDeployments": []}
     )
 
-    import llm_d_lens.deploy.providers.wide_ep as wide_ep
+    def monkeypatch_resources(_artifact):
+        return [("DisaggregatedSet", "wide-ep")]
 
-    monkeypatch_resources = lambda _artifact: [("DisaggregatedSet", "wide-ep")]
     adapter._workload_resources = staticmethod(monkeypatch_resources)
     result = await adapter.stop({"namespace": "llmd-test"}, artifact)
     assert result["stopped"] is True

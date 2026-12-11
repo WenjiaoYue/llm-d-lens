@@ -38,8 +38,8 @@ from llm_d_lens.deploy.providers.optimized_baseline import (
     OptimizedBaselineGuidePolicy,
 )
 from llm_d_lens.deploy.providers.pd_disaggregation import PdDisaggregationAdapter
-from llm_d_lens.deploy.providers.wide_ep import WideEpAdapter
 from llm_d_lens.deploy.providers.precise_prefix_cache_routing import PrecisePrefixCacheRoutingAdapter
+from llm_d_lens.deploy.providers.wide_ep import WideEpAdapter
 from llm_d_lens.deploy.service import GuideAdapterDeploymentService
 from llm_d_lens.infrastructure.process import kubectl_cache_dir, run_sync, spawn
 from llm_d_lens.infrastructure.storage.paths import storage_path
@@ -608,8 +608,18 @@ class RestrictedKubectlRunner:
             return
         diagnostics_commands = {
             *(
-                ("kubectl", "logs", "--namespace", namespace, "-l", f"llm-d.ai/role={role}",
-                 "-c", "vllm", "--tail=120", "--prefix=true")
+                (
+                    "kubectl",
+                    "logs",
+                    "--namespace",
+                    namespace,
+                    "-l",
+                    f"llm-d.ai/role={role}",
+                    "-c",
+                    "vllm",
+                    "--tail=120",
+                    "--prefix=true",
+                )
                 for role in ("prefill", "decode")
             ),
             ("kubectl", "get", "pods", "--namespace", namespace, "-o", "wide"),

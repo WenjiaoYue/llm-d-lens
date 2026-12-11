@@ -7197,9 +7197,7 @@ async def _resolve_standup_accelerator_model(
                 str((pod.get("spec") or {}).get("nodeName") or "").strip()
                 for pod in pods
                 if (pod.get("spec") or {}).get("nodeName")
-                and any(
-                    is_model_server_container(c) for c in ((pod.get("spec") or {}).get("containers") or [])
-                )
+                and any(is_model_server_container(c) for c in ((pod.get("spec") or {}).get("containers") or []))
             }
             if not model_nodes:
                 model_nodes = {

@@ -121,10 +121,12 @@ def test_bind_model_points_hf_hub_cache_at_mounted_model_cache():
     env = {item["name"]: item["value"] for item in pod["containers"][0]["env"]}
     assert (env["HF_HOME"], env["HF_HUB_CACHE"], env["HF_HUB_OFFLINE"]) == ("/model-cache", "/model-cache/hub", "1")
     # The cache stays read-only; generated remote-code modules go to a writable scratch volume.
-    assert env["HF_MODULES_CACHE"] == "/tmp/hf-modules"
+    assert env["HF_MODULES_CACHE"] == "/hf-modules"
     assert {"name": "lens-hf-modules", "emptyDir": {}} in pod["volumes"]
-    assert {"name": "lens-hf-modules", "mountPath": "/tmp/hf-modules"} in pod["containers"][0]["volumeMounts"]
-    assert {"name": "lens-model-cache", "mountPath": "/model-cache", "readOnly": True} in pod["containers"][0]["volumeMounts"]
+    assert {"name": "lens-hf-modules", "mountPath": "/hf-modules"} in pod["containers"][0]["volumeMounts"]
+    assert {"name": "lens-model-cache", "mountPath": "/model-cache", "readOnly": True} in pod["containers"][0][
+        "volumeMounts"
+    ]
 
 
 def test_shared_definition_and_scalar_validation():
@@ -2152,7 +2154,14 @@ def test_bind_model_strips_hf_secrets_across_non_modelserver_containers_and_sync
     ms = pod["containers"][0]
     assert ms["image"] == "registry.internal:5000/org/vllm:override"
     env = {item["name"]: item.get("value") for item in ms["env"]}
-    assert list(env) == ["VLLM_USE_V1", "HF_HOME", "HF_HUB_CACHE", "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_MODULES_CACHE"]
+    assert list(env) == [
+        "VLLM_USE_V1",
+        "HF_HOME",
+        "HF_HUB_CACHE",
+        "HF_HUB_OFFLINE",
+        "TRANSFORMERS_OFFLINE",
+        "HF_MODULES_CACHE",
+    ]
     assert (env["HF_HOME"], env["HF_HUB_CACHE"]) == ("/model-cache", "/model-cache/hub")
     assert any(m["mountPath"] == "/model-cache" for m in ms["volumeMounts"])
     kv_arg_idx = ms["args"].index("--kv-events-config") + 1
