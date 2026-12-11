@@ -27,10 +27,11 @@ from typing import Any
 import yaml
 
 from llm_d_lens.cluster.registry import validate_container_image_ref
-from llm_d_lens.configuration.manifest_facts import workload_roles
+from llm_d_lens.configuration.manifest_facts import is_model_server_container, workload_roles
 from llm_d_lens.configuration.router_compatibility import compatible_router_values
 from llm_d_lens.core.hashing import stable_hash
 from llm_d_lens.deploy.data_plane import _deep_merge, router_data_plane_args, router_data_plane_effective_values
+from llm_d_lens.deploy.guide_runtime import apply_runtime_overrides, configure_model_server, scalar
 from llm_d_lens.deploy.providers import deployment_bundle
 from llm_d_lens.deploy.providers.deployment_bundle import (
     install_deployment_bundle,
@@ -41,9 +42,9 @@ from llm_d_lens.deploy.providers.guide_adapter import (
     GuideDefinition,
     GuideDeploymentArtifact,
     ValidationResult,
-    set_vllm_argument,
 )
 from llm_d_lens.deploy.providers.hardware_profile import (
+    active_profile,
     apply_runtime_class,
     default_guide_variant,
     guide_overlays,
@@ -89,7 +90,9 @@ class WideEpAdapter:
             Path(getattr(command_runner, "_kubectl_path", "kubectl")),
             self._environment,
         )
-        accelerators = [key for key in _VALIDATED_ACCELERATORS if key == accelerator] if accelerator else []
+        profile = active_profile(accelerator)
+        variant = profile.upstream_variant if profile else None
+        accelerators = [variant] if variant in _VALIDATED_ACCELERATORS else []
         self._definition = GuideDefinition(
             "wide-ep",
             "local-wide-ep",
@@ -179,28 +182,30 @@ class WideEpAdapter:
         for workload in workloads:
             role = workload["role"]
             container = next(
-                (item for item in workload["pod"].get("containers", []) if item.get("name") == "modelserver"),
+                (item for item in workload["pod"].get("containers", []) if is_model_server_container(item)),
                 None,
             )
             if container is None:
                 continue
-            args = list(container.get("args") or [])
-            if args:
-                args[0] = "/model-cache" if cache_mounted and model_source == "shared-path" else parameters["model"]
+            served_from = "/model-cache" if cache_mounted and model_source == "shared-path" else parameters["model"]
+            configure_model_server(container, served_from, 0, parameters["model"], False)
+            apply_runtime_overrides(
+                container,
+                [
+                    {"kind": "argument", "name": custom["name"], "value": scalar(custom["value"])}
+                    for custom in parameters["custom_parameters"]
+                    if custom["target"] in {role, "both"} and custom["kind"] == "argument"
+                ],
+            )
             environment = list(container.get("env") or [])
             for name, value in sorted(parameters["environment"].items()):
                 if value:
                     environment = self._set_environment(environment, name, value)
             for custom in parameters["custom_parameters"]:
-                if custom["target"] not in {role, "both"}:
-                    continue
-                if custom["kind"] == "argument":
-                    args = self._set_argument(args, custom["name"], custom["value"])
-                else:
+                if custom["target"] in {role, "both"} and custom["kind"] != "argument":
                     environment = self._set_environment(environment, custom["name"], custom["value"])
             for name, value in model_cache_environment(model_source, cache_mounted=cache_mounted).items():
                 environment = self._set_environment(environment, name, value)
-            container["args"] = args
             container["env"] = environment
             container["image"] = parameters["image"]
             if resolved_mount or parameters["mount_path"]:
@@ -432,6 +437,22 @@ class WideEpAdapter:
 
     async def diagnostics(self, execution):
         namespace = execution["namespace"]
+        artifact = execution.get("_artifact")
+        manifest_ref = getattr(artifact, "manifest_ref", None)
+        documents = (
+            [item for item in yaml.safe_load_all(Path(manifest_ref).read_text(encoding="utf-8")) if isinstance(item, dict)]
+            if manifest_ref and Path(manifest_ref).is_file()
+            else []
+        )
+        container_name = next(
+            (
+                str(container["name"])
+                for workload in workload_roles(documents)
+                for container in workload["pod"].get("containers", [])
+                if is_model_server_container(container) and container.get("name")
+            ),
+            "vllm",
+        )
 
         async def capture(command):
             status, stdout, stderr = await self._runner(command)
@@ -442,10 +463,10 @@ class WideEpAdapter:
             "pods": await capture(["kubectl", "get", "pods", "--namespace", namespace, "-o", "wide"]),
             "events": await capture(["kubectl", "get", "events", "--namespace", namespace, "--sort-by=.lastTimestamp"]),
             "decode_modelserver_logs": await capture(
-                ["kubectl", "logs", "--namespace", namespace, "-l", "llm-d.ai/role=decode", "-c", "modelserver", "--tail=120", "--prefix=true"]
+                ["kubectl", "logs", "--namespace", namespace, "-l", "llm-d.ai/role=decode", "-c", container_name, "--tail=120", "--prefix=true"]
             ),
             "prefill_modelserver_logs": await capture(
-                ["kubectl", "logs", "--namespace", namespace, "-l", "llm-d.ai/role=prefill", "-c", "modelserver", "--tail=120", "--prefix=true"]
+                ["kubectl", "logs", "--namespace", namespace, "-l", "llm-d.ai/role=prefill", "-c", container_name, "--tail=120", "--prefix=true"]
             ),
             **{
                 key: value
@@ -517,10 +538,6 @@ class WideEpAdapter:
         if artifact.manifest_ref:
             shutil.rmtree(Path(artifact.manifest_ref).parent, ignore_errors=True)
         return {"cleaned_up": status == 0, "output": stdout, "error": stderr or None}
-
-    @staticmethod
-    def _set_argument(args, name, value):
-        return set_vllm_argument(args, name, value)
 
     @staticmethod
     def _set_environment(items, name, value):

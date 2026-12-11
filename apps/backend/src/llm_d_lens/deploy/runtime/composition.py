@@ -607,6 +607,11 @@ class RestrictedKubectlRunner:
         ):
             return
         diagnostics_commands = {
+            *(
+                ("kubectl", "logs", "--namespace", namespace, "-l", f"llm-d.ai/role={role}",
+                 "-c", "vllm", "--tail=120", "--prefix=true")
+                for role in ("prefill", "decode")
+            ),
             ("kubectl", "get", "pods", "--namespace", namespace, "-o", "wide"),
             ("kubectl", "get", "pods", "--namespace", namespace, "-o", "json"),
             ("kubectl", "get", "serviceaccounts", "--namespace", namespace, "-o", "name"),
