@@ -8,6 +8,7 @@ import inspect
 import json
 import logging
 import math
+import os
 import re
 import shutil
 import tarfile
@@ -412,6 +413,7 @@ async def render_unit(root: Path, catalog: dict, selection: dict) -> dict:
                 target.chmod(0o600)
             entry = checkout / asset["path"]
             validate_local_kustomization(checkout, entry)
+            extra_kustomize_args: list[str] = []
             if asset["kind"] == "component":
                 wrapper = directory / "component"
                 wrapper.mkdir()
@@ -420,13 +422,16 @@ async def render_unit(root: Path, catalog: dict, selection: dict) -> dict:
                         {
                             "apiVersion": "kustomize.config.k8s.io/v1beta1",
                             "kind": "Kustomization",
-                            "components": [str(entry)],
+                            "components": [os.path.relpath(entry, wrapper)],
                         }
                     ),
                     encoding="utf-8",
                 )
                 entry = wrapper
-            content = await command(["kubectl", "kustomize", str(entry)])
+                # The wrapper's relative reference escapes its own root to reach the
+                # already-authorized checkout; kubectl's default loader forbids that.
+                extra_kustomize_args = ["--load-restrictor=LoadRestrictionsNone"]
+            content = await command(["kubectl", "kustomize", str(entry), *extra_kustomize_args])
     elif asset["kind"] == "chart":
         with scratch_directory() as temporary:
             directory = Path(temporary)
@@ -1112,6 +1117,94 @@ def accelerator_demand(parsed: list[dict]) -> tuple[dict[str, float], list[str]]
     return dict(total), warnings
 
 
+def bind_autoscaling_targets(parsed: list[dict], cluster_id: str | None) -> None:
+    """Point Guide ScaledObjects at the rendered model-server workload and the cluster's Prometheus.
+
+    Guide defaults name one accelerator's decode Deployment and the bundled monitoring Service;
+    the composed workload name depends on the selected accelerator and model server.
+    """
+    scaled_objects = [doc for doc in parsed if doc.get("kind") == "ScaledObject"]
+    if not scaled_objects:
+        return
+    workloads = [item for item in workload_roles(parsed) if item["kind"] in {"Deployment", "LeaderWorkerSet"}]
+    from llm_d_lens.monitoring.service_links import monitoring_service_reference
+
+    prometheus = monitoring_service_reference(cluster_id, "prometheus")
+    for doc in scaled_objects:
+        spec = doc.setdefault("spec", {})
+        target = spec.setdefault("scaleTargetRef", {})
+        if not any(
+            item["kind"] == target.get("kind", "Deployment") and item["name"] == target.get("name")
+            for item in workloads
+        ):
+            candidates = [item for item in workloads if item["role"] == "decode"] or workloads
+            if len(candidates) != 1:
+                raise GuideError(
+                    "Automatic scaling needs exactly one model-server workload to target; "
+                    f"found {len(candidates)}."
+                )
+            workload = candidates[0]
+            target.update(
+                {
+                    "apiVersion": workload["document"].get("apiVersion", "apps/v1"),
+                    "kind": workload["kind"],
+                    "name": workload["name"],
+                }
+            )
+        if prometheus:
+            address = f"http://{prometheus['service']}.{prometheus['namespace']}.svc.cluster.local:{prometheus['port'] or 9090}"
+            for trigger in spec.get("triggers") or []:
+                if isinstance(trigger, dict) and trigger.get("type") == "prometheus":
+                    trigger.setdefault("metadata", {})["serverAddress"] = address
+
+
+def fit_autoscalers(parsed: list[dict], available: Mapping[str, float] | None, budget: int | None) -> list[str]:
+    """Lower each ScaledObject's maxReplicaCount until peak demand fits free devices and the budget.
+
+    The deployment itself only needs the minimum replica count; the maximum is scale-out headroom,
+    so it is sized to what the cluster can actually schedule instead of the Guide's fixed ceiling.
+    """
+    warnings = []
+
+    def fits(demand: Mapping[str, float]) -> bool:
+        if budget is not None and sum(demand.values()) > budget:
+            return False
+        return available is None or all(count <= available.get(key, 0) for key, count in demand.items())
+
+    for doc in parsed:
+        if doc.get("kind") != "ScaledObject":
+            continue
+        spec = doc.setdefault("spec", {})
+        if fits(accelerator_demand(parsed)[0]):
+            continue
+        original = positive_int(spec.get("maxReplicaCount", 100), "autoscaler max")
+        floor = max(1, int(spec.get("minReplicaCount") or 0))
+        target = spec.get("scaleTargetRef") or {}
+        targets = [
+            workload["spec"]
+            for workload in workload_roles(parsed)
+            if workload["kind"] == target.get("kind", "Deployment")
+            and workload["name"] == target.get("name")
+            and re.fullmatch(r"\d+", str(workload["replicas"]))
+        ]
+        maximum = original
+        while maximum > floor:
+            maximum -= 1
+            spec["maxReplicaCount"] = maximum
+            for workload_spec in targets:
+                workload_spec["replicas"] = min(int(workload_spec.get("replicas", 1)), maximum)
+            if fits(accelerator_demand(parsed)[0]):
+                break
+        if maximum == original:
+            continue
+        reason = "currently available devices" if available is not None else f"the device budget of {budget}"
+        warnings.append(
+            f"Automatic scaling for {target.get('kind', 'Deployment')}/{target.get('name')}: maximum replicas "
+            f"lowered from {original} to {maximum} to fit {reason}."
+        )
+    return warnings
+
+
 def resource_references(parsed: list[dict]) -> list[dict]:
     external = {}
     workloads = workload_roles(parsed)
@@ -1342,11 +1435,13 @@ async def check_target(
     *,
     prefetched_nodes: Any | None = None,
 ) -> dict:
-    demand, warnings = accelerator_demand(parsed)
     intent = body.get("deploymentIntent") or {}
     budget = intent.get("maxDevices")
-    if budget not in (None, ""):
-        limit = positive_int(budget, "Device budget")
+    limit = positive_int(budget, "Device budget") if budget not in (None, "") else None
+    autoscaling_warnings = fit_autoscalers(parsed, None, limit) if limit is not None else []
+    demand, warnings = accelerator_demand(parsed)
+    warnings.extend(autoscaling_warnings)
+    if limit is not None:
         if sum(demand.values()) > limit:
             raise GuideError(f"Deployment requires {sum(demand.values()):g} devices, above the budget of {limit}.")
     session_id = body.get("clusterSessionId")
@@ -1510,6 +1605,9 @@ async def check_target(
         unmodeled.append("DRA allocation")
     unmodeled = list(dict.fromkeys(unmodeled))
     if inventory_source != "unavailable":
+        if autoscaling_warnings := fit_autoscalers(parsed, available, limit):
+            warnings.extend(autoscaling_warnings)
+            demand, _ = accelerator_demand(parsed)
         for key, count in demand.items():
             if count > available[key]:
                 raise GuideError(f"{key}: requires {count:g}; only {max(0, available[key]):g} currently available.")
@@ -1904,6 +2002,7 @@ async def compose(request, body: dict, shared: dict | None = None) -> dict:
     bind_model(parsed, binding, explicit_image if explicit_override else cluster_vllm_image)
     apply_runtime(parsed, body.get("runtimeConfiguration"), binding["model"])
     reconcile_precise_routing(parsed, binding["model"])
+    bind_autoscaling_targets(parsed, body["clusterId"])
     slice_layout = await resolve_slice_layout(request, body, parsed)
     lap("slice_layout")
     validate_engine_parameters(parsed)

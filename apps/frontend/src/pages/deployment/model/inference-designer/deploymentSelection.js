@@ -5,6 +5,17 @@ import { resolveGuidePlan, isServingSourceUnit } from './guidePlan.js';
 import { createBlueprint } from './blueprint.js';
 import { optimizationCatalog, resolveOptimizationFeatures } from '@repo/shared/inference/optimizations';
 
+export const AUTOSCALING_GUIDE_PREFIX = 'workload-autoscaling/';
+// Only the in-flight signal of keda-epp is supported for production autoscaling today.
+export const AUTOSCALING_GUIDE = 'workload-autoscaling/keda-epp';
+
+export function autoscalingPatch(draft, enabled) {
+    const selected = draft.selectedGuides || [];
+    return { autoscalingEnabled: enabled, selectedGuides: enabled
+        ? [...new Set([...selected, AUTOSCALING_GUIDE])]
+        : selected.filter(id => !id.startsWith(AUTOSCALING_GUIDE_PREFIX)) };
+}
+
 /** Keep a source-backed serving path when users clear optional selections. */
 export function deploymentSelection(catalog, guides = [], options = {}) {
     const intent = options.capabilities !== undefined ? expandCapabilityIntent(catalog, guides, options) : null;

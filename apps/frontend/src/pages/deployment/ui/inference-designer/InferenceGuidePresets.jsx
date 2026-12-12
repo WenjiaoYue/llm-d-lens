@@ -1,4 +1,4 @@
-import { selectionConflicts } from '../../model/inference-designer/deploymentSelection';
+import { AUTOSCALING_GUIDE as SUPPORTED_AUTOSCALING_GUIDE, AUTOSCALING_GUIDE_PREFIX, selectionConflicts } from '../../model/inference-designer/deploymentSelection';
 import { useState } from 'react';
 import { Button, Input, Select, Badge } from '../../../../shared/ui/index';
 import { MultiSelectDropdown } from '../../../../shared/ui/MultiSelectDropdown';
@@ -17,11 +17,6 @@ const VARIABLE_LABELS = {
 const variableLabel = key => VARIABLE_LABELS[key]?.[0] || key.toLowerCase().replaceAll('_', ' ').replace(/^./, letter => letter.toUpperCase());
 const variableHint = key => VARIABLE_LABELS[key]?.[1];
 
-// Production deployments opt in to workload autoscaling explicitly, off by default, and only
-// the in-flight signal (workload-autoscaling/keda-epp) is supported today.
-const AUTOSCALING_GUIDE_PREFIX = 'workload-autoscaling/';
-const SUPPORTED_AUTOSCALING_GUIDE = 'workload-autoscaling/keda-epp';
-
 /** Official presets and independent optimization choices share one validated intent. */
 export function InferenceGuidePresets({ catalog, draft, change, plan, onFocus, includedGuides = [], embedded = false }) {
     const [expanded, setExpanded] = useState('');
@@ -29,11 +24,10 @@ export function InferenceGuidePresets({ catalog, draft, change, plan, onFocus, i
     const official = catalog.officialGuides || [];
     const selected = draft.selectedGuides || [];
     const selectedSet = new Set(includedGuides);
-    const autoscalingEnabled = draft.autoscalingEnabled === true;
     const optimizations = optimizationCatalog(catalog).items;
     const entries = official.map(item => ({ ...catalog.guides.find(guide => guide.id === item.id), ...item,
         optimization: optimizations.find(option => option.guide === item.id) }));
-    // keda-epp is only ever added via the toggle below, never through the general Guide picker
+    // keda-epp is only added via the Automatic scaling optimization on the plan page, never through this picker
     // (the bare 'workload-autoscaling' category placeholder is excluded too; it is not deployable).
     const dropdownEntries = entries.filter(guide => guide.id !== 'workload-autoscaling' && !guide.id.startsWith(AUTOSCALING_GUIDE_PREFIX));
     const unsupported = new Set(entries.filter(guide => ['external', 'operation'].includes(guide.disposition?.kind)
@@ -50,15 +44,8 @@ export function InferenceGuidePresets({ catalog, draft, change, plan, onFocus, i
         {embedded ? <p className="mb-2 text-xs font-semibold uppercase tracking-wider text-theme-muted">Guide recipe · revision {catalog.commit.slice(0, 8)}</p> : <>
         <div className="inference-presets-summary"><strong>{includedGuides.length} Guides in this plan</strong><span>Source revision {catalog.commit.slice(0, 8)}</span></div>
         <p className="mb-3 text-xs leading-relaxed text-theme-muted">Guides are the pinned llm-d recipes rendered into the YAML. Your optimization choices already select them; use this tab only for Guide-level settings such as the model server or infrastructure provider.</p></>}
-        <label className="mb-3 flex items-center gap-2 text-xs text-theme-muted">
-            <input type="checkbox" checked={autoscalingEnabled} onChange={event => { const enabled = event.target.checked;
-                change({ autoscalingEnabled: enabled, selectedGuides: enabled
-                    ? [...new Set([...selected, SUPPORTED_AUTOSCALING_GUIDE])]
-                    : selected.filter(id => !id.startsWith(AUTOSCALING_GUIDE_PREFIX)) }); }} />
-            Enable automatic scaling (in-flight signal only)
-        </label>
         <details className="mb-3"><summary className="cursor-pointer text-xs font-medium">Add or remove Guides (advanced)</summary><div className="mt-2">
-        <MultiSelectDropdown label="Guides" options={dropdownEntries.map(guide => guide.id)} selected={selectedSet} searchable inlineMenu defaultOpen
+        <p className="mb-2 text-xs text-theme-muted">Only one complete serving Guide (such as Optimized baseline or P/D disaggregation) can be active. To switch, choose it under Serving Guide when building the plan; here you can add compatible add-ons.</p>        <MultiSelectDropdown label="Guides" options={dropdownEntries.map(guide => guide.id)} selected={selectedSet} searchable inlineMenu defaultOpen
             searchPlaceholder="Find an official Guide" clearLabel="Reset to baseline" emptyLabel="Choose Guides"
             disabledOptions={new Set([...unsupported, ...automatic, ...Object.keys(conflicts).filter(id => conflicts[id])])} formatLabel={id => dropdownEntries.find(guide => guide.id === id)?.title || id}
             optionGroup={id => dropdownEntries.find(guide => guide.id === id)?.group}
