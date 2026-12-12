@@ -1152,7 +1152,8 @@ def bind_autoscaling_targets(parsed: list[dict], cluster_id: str | None) -> None
                 }
             )
         if prometheus:
-            address = f"http://{prometheus['service']}.{prometheus['namespace']}.svc.cluster.local:{prometheus['port'] or 9090}"
+            host = f"{prometheus['service']}.{prometheus['namespace']}.svc.cluster.local"
+            address = f"http://{host}:{prometheus['port'] or 9090}"
             for trigger in spec.get("triggers") or []:
                 if isinstance(trigger, dict) and trigger.get("type") == "prometheus":
                     trigger.setdefault("metadata", {})["serverAddress"] = address
@@ -1441,9 +1442,8 @@ async def check_target(
     autoscaling_warnings = fit_autoscalers(parsed, None, limit) if limit is not None else []
     demand, warnings = accelerator_demand(parsed)
     warnings.extend(autoscaling_warnings)
-    if limit is not None:
-        if sum(demand.values()) > limit:
-            raise GuideError(f"Deployment requires {sum(demand.values()):g} devices, above the budget of {limit}.")
+    if limit is not None and sum(demand.values()) > limit:
+        raise GuideError(f"Deployment requires {sum(demand.values()):g} devices, above the budget of {limit}.")
     session_id = body.get("clusterSessionId")
     if not session_id:
         raise GuideError("An authorized cluster session is required for resource checks.")

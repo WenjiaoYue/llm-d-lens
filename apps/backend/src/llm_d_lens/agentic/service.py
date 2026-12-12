@@ -226,9 +226,13 @@ class AgenticDeploymentService:
             requirements = request.requirements
             if "autoscaling" in requirements.required_features:
                 for api, resource in (("keda.sh/v1alpha1", "scaledobjects"), ("external.metrics.k8s.io/v1beta1", None)):
-                    error = f"Automatic scaling requires access to {api}. Check KEDA installation and cluster permissions."
+                    error = (
+                        f"Automatic scaling requires access to {api}. Check KEDA installation and cluster permissions."
+                    )
                     try:
-                        result = await run_kubectl(["get", "--raw", f"/apis/{api}"], cluster_id=session.server_id, timeout=10)
+                        result = await run_kubectl(
+                            ["get", "--raw", f"/apis/{api}"], cluster_id=session.server_id, timeout=10
+                        )
                         inventory = json.loads(result.stdout) if result.ok else None
                     except (ValueError, OSError, TimeoutError) as exc:
                         raise ValueError(error) from exc

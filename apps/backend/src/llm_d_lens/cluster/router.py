@@ -4072,7 +4072,7 @@ kubectl wait apiservice/v1beta1.external.metrics.k8s.io --for=condition=Availabl
 operators=$(get_operators)
 [[ -n "$operators" ]] || {{ echo 'KEDA CRD exists but the operator could not be verified; inspect the existing installation.' >&2; exit 1; }}
 while IFS=/ read -r ns name; do kubectl rollout status deployment/"$name" -n "$ns" --timeout=120s; done <<< "$operators"
-'''
+'''  # noqa: E501
     return {"script": script}
 
 
