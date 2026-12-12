@@ -1176,8 +1176,19 @@ def _named_crd_checks(names: tuple[str, ...], verbs: tuple[str, ...]) -> tuple[C
 
 def keda_chart_args(namespace: str) -> tuple[str, ...]:
     return (
-        "lens-keda", "keda", "--repo", "https://kedacore.github.io/charts", "--version", "2.17.2",
-        "--namespace", namespace, "--labels", LENS_HELM_RELEASE_LABELS, "--wait", "--timeout", "300s",
+        "lens-keda",
+        "keda",
+        "--repo",
+        "https://kedacore.github.io/charts",
+        "--version",
+        "2.17.2",
+        "--namespace",
+        namespace,
+        "--labels",
+        LENS_HELM_RELEASE_LABELS,
+        "--wait",
+        "--timeout",
+        "300s",
     )
 
 
@@ -3206,14 +3217,28 @@ def build_operations(
     operations.extend(_accelerator_operations(plan))
     operations.extend(_lws_operations(plan))
     if plan.stack.keda_enabled:
-        operations.append(Operation(
-            id="keda.operator", step="keda", title="Install or reuse KEDA for workload autoscaling",
-            scope="cluster", namespace=plan.lens_namespace, component_key="keda", requires_cluster_wildcard=True,
-            apply=OperationApply(kind="helm", namespace=plan.lens_namespace, argv=(
-                "helm", "upgrade", "--install", *keda_chart_args(plan.lens_namespace),
-            )),
-            requirement=OperationRequirement(checks=_checks_from_step(plan, "keda", step_units(plan, "keda"))),
-        ))
+        operations.append(
+            Operation(
+                id="keda.operator",
+                step="keda",
+                title="Install or reuse KEDA for workload autoscaling",
+                scope="cluster",
+                namespace=plan.lens_namespace,
+                component_key="keda",
+                requires_cluster_wildcard=True,
+                apply=OperationApply(
+                    kind="helm",
+                    namespace=plan.lens_namespace,
+                    argv=(
+                        "helm",
+                        "upgrade",
+                        "--install",
+                        *keda_chart_args(plan.lens_namespace),
+                    ),
+                ),
+                requirement=OperationRequirement(checks=_checks_from_step(plan, "keda", step_units(plan, "keda"))),
+            )
+        )
     operations.extend(_storage_operations(plan, cluster_id=cluster_id, storage_volume=storage_volume))
     token_secret = _model_cache_token_secret_operation(
         plan,

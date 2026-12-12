@@ -449,8 +449,11 @@ async def test_controller_lifecycle_stops_autoscaling_before_model_roles(monkeyp
             "metadata": {"name": "pd"},
             "spec": {"roles": [{"spec": {"replicas": 2}}, {"spec": {}}]},
         },
-        {"kind": "ScaledObject", "metadata": {"name": "scale"},
-         "spec": {"advanced": {"horizontalPodAutoscalerConfig": {"name": "custom-hpa"}}}},
+        {
+            "kind": "ScaledObject",
+            "metadata": {"name": "scale"},
+            "spec": {"advanced": {"horizontalPodAutoscalerConfig": {"name": "custom-hpa"}}},
+        },
         {"kind": "HorizontalPodAutoscaler", "metadata": {"name": "hpa"}},
     ]
     path = tmp_path / "controllers.yaml"
@@ -464,7 +467,11 @@ async def test_controller_lifecycle_stops_autoscaling_before_model_roles(monkeyp
     async def command(argv):
         failed = (
             (failure == "readiness" and argv[1] == "wait")
-            or (failure == "metrics" and argv[2] == "horizontalpodautoscaler/custom-hpa" and "--for=condition=ScalingActive" in argv)
+            or (
+                failure == "metrics"
+                and argv[2] == "horizontalpodautoscaler/custom-hpa"
+                and "--for=condition=ScalingActive" in argv
+            )
             or (failure == "autoscaler" and argv[1] == "delete")
             or (failure == "controller" and argv[1] == "patch")
         )

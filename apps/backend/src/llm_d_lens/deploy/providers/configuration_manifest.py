@@ -2011,10 +2011,17 @@ class SourceCompositionAdapter(ConfigurationManifestAdapter):
             if doc["kind"] == "ScaledObject":
                 config = (doc.get("spec", {}).get("advanced") or {}).get("horizontalPodAutoscalerConfig") or {}
                 name = config.get("name") or f"keda-hpa-{doc['metadata']['name']}"
-                status, stdout, stderr = await self._runner([
-                    "kubectl", "wait", f"horizontalpodautoscaler/{name}", "--namespace", execution["namespace"],
-                    "--for=condition=ScalingActive", f"--timeout={self._readiness_timeout_seconds}s",
-                ])
+                status, stdout, stderr = await self._runner(
+                    [
+                        "kubectl",
+                        "wait",
+                        f"horizontalpodautoscaler/{name}",
+                        "--namespace",
+                        execution["namespace"],
+                        "--for=condition=ScalingActive",
+                        f"--timeout={self._readiness_timeout_seconds}s",
+                    ]
+                )
                 if status:
                     return ValidationResult(False, [f"HPA {name} has not confirmed usable metrics: {stderr or stdout}"])
         return result

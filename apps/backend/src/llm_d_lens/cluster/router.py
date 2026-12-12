@@ -4054,7 +4054,7 @@ async def cluster_keda_install_script(cluster_id: str, request: Request):
         raise _plan_missing()
     server = _kubeconfig_cluster(registry.read_kubeconfig(cluster.id))["server"]
     install = shlex.join(("helm", "install", *keda_chart_args(namespace)))
-    script = f'''#!/usr/bin/env bash
+    script = f"""#!/usr/bin/env bash
 set -euo pipefail
 context=$(kubectl config current-context)
 server=$(kubectl config view --minify -o jsonpath='{{.clusters[0].cluster.server}}')
@@ -4072,7 +4072,7 @@ kubectl wait apiservice/v1beta1.external.metrics.k8s.io --for=condition=Availabl
 operators=$(get_operators)
 [[ -n "$operators" ]] || {{ echo 'KEDA CRD exists but the operator could not be verified; inspect the existing installation.' >&2; exit 1; }}
 while IFS=/ read -r ns name; do kubectl rollout status deployment/"$name" -n "$ns" --timeout=120s; done <<< "$operators"
-'''  # noqa: E501
+"""  # noqa: E501
     return {"script": script}
 
 

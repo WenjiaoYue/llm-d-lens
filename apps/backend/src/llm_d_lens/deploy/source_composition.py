@@ -1140,8 +1140,7 @@ def bind_autoscaling_targets(parsed: list[dict], cluster_id: str | None) -> None
             candidates = [item for item in workloads if item["role"] == "decode"] or workloads
             if len(candidates) != 1:
                 raise GuideError(
-                    "Automatic scaling needs exactly one model-server workload to target; "
-                    f"found {len(candidates)}."
+                    f"Automatic scaling needs exactly one model-server workload to target; found {len(candidates)}."
                 )
             workload = candidates[0]
             target.update(

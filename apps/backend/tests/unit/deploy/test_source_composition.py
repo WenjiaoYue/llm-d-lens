@@ -513,13 +513,28 @@ def test_real_kustomize_renders_a_kustomize_component_asset(tmp_path, monkeypatc
     )
     (component / "kustomization.yaml").write_text(
         yaml.safe_dump(
-            {"apiVersion": "kustomize.config.k8s.io/v1alpha1", "kind": "Component", "resources": ["extra-configmap.yaml"]}
+            {
+                "apiVersion": "kustomize.config.k8s.io/v1alpha1",
+                "kind": "Component",
+                "resources": ["extra-configmap.yaml"],
+            }
         ),
         encoding="utf-8",
     )
     shell.run_sync(["git", "-C", str(root), "add", "."])
     result = shell.run_sync(
-        ["git", "-C", str(root), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture"]
+        [
+            "git",
+            "-C",
+            str(root),
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            "fixture",
+        ]
     )
     assert result.ok
 
@@ -2911,9 +2926,7 @@ def test_validate_autoscaling_request_rejects_non_inflight_signal():
 
 
 def test_validate_autoscaling_request_allows_inflight_keda_epp():
-    composition.validate_autoscaling_request(
-        _autoscaling_units(), _autoscaling_catalog(), {"autoscalingEnabled": True}
-    )
+    composition.validate_autoscaling_request(_autoscaling_units(), _autoscaling_catalog(), {"autoscalingEnabled": True})
     composition.validate_autoscaling_request(
         _autoscaling_units(),
         _autoscaling_catalog(),

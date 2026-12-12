@@ -1275,7 +1275,13 @@ async def test_scale_deployment_uses_safe_order_and_persists_desired_replicas(de
     assert persisted.provenance["manual_scale"]["prefillReplicas"] == 2
     assert persisted.provenance["manual_scale"]["decodeReplicas"] == 3
     assert persisted.provenance["manual_scale"]["updatedBy"] == "user-1"
-    assert context.scale == {"prefillReplicas": 2, "decodeReplicas": 3, "slices": 1, "manual": True, "autoManaged": False}
+    assert context.scale == {
+        "prefillReplicas": 2,
+        "decodeReplicas": 3,
+        "slices": 1,
+        "manual": True,
+        "autoManaged": False,
+    }
     assert context.replicas == 3
 
 

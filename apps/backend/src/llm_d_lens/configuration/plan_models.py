@@ -21,7 +21,7 @@ _WORKLOAD_KEYS = {
 
 
 class PdBeforeAutoscaling(BaseModel):
-    feature: Literal['auto', 'required', 'forbidden']
+    feature: Literal["auto", "required", "forbidden"]
     pinned: bool
 
 

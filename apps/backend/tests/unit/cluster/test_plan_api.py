@@ -172,8 +172,10 @@ def test_get_cluster_returns_plan_null_for_a_draft():
     assert body["planVersion"] is None
 
 
-@pytest.mark.parametrize("mode,success,installs", [("present", True, False), ("absent", True, True),
-                                                  ("partial", False, False), ("wrong-context", False, False)])
+@pytest.mark.parametrize(
+    "mode,success,installs",
+    [("present", True, False), ("absent", True, True), ("partial", False, False), ("wrong-context", False, False)],
+)
 def test_keda_script_only_installs_on_verified_absence(monkeypatch, mode, success, installs):
     import subprocess
 
@@ -184,7 +186,7 @@ def test_keda_script_only_installs_on_verified_absence(monkeypatch, mode, succes
         response = client.post(f"/api/cluster/clusters/{cluster.id}/keda-install-script")
         assert response.status_code == 200, response.text
         assert client.get(f"/api/cluster/clusters/{cluster.id}/plan").json()["planHash"] == plan["planHash"]
-    mocks = '''
+    mocks = """
 installed=no
 kubectl() {
     case "$1 $2" in
@@ -198,9 +200,15 @@ kubectl() {
     esac
 }
 helm() { installed=yes; echo install-called; }
-'''
-    result = subprocess.run(["bash", "-s"], input=mocks + response.json()["script"], env={"mode": mode},
-                            capture_output=True, text=True, timeout=5)
+"""
+    result = subprocess.run(
+        ["bash", "-s"],
+        input=mocks + response.json()["script"],
+        env={"mode": mode},
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
     assert (result.returncode == 0) is success, result.stderr
     assert ("install-called" in result.stdout) is installs
 

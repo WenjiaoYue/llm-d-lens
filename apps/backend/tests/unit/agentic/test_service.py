@@ -334,9 +334,17 @@ def test_autoscaling_preflight_only_checks_selected_cluster_when_enabled(monkeyp
         assert cluster_id == "cluster-a" and command[:2] == ["get", "--raw"]
         api = command[2].removeprefix("/apis/")
         calls.append(api)
-        return SimpleNamespace(ok=True, stdout="[]" if broken == api else json.dumps({
-            "groupVersion": api, "resources": [{"name": "scaledobjects"}],
-        }))
+        return SimpleNamespace(
+            ok=True,
+            stdout="[]"
+            if broken == api
+            else json.dumps(
+                {
+                    "groupVersion": api,
+                    "resources": [{"name": "scaledobjects"}],
+                }
+            ),
+        )
 
     monkeypatch.setattr("llm_d_lens.agentic.service.run_kubectl", discovery)
     request = _shared_request(required_features=[] if broken == "off" else ["autoscaling"])

@@ -238,8 +238,10 @@ class AgenticDeploymentService:
                         raise ValueError(error) from exc
                     if not isinstance(inventory, dict) or inventory.get("groupVersion") != api:
                         raise ValueError(error)
-                    if resource and not any(isinstance(item, dict) and item.get("name") == resource
-                                            for item in inventory.get("resources") or []):
+                    if resource and not any(
+                        isinstance(item, dict) and item.get("name") == resource
+                        for item in inventory.get("resources") or []
+                    ):
                         raise ValueError(error)
             selected_provider = requirements.hard_constraints.get("providerRef")
             if selected_provider is not None and selected_provider not in PROVIDER_MECHANISMS:
