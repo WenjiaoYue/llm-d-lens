@@ -13,6 +13,8 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
+from kubernetes.aio.config.config_exception import ConfigException
+
 from llm_d_lens.agentic.public_benchmark_record.case_retrieval import (
     CaseEvidenceBundle,
     InternalCaseOutcome,
@@ -234,7 +236,7 @@ class AgenticDeploymentService:
                             ["get", "--raw", f"/apis/{api}"], cluster_id=session.server_id, timeout=10
                         )
                         inventory = json.loads(result.stdout) if result.ok else None
-                    except (ValueError, OSError, TimeoutError) as exc:
+                    except (ValueError, OSError, TimeoutError, ConfigException) as exc:
                         raise ValueError(error) from exc
                     if not isinstance(inventory, dict) or inventory.get("groupVersion") != api:
                         raise ValueError(error)
