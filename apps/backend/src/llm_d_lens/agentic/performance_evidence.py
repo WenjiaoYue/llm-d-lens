@@ -21,6 +21,23 @@ from .planner import PerformanceScoreInput, PlannedCandidate, PlanningFacts, Wei
 _MAX_WEIGHTED_SAMPLES = 5
 
 
+def _candidate_configuration(candidate: PlannedCandidate) -> CandidateConfiguration:
+    return CandidateConfiguration(
+        topology=candidate.provider_ref,
+        decode_tp=candidate.tensor_parallel_size,
+        decode_replicas=candidate.replicas,
+        prefill_tp=candidate.prefill_tensor_parallel_size,
+        prefill_replicas=candidate.prefill_replicas,
+        optimizations=(candidate.guide_variant or "",)
+        + composition_markers(candidate.native_cpu_cache_gib, candidate.prefix_routing)
+        + latency_markers(
+            candidate.provider_ref,
+            "slo-aware" if candidate.streaming_admission else "routing-only",
+            candidate.streaming_admission.headers() if candidate.streaming_admission else {},
+        ),
+    )
+
+
 class BenchmarkPerformanceEvidence:
     """Retrieve auditable benchmark evidence for already feasible candidates."""
 
@@ -48,20 +65,7 @@ class BenchmarkPerformanceEvidence:
                 **context,
                 ttft_slo_ms=facts.ttft_slo_ms,
                 tpot_slo_ms=facts.tpot_slo_ms,
-                candidate=CandidateConfiguration(
-                    topology=candidate.provider_ref,
-                    decode_tp=candidate.tensor_parallel_size,
-                    decode_replicas=candidate.replicas,
-                    prefill_tp=candidate.prefill_tensor_parallel_size,
-                    prefill_replicas=candidate.prefill_replicas,
-                    optimizations=(candidate.guide_variant or "",)
-                    + composition_markers(candidate.native_cpu_cache_gib, candidate.prefix_routing)
-                    + latency_markers(
-                        candidate.provider_ref,
-                        "slo-aware" if candidate.streaming_admission else "routing-only",
-                        candidate.streaming_admission.headers() if candidate.streaming_admission else {},
-                    ),
-                ),
+                candidate=_candidate_configuration(candidate),
             )
             candidate_records = (
                 records
@@ -141,15 +145,7 @@ class BenchmarkPerformanceEvidence:
                 **context,
                 ttft_slo_ms=facts.ttft_slo_ms,
                 tpot_slo_ms=facts.tpot_slo_ms,
-                candidate=CandidateConfiguration(
-                    topology=candidate.provider_ref,
-                    decode_tp=candidate.tensor_parallel_size,
-                    decode_replicas=candidate.replicas,
-                    prefill_tp=candidate.prefill_tensor_parallel_size,
-                    prefill_replicas=candidate.prefill_replicas,
-                    optimizations=(candidate.guide_variant or "",)
-                    + composition_markers(candidate.native_cpu_cache_gib, candidate.prefix_routing),
-                ),
+                candidate=_candidate_configuration(candidate),
             )
             candidate_records = (
                 records

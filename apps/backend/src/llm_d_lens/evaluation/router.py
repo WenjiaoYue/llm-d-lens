@@ -5326,12 +5326,25 @@ def _benchmark_ready(root: Path) -> bool:
     if not script.is_file():
         return False
     try:
-        shebang = script.read_text(encoding="utf-8").splitlines()[0]
+        lines = script.read_text(encoding="utf-8").splitlines()
+        shebang = lines[0]
     except (OSError, IndexError):
         return False
     if not shebang.startswith("#!"):
         return False
     interpreter = shebang[2:].strip()
+    if interpreter == "/bin/sh":
+        if len(lines) < 2 or not lines[1].startswith("'''exec' "):
+            return False
+        try:
+            command = shlex.split(lines[1].removeprefix("'''exec' "))
+        except ValueError:
+            return False
+        if len(command) != 3 or command[1:] != ["$0", "$@"]:
+            return False
+        interpreter = command[0]
+        if Path(interpreter) != current_host().venv_executable(root / ".venv", "python"):
+            return False
     if not interpreter or not Path(interpreter).exists():
         return False
     floor = _benchmark_python_floor(root)

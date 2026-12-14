@@ -84,8 +84,8 @@ export function buildResultTopology(run = {}, guideType) {
         }
         if (['predicted-latency-routing', 'predicted-latency-routing-slo'].includes(guideType)) {
             const router = observation.router || caseObservation.router || {};
-            const metrics = Object.fromEntries(Object.entries(router).filter(([key]) => /^(?:predicted_|actual_|training_|slo_violations_)/.test(key)));
-            nodes.push(logical('predictor', 'Latency predictor', 2, { metrics, source: observation.router ? 'observability.router' : 'case_observability.router', scope: observation.router ? run.scopeLabel || 'Saved measurement window' : caseObservation.router ? 'Case-wide snapshot' : 'No predictor samples', description: 'Router and trainer telemetry; missing series do not establish zero violations or a trained model.' }));
+            const metrics = Object.fromEntries(Object.entries(router).filter(([key]) => /^(?:predicted_|actual_|slo_violations_)/.test(key)));
+            nodes.push(logical('predictor', 'Latency predictor', 2, { metrics, source: observation.router ? 'observability.router' : 'case_observability.router', scope: observation.router ? run.scopeLabel || 'Saved measurement window' : caseObservation.router ? 'Case-wide snapshot' : 'No predictor samples', description: 'Router prediction and SLO telemetry; missing series do not establish zero violations or a trained model.' }));
             connect('predictor', 'entry', 'Predicted latency routing');
         }
         if (guideType === 'precise-prefix-cache-routing') {

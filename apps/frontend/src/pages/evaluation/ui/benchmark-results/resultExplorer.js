@@ -41,14 +41,14 @@ export const GUIDE_EXPLORER_PROFILES = {
         question: 'Does routing on a trained latency predictor reduce TTFT tail without overloading an instance?',
         description: 'Compare Kubernetes RR and Optimized Baseline under the same traffic, hardware and warm-up. Routing-only mode (SLO_AWARE=false); SLO admission and TPOT enforcement are not evaluated.',
         evidenceKeys: ['ttft', 'throughput', 'queue'],
-        limitations: ['Short warm-up windows may still use the placeholder model.', 'Routing-only does not train TPOT or exercise SLO-aware admission.', 'Predictor telemetry requires the router and training metrics to be scraped.'],
+        limitations: ['Short warm-up windows may still use the placeholder model.', 'Routing-only does not train TPOT or exercise SLO-aware admission.', 'Predictor telemetry requires the router metrics to be scraped.'],
     },
     'predicted-latency-routing-slo': {
         title: 'Predicted latency routing (SLO-aware)',
         question: 'Does SLO-aware admission and TPOT-trained routing meet requested TTFT/TPOT SLOs without overloading an instance?',
         description: 'Compare Kubernetes RR and Optimized Baseline under the same streamed traffic, hardware and warm-up, with `x-llm-d-slo-ttft-ms` / `x-llm-d-slo-tpot-ms` request headers.',
         evidenceKeys: ['ttft', 'throughput', 'queue'],
-        limitations: ['Short warm-up windows may still use the placeholder model.', 'HTTP status alone does not identify an admission rejection.', 'Missing router or training metrics do not establish zero violations or a trained predictor.'],
+        limitations: ['Short warm-up windows may still use the placeholder model.', 'HTTP status alone does not identify an admission rejection.', 'Missing router metrics do not establish zero violations or a trained predictor.'],
     },
 };
 

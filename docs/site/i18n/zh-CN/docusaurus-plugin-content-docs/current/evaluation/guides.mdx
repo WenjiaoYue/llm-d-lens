@@ -6,7 +6,7 @@ displayed_sidebar: docsSidebar
 ---
 
 **Guide** 是一套部署方案。在配置编辑器中选择方案，再通过[评估](/user-guide/evaluation)测量效果。
-首次使用建议从 **Optimized Baseline** 开始。
+**Optimized Baseline** 是默认方案，不是下拉框中的勾选项。第一次选择其他 Guide 会替换默认方案；之后只能叠加与所选 Guide 兼容的方案。选择 **Reset to baseline** 可恢复默认方案。
 
 ## 按测试目标选择
 
@@ -95,7 +95,7 @@ SLO-aware 模式不代表所有超预算请求都会被拒绝。只有可丢弃�
 仅凭 HTTP 状态码无法判定是准入拒绝。
 
 延迟预测器在 router Pod 内基于实时流量在线训练。路由器暴露相关指标时，Lens 会保存该压测窗口的
-预测 TTFT/TPOT 和路由器观测到的 TTFT；缺失的序列显示为不可用，而不是 0。
+预测 TTFT/TPOT 和路由器观测到的 TTFT/TPOT；缺失的序列显示为不可用，而不是 0。
 
 在 **Agentic** 和 Guide 组合中，SLO-aware 准入不会根据 P95 目标自动选择。需要显式允许并填写
 请求预算，方案才会选用 SLO-aware 路由配置。这不会启用自动扩缩容；除非你手动启用，Lens 也不会

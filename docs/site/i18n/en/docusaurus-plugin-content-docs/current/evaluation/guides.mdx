@@ -7,7 +7,8 @@ displayed_sidebar: docsSidebar
 
 A **Guide** is a deployment recipe. Choose one in the configuration editor,
 then run an [evaluation](/user-guide/evaluation) to measure it.
-Start with **Optimized Baseline** before testing a more specialized option.
+**Optimized Baseline** is the default, not a checkbox. Choose another Guide to replace it;
+subsequent choices must be compatible with the selected Guide. Use **Reset to baseline** to start over.
 
 ## Choose the experiment
 
@@ -102,8 +103,8 @@ none is idle or cold. Standard requests are served best effort. An HTTP status a
 identify an admission rejection.
 
 The latency predictor trains online from live traffic inside the router pod. When the router
-exposes them, Lens saves predicted TTFT/TPOT and router-observed TTFT for the benchmark window.
-Missing series are shown as unavailable, never as zero.
+exposes them, Lens saves predicted TTFT/TPOT and router-observed TTFT/TPOT for the benchmark
+window. Missing series are shown as unavailable, never as zero.
 
 In **Agentic** and Guide composition, SLO-aware admission is never chosen from a P95 target. Allow
 it explicitly and enter the request budgets; the plan then selects the SLO-aware router values.
