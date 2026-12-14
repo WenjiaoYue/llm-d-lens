@@ -197,8 +197,8 @@ class HelmKustomizeGuideAdapter:
                     for document in documents
                     if document.get("kind") == "Deployment"
                     and any(
-                        container.get("name") == "modelserver"
-                        for container in document.get("spec", {}).get("template", {}).get("spec", {}).get("containers", [])
+                        item.get("name") == "modelserver"
+                        for item in document.get("spec", {}).get("template", {}).get("spec", {}).get("containers", [])
                     )
                 ],
             },

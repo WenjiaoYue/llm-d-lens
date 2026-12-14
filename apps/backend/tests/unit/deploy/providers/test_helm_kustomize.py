@@ -29,8 +29,9 @@ async def test_readiness_and_stop_use_the_rendered_deployment_name():
     execution = {"namespace": "lens-deploy-01", "_artifact": artifact}
     assert (await adapter.readiness(execution)).accepted
     assert (await adapter.stop(execution, artifact))["stopped"]
-    assert [next(arg for arg in call.args[0] if arg.startswith("deployment/"))
-            for call in adapter._runner.await_args_list] == ["deployment/rendered-decode"] * 2
+    assert [
+        next(arg for arg in call.args[0] if arg.startswith("deployment/")) for call in adapter._runner.await_args_list
+    ] == ["deployment/rendered-decode"] * 2
 
 
 @pytest.mark.parametrize(
@@ -99,8 +100,11 @@ async def test_render_resolves_selected_storage_volume(monkeypatch, tmp_path: Pa
 
     process = Mock(returncode=0)
     documents = [
-        {"kind": "Deployment", "metadata": {"name": name},
-         "spec": {"template": {"spec": {"containers": [{"name": container}]}}}}
+        {
+            "kind": "Deployment",
+            "metadata": {"name": name},
+            "spec": {"template": {"spec": {"containers": [{"name": container}]}}},
+        }
         for name, container in [("actual-decode", "modelserver"), ("auxiliary", "router")]
     ]
     process.communicate = AsyncMock(return_value=(yaml.safe_dump_all(documents).encode(), b""))
