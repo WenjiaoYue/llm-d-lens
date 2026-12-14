@@ -65,8 +65,8 @@ export function InferenceDesigner({ initialDraft, initialResult, clusterName, di
     const plan = useMemo(() => catalog ? deploymentSelection(catalog, intent.selectedGuides, {
         model: intent.model, variables: intent.sourceVariables, namespace: intent.sourceNamespace,
         capabilities: intent.capabilityOverrides, guideChoices: intent.guideChoices, mode: intent.sourceRouter.mode,
-        accelerator: intent.accelerator, units: intent.sourceUnits, routerValues: intent.sourceRouter.values,
-        finalConfiguration: intent.finalConfiguration,
+        accelerator: intent.accelerator, autoscalingEnabled: intent.autoscalingEnabled, units: intent.sourceUnits,
+        routerValues: intent.sourceRouter.values, finalConfiguration: intent.finalConfiguration,
     }) : initialDraft.sourcePlan, [catalog, intent, initialDraft.sourcePlan]);
     const draft = useMemo(() => !plan ? intent : ({ ...intent, sourcePlan: plan,
         sourceGuides: catalog?.guides.map(item => ({ id: item.id, title: item.title, disposition: item.disposition, hasAssets: catalog.assets.some(asset => asset.guide === item.id || asset.guide.startsWith(`${item.id}/`)) })) || intent.sourceGuides,
