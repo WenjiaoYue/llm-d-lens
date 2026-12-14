@@ -87,8 +87,9 @@ With one accelerator, open **Predicted latency routing** in the plan's **Endpoin
 stage, choose **Enable and edit parameters**, then set **SLO AWARE** to `true`. Lens rejects
 `true` unless you granted the permission, and the review lists the mode as
 "Predicted latency routing (SLO-aware: sheddable requests can be rejected)". It conflicts with
-Prefill / Decode separation because it is a complete serving Guide, and enabling it removes
-precise prefix-cache routing and the token load scorer.
+Prefill / Decode separation and in-flight **Automatic scaling** (which reads the baseline router's
+`inflight-load-producer` metric), and enabling it removes precise prefix-cache routing and the token
+load scorer.
 
 **Optimizations** (Manual) lists the core llm-d optimizations, all checked by default.
 Each row previews whether the plan will try to enable it and why. A checked

@@ -323,6 +323,58 @@ def _shared_service(monkeypatch):
     return AgenticDeploymentService()
 
 
+@pytest.mark.parametrize("broken", ["off", "keda.sh/v1alpha1", "external.metrics.k8s.io/v1beta1", None])
+def test_autoscaling_preflight_only_checks_selected_cluster_when_enabled(monkeypatch, broken):
+    import json
+
+    service = _shared_service(monkeypatch)
+    calls = []
+
+    async def discovery(command, *, cluster_id, timeout):
+        assert cluster_id == "cluster-a" and command[:2] == ["get", "--raw"]
+        api = command[2].removeprefix("/apis/")
+        calls.append(api)
+        return SimpleNamespace(
+            ok=True,
+            stdout="[]"
+            if broken == api
+            else json.dumps(
+                {
+                    "groupVersion": api,
+                    "resources": [{"name": "scaledobjects"}],
+                }
+            ),
+        )
+
+    monkeypatch.setattr("llm_d_lens.agentic.service.run_kubectl", discovery)
+    request = _shared_request(required_features=[] if broken == "off" else ["autoscaling"])
+    if broken not in {None, "off"}:
+        with pytest.raises(ValueError, match="Automatic scaling requires access"):
+            asyncio.run(service.create(request))
+        assert calls[-1] == broken
+    else:
+        run = asyncio.run(service.create(request))
+        assert calls == ([] if broken == "off" else ["keda.sh/v1alpha1", "external.metrics.k8s.io/v1beta1"])
+        if broken is None:
+            assert {item.provider_ref for item in run.candidates} <= {"optimized-baseline", "tiered-prefix-cache"}
+            from dataclasses import replace as dc_replace
+
+            from llm_d_lens.agentic.planner import StreamingAdmissionBudgets
+
+            conflicting = request.model_copy(
+                update={
+                    "planning_facts": dc_replace(
+                        request.planning_facts, streaming_admission=StreamingAdmissionBudgets(ttft_ms=500, tpot_ms=50)
+                    )
+                }
+            )
+            with pytest.raises(ValueError, match="cannot be combined with SLO-aware streaming admission"):
+                asyncio.run(service.create(conflicting))
+        else:
+            p95_only = asyncio.run(service.create(_shared_request(performance_targets={"ttftMs": 200, "tpotMs": 40})))
+            assert p95_only.request.planning_facts.streaming_admission is None
+
+
 class _FirstCandidateProvider:
     """AI ranking stub that keeps the first validated candidate."""
 
