@@ -3330,7 +3330,7 @@ def test_satellite_storage_bash_uses_adopted_volume_names() -> None:
     lines = caps._satellite_storage_bash(
         {
             "volumeId": volume.id,
-            "acceptedOwnerIds": ["storage-562d1887", "storage-prior"],
+            "acceptedOwnerIds": ["storage-562d1887", "storage-prior", "storage-injected storage-live"],
             "pvManifest": _satellite_pv_manifest(volume, namespace=namespace),
             "pvcManifest": _satellite_pvc_manifest(volume, namespace=namespace),
         }
@@ -3454,10 +3454,11 @@ def test_satellite_storage_bash_actually_resets_a_released_pv_and_refuses_foreig
         localDisk=LocalDiskSpec(hostPath="/data/models", namespace="lens-system-a"),
         pvcName="prism-storage-storage-recover1",
     )
+    old_owner_id = "storage-recover-old"
     lines = caps._satellite_storage_bash(
         {
             "volumeId": volume.id,
-            "acceptedOwnerIds": [volume.id],
+            "acceptedOwnerIds": [volume.id, old_owner_id],
             "pvManifest": _satellite_pv_manifest(volume, namespace=namespace),
             "pvcManifest": _satellite_pvc_manifest(volume, namespace=namespace),
         }
@@ -3477,7 +3478,7 @@ def test_satellite_storage_bash_actually_resets_a_released_pv_and_refuses_foreig
         "          *'-o name'*) printf 'persistentvolumeclaim/%s\\n' \"$PVC_NAME\" ;;\n"
         "          *'jsonpath={.metadata.labels.prism\\.ai/storage-volume-id}'*) printf '%s\\n' \"$PVC_OWNER\" ;;\n"
         "          *'jsonpath={.metadata.uid}'*) printf 'new-uid\\n' ;;\n"
-        "          *'jsonpath={.spec.volumeName}'*) printf '%s\\n' \"$PV_NAME\" ;;\n"
+        "          *'jsonpath={.spec.volumeName}'*) printf '%s\\n' \"${PVC_VOLUME:-$PV_NAME}\" ;;\n"
         "          *'jsonpath={.status.phase}'*) printf 'Pending\\n' ;;\n"
         "          *) printf 'unexpected pvc call: %s\\n' \"$all\" >&2; exit 1 ;;\n"
         "        esac ;;\n"
@@ -3496,7 +3497,7 @@ def test_satellite_storage_bash_actually_resets_a_released_pv_and_refuses_foreig
         "        esac ;;\n"
         "      *) exit 1 ;;\n"
         "    esac ;;\n"
-        '  patch) printf \'%s\\n\' "$*" >> "$PATCH_LOG" ;;\n'
+        '  patch|apply|delete) printf \'%s\\n\' "$*" >> "$PATCH_LOG" ;;\n'
         "  *) printf 'unexpected call: %s\\n' \"$all\" >&2; exit 1 ;;\n"
         "esac\n"
     )
@@ -3521,12 +3522,53 @@ def test_satellite_storage_bash_actually_resets_a_released_pv_and_refuses_foreig
     assert '"spec":{"claimRef":null}' in patched
 
     patch_log.unlink()
+    accepted_old_owner = subprocess.run(
+        ["bash", "-c", script],
+        env={**env, "PVC_OWNER": old_owner_id, "PV_OWNER": old_owner_id},
+        capture_output=True,
+        text=True,
+    )
+    assert accepted_old_owner.returncode == 0, accepted_old_owner.stderr
+    patched = patch_log.read_text()
+    assert '"spec":{"claimRef":null}' in patched
+
+    patch_log.unlink()
     foreign = subprocess.run(
         ["bash", "-c", script], env={**env, "PV_OWNER": "storage-someone-else"}, capture_output=True, text=True
     )
     assert foreign.returncode != 0
     assert "Refusing to modify PersistentVolume" in foreign.stderr
     assert not patch_log.exists()
+
+    foreign_pvc = subprocess.run(
+        ["bash", "-c", script],
+        env={**env, "PVC_OWNER": "storage-someone-else", "PV_OWNER": old_owner_id},
+        capture_output=True,
+        text=True,
+    )
+    assert foreign_pvc.returncode != 0
+    assert (
+        "Refusing to delete PersistentVolumeClaim prism-storage-storage-recover1: "
+        "it is not owned by Lens storage volume storage-recover1."
+    ) in foreign_pvc.stderr
+    assert not patch_log.exists()
+
+    patch_log.unlink(missing_ok=True)
+    bound_to_other_pv = subprocess.run(
+        ["bash", "-c", script],
+        env={
+            **env,
+            "PVC_OWNER": old_owner_id,
+            "PV_OWNER": old_owner_id,
+            "PVC_VOLUME": "prism-storage-storage-older-pv",
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert bound_to_other_pv.returncode == 0, bound_to_other_pv.stderr
+    mutations = patch_log.read_text()
+    assert '"spec":{"claimRef":null}' in mutations
+    assert "delete pvc prism-storage-storage-recover1 --namespace lens-deploy-01" in mutations
 
 
 def test_multi_target_bootstrap_collects_failures_and_continues(monkeypatch, tmp_path):

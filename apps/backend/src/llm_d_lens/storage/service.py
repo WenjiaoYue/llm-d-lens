@@ -891,13 +891,52 @@ def _record_storage_owner_aliases(cluster_id: str, volume_id: str, aliases: Iter
         logger.warning("Could not record storage owner aliases for %s", volume_id, exc_info=True)
 
 
+def _safe_owner_id(value: object) -> str | None:
+    """Return a shell-token-safe owner id, or None for empty/whitespace/control values."""
+    text = str(value or "")
+    if not text or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        return None
+    return text
+
+
+def _safe_owner_ids(values: Iterable[object]) -> set[str]:
+    return {text for value in values if (text := _safe_owner_id(value))}
+
+
+def _other_live_volumes(
+    volume: StorageVolume,
+    store: StorageVolumeStore | None = None,
+) -> list[StorageVolume]:
+    return [item for item in (store or default_store()).list() if item.id != volume.id]
+
+
+def _live_volume_id_set(live_volumes: Iterable[StorageVolume]) -> set[str]:
+    """Ids and recorded aliases owned by the given live volumes."""
+    ids = {item.id for item in live_volumes}
+    for item in live_volumes:
+        ids.update(_safe_owner_ids(_storage_owner_aliases(item.cluster_id, item.id)))
+    return ids
+
+
+def _accepted_owner_ids_for_volume(
+    volume: StorageVolume,
+    live_ids: Iterable[object],
+    *,
+    extra_aliases: Iterable[object] = (),
+) -> set[str]:
+    accepted = _safe_owner_ids((volume.id, *_storage_owner_aliases(volume.cluster_id, volume.id), *extra_aliases))
+    accepted -= _safe_owner_ids(live_ids)
+    accepted.add(volume.id)
+    return accepted
+
+
 def _live_volume_exclusions(
     volume: StorageVolume,
     store: StorageVolumeStore | None = None,
 ) -> tuple[set[str], set[str], set[tuple[str, str]]]:
-    """Ids, PV names and (namespace, PVC name) keys still owned by other live volumes."""
-    live_volumes = [item for item in (store or default_store()).list() if item.id != volume.id]
-    live_ids = {item.id for item in live_volumes}
+    """Ids (including recorded aliases), PV names and (namespace, PVC name) keys owned by other live volumes."""
+    live_volumes = _other_live_volumes(volume, store)
+    live_ids = _live_volume_id_set(live_volumes)
     live_pv_names = {name for item in live_volumes for name in (item.pv_name, _pv_name(item)) if name}
     live_pvc_keys = {(pvc_namespace(item), item.pvc_name or _pvc_name(item)) for item in live_volumes}
     return live_ids, live_pv_names, live_pvc_keys
@@ -1906,17 +1945,21 @@ def invalidate_satellite_readiness_cache(cluster_id: str | None = None) -> None:
 def _accepted_satellite_owner_ids(
     volume: StorageVolume,
     store: StorageVolumeStore | None = None,
+    *,
+    extra_aliases: Iterable[str] = (),
 ) -> set[str]:
     """The volume id plus only the aliases recorded for this volume.
 
-    An id still owned by another live volume is never accepted, even when it was
-    recorded as an alias here (for example after a manual re-registration).
+    ``extra_aliases`` carries plan-derived adoption aliases (for example
+    ``adoptExisting.ownerId``) before a volume record or alias has been
+    persisted. An id still owned by another live volume is never accepted, even
+    when it was recorded or supplied as an alias here (for example after a
+    manual re-registration). Aliases containing whitespace or control characters
+    are dropped because the admin script passes accepted ids as space-separated
+    shell tokens.
     """
-    accepted = {volume.id, *_storage_owner_aliases(volume.cluster_id, volume.id)}
     live_ids, _live_pv_names, _live_pvc_keys = _live_volume_exclusions(volume, store)
-    accepted -= live_ids
-    accepted.add(volume.id)
-    return accepted
+    return _accepted_owner_ids_for_volume(volume, live_ids, extra_aliases=extra_aliases)
 
 
 def _count_ready_satellites(
@@ -4036,11 +4079,13 @@ def render_storage_cleanup_script(
     pvc_name = volume.pvc_name or _pvc_name(volume)
     pv_name = volume.pv_name or (_pv_name(volume) if volume.kind != StorageVolumeKind.DYNAMIC_PVC else "")
     if live_volume_ids is None:
-        live_volume_ids = [item.id for item in default_store().list() if item.id != volume.id]
-    other_volume_ids = sorted({str(item) for item in live_volume_ids if item and str(item) != volume.id})
-    accepted_owner_ids = sorted(
-        ({volume.id, *_storage_owner_aliases(volume.cluster_id, volume.id)}) - set(other_volume_ids)
-    )
+        other_volumes = _other_live_volumes(volume)
+        other_volume_ids = sorted(_safe_owner_ids(item.id for item in other_volumes))
+        live_ids = _live_volume_id_set(other_volumes)
+    else:
+        live_ids = _safe_owner_ids(live_volume_ids)
+        other_volume_ids = sorted(live_ids - {volume.id})
+    accepted_owner_ids = sorted(_accepted_owner_ids_for_volume(volume, live_ids))
     safe_id = _sanitize_bash_comment(volume.id)
     safe_name = _sanitize_bash_comment(volume.name)
     safe_kind = _sanitize_bash_comment(volume.kind.value)

@@ -3118,8 +3118,14 @@ def _satellite_storage_bash(satellite_storage: Mapping[str, Any]) -> list[str]:
         or ""
     )
     accepted_owner_ids = sorted(
-        {str(item) for item in (satellite_storage.get("acceptedOwnerIds") or ()) if str(item).strip()}
-        | ({volume_id} if volume_id else set())
+        {
+            item
+            for item in (
+                {str(raw) for raw in (satellite_storage.get("acceptedOwnerIds") or ())}
+                | ({volume_id} if volume_id else set())
+            )
+            if item and not any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in item)
+        }
     )
     if not pv_name or not pvc_name:
         return []

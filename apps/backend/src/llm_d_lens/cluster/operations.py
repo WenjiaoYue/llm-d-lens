@@ -2091,6 +2091,7 @@ def _storage_satellites_operation(
     cluster_id: str | None,
     volume: StorageVolume,
     volume_id: str,
+    adopt_owner_id: str | None = None,
 ) -> Operation | None:
     """Permission-driven satellite pre-creation for the planned model-cache volume.
 
@@ -2130,7 +2131,12 @@ def _storage_satellites_operation(
 
     digest = hashlib.sha256(f"{volume_id}:{','.join(namespaces)}".encode()).hexdigest()[:12].upper()
     delimiter = f"LENS_SATELLITES_{digest}"
-    accepted_owner_ids = sorted(_accepted_satellite_owner_ids(volume))
+    accepted_owner_ids = sorted(
+        _accepted_satellite_owner_ids(
+            volume,
+            extra_aliases=(adopt_owner_id,) if adopt_owner_id else (),
+        )
+    )
     lines = [
         "set -euo pipefail",
         f"printf 'Pre-creating Model Cache satellites for storage volume %s\\n' {shlex.quote(volume_id)}",
@@ -2339,10 +2345,12 @@ def _storage_operations(
             )
         )
 
+    adopt = plan.storage.adopt_existing
     satellites = _storage_satellites_operation(
         cluster_id=cluster_id,
         volume=volume,
         volume_id=volume_id,
+        adopt_owner_id=adopt.owner_id if adopt is not None else None,
     )
     if satellites is not None:
         operations.append(satellites)

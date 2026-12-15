@@ -1306,15 +1306,24 @@ def _storage_satellites_spec(plan: Any, *, cluster_id: str | None) -> DetectionS
         return None
     pvc_name = (str(getattr(adopt, "pvc_name", "") or "") if adopt is not None else "") or f"prism-storage-{volume_id}"
     owners = {str(volume_id)}
-    if adopt is not None and getattr(adopt, "owner_id", None):
-        owners.add(str(adopt.owner_id))
-    if cluster_id:
-        try:
-            from llm_d_lens.storage.service import _storage_owner_aliases  # noqa: PLC0415
+    try:
+        from llm_d_lens.storage.contracts import StorageVolume, StorageVolumeKind  # noqa: PLC0415
+        from llm_d_lens.storage.service import _accepted_satellite_owner_ids  # noqa: PLC0415
 
-            owners.update(_storage_owner_aliases(cluster_id, str(volume_id)))
-        except Exception as error:  # noqa: BLE001 - aliases are an optimisation
-            logger.debug("Could not read storage owner aliases for %s: %s", volume_id, error)
+        adopt_owner_id = getattr(adopt, "owner_id", None) if adopt is not None else None
+        owners = _accepted_satellite_owner_ids(
+            StorageVolume(
+                id=str(volume_id),
+                clusterId=cluster_id or "",
+                name=str(volume_id),
+                kind=StorageVolumeKind(storage.kind),
+                capacity=str(getattr(storage, "capacity", None) or "100Gi"),
+                readOnly=bool(getattr(storage, "read_only", False)),
+            ),
+            extra_aliases=(str(adopt_owner_id),) if adopt_owner_id else (),
+        )
+    except Exception as error:  # noqa: BLE001 - conservative fallback to the primary id
+        logger.debug("Could not compute accepted storage owner ids for %s: %s", volume_id, error)
     from llm_d_lens.deploy.namespace_pool import standard_pool_namespaces  # noqa: PLC0415
 
     return DetectionSpec(

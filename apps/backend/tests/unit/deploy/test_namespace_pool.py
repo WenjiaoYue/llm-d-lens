@@ -1116,7 +1116,10 @@ def _satellite_pvc(volume, *, phase: str):
         "PersistentVolumeClaim",
         volume.pvc_name,
         namespace=namespace,
-        labels={"prism.ai/storage-volume-id": volume.id},
+        labels={
+            "prism.ai/storage-volume-id": volume.id,
+            "prism.ai/storage-mount-namespace": namespace,
+        },
     )
     pvc["spec"] = {"volumeName": _satellite_pv_name(volume, namespace=namespace)}
     pvc["status"] = {"phase": phase}
@@ -1143,7 +1146,7 @@ async def test_bound_satellite_pvc_of_a_live_volume_is_baseline_storage():
 
 
 @pytest.mark.asyncio
-async def test_satellite_pvc_of_a_deleted_volume_is_a_removable_leftover():
+async def test_satellite_pvc_of_a_deleted_volume_stays_pool_baseline():
     from llm_d_lens.storage.store import default_store
 
     volume = _ready_satellite_volume()
@@ -1156,33 +1159,44 @@ async def test_satellite_pvc_of_a_deleted_volume_is_a_removable_leftover():
     await pool.refresh_pool(CLUSTER, runner=cluster)
 
     assert _states()["lens-deploy-01"] == "available"
-    assert [item for item in cluster.namespaces["lens-deploy-01"] if item["kind"] == "PersistentVolumeClaim"] == []
+    remaining = [item for item in cluster.namespaces["lens-deploy-01"] if item["kind"] == "PersistentVolumeClaim"]
+    assert len(remaining) == 1
+    assert not any(call[:3] == ["kubectl", "delete", "persistentvolumeclaim"] for call in cluster.calls)
 
 
 @pytest.mark.asyncio
-async def test_pending_satellite_pvc_of_a_live_volume_is_a_removable_leftover():
+async def test_pending_satellite_pvc_of_a_live_volume_is_baseline_storage():
     volume = _ready_satellite_volume()
     cluster = FakeCluster(admin=True)
     cluster.add("lens-deploy-01", _satellite_pvc(volume, phase="Pending"))
     await pool.ensure_pool(CLUSTER, runner=cluster)
-    assert _states()["lens-deploy-01"] == "unavailable"
+    assert _states()["lens-deploy-01"] == "available"
 
     await pool.refresh_pool(CLUSTER, runner=cluster)
 
     assert _states()["lens-deploy-01"] == "available"
-    assert [item for item in cluster.namespaces["lens-deploy-01"] if item["kind"] == "PersistentVolumeClaim"] == []
+    remaining = [item for item in cluster.namespaces["lens-deploy-01"] if item["kind"] == "PersistentVolumeClaim"]
+    assert len(remaining) == 1
+    assert not any(call[:3] == ["kubectl", "delete", "persistentvolumeclaim"] for call in cluster.calls)
 
 
 @pytest.mark.asyncio
 async def test_one_refresh_heals_a_namespace_cached_available_with_a_lens_leftover():
     volume = _ready_satellite_volume()
     cluster = FakeCluster(admin=True)
-    cluster.add("lens-deploy-01", _satellite_pvc(volume, phase="Bound"))
     await pool.ensure_pool(CLUSTER, runner=cluster)
     assert _states()["lens-deploy-01"] == "available"
-    # Simulate a leftover PVC appearing after the cache was written.
-    pvc = next(item for item in cluster.namespaces["lens-deploy-01"] if item["kind"] == "PersistentVolumeClaim")
-    pvc["status"]["phase"] = "Pending"
+    # Simulate a Lens-labelled non-satellite leftover appearing after the cache
+    # was written: it is not satellite baseline storage, so one refresh heals it.
+    cluster.add(
+        "lens-deploy-01",
+        _object(
+            "PersistentVolumeClaim",
+            "lens-orphan-leftover",
+            namespace="lens-deploy-01",
+            labels={"prism.ai/storage-volume-id": volume.id},
+        ),
+    )
 
     await pool.refresh_pool(CLUSTER, runner=cluster)
 

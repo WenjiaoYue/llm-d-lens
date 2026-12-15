@@ -2392,6 +2392,52 @@ async def test_satellite_storage_detection_accepts_recorded_adoption_aliases():
     assert pending.state == detection.COMPONENT_STATE_ABSENT
 
 
+def test_satellite_storage_detection_ignores_owner_id_owned_by_a_live_volume():
+    from llm_d_lens.storage.contracts import (
+        LocalDiskSpec,
+        StorageVolume,
+        StorageVolumeKind,
+        StorageVolumeStatus,
+    )
+    from llm_d_lens.storage.store import default_store
+
+    live = StorageVolume(
+        id="storage-live",
+        clusterId="other-cluster",
+        name="live-cache",
+        kind=StorageVolumeKind.LOCAL_DISK,
+        status=StorageVolumeStatus.READY,
+        capacity="50Gi",
+        readOnly=False,
+        localDisk=LocalDiskSpec(hostPath="/data/models", namespace="lens-system-other"),
+    )
+    default_store().create(live)
+    plan = _plan(
+        storage={
+            "kind": "local-disk",
+            "hostPath": "/data/models",
+            "capacity": "50Gi",
+            "purposes": ["model-cache"],
+            "readOnly": False,
+            "adoptExisting": {
+                "pvcName": "prism-storage-storage-old",
+                "pvName": "prism-storage-storage-old",
+                "ownerId": "storage-live",
+                "capacity": "50Gi",
+                "accessMode": "ReadWriteMany",
+            },
+        }
+    )
+
+    spec = next(
+        item
+        for item in detection.component_specs(plan, cluster_id="abc12345")
+        if item.key.startswith("storage-satellites:")
+    )
+
+    assert spec.storage_owner_ids == (plan.storage.volume_id,)
+
+
 def test_satellite_storage_detection_script_requires_bound_phase():
     spec = detection.DetectionSpec(
         key="storage-satellites:storage-new",

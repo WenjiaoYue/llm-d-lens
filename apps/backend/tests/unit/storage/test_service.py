@@ -3935,6 +3935,45 @@ def test_cleanup_script_drops_live_aliases_and_requires_no_live_conflict(monkeyp
     assert '[ "$PV_OWNED" = true ] && [ "$PV_OTHER" = false ]' in script
 
 
+def test_cleanup_script_excludes_shared_live_alias_and_unsafe_aliases(monkeypatch):
+    from llm_d_lens.storage.store import default_store
+
+    store = default_store()
+    volume_a = _local_disk_volume(
+        id="storage-a",
+        name="cache-a",
+        pvcName="prism-storage-storage-a",
+        pvName="prism-storage-storage-a",
+        status=StorageVolumeStatus.READY,
+    )
+    volume_b = _local_disk_volume(
+        id="storage-b",
+        name="cache-b",
+        pvcName="prism-storage-storage-b",
+        pvName="prism-storage-storage-b",
+        status=StorageVolumeStatus.READY,
+    )
+    store.create(volume_a)
+    store.create(volume_b)
+    aliases = {
+        "storage-a": ["storage-shared", "storage-a-old", "storage-bad alias"],
+        "storage-b": ["storage-shared"],
+    }
+    monkeypatch.setattr(
+        storage_service,
+        "_storage_owner_aliases",
+        lambda _cluster_id, volume_id: aliases.get(volume_id, []),
+    )
+
+    script = storage_service.render_storage_cleanup_script(volume_a, keep_model_files=True)
+
+    assert "ACCEPTED_OWNER_IDS='storage-a storage-a-old'" in script
+    assert "ACCEPTED_PV_OWNER_IDS='storage-a storage-a-old'" in script
+    assert "storage-shared" not in script
+    assert "storage-bad alias" not in script
+    assert "OTHER_VOLUME_IDS=storage-b" in script
+
+
 def test_adopted_volume_satellite_names_follow_the_recorded_pvc():
     # Adoption reuses retained objects whose names need not be prism-storage-<id>.
     volume = _nfs_volume(
@@ -4037,6 +4076,170 @@ async def test_sync_planned_storage_registers_an_adopted_volume_without_writes(m
     assert synced.local_disk is None
     assert synced.capacity == "50Gi"
     assert storage_service._storage_owner_aliases(cluster_id, synced.id) == ["storage-07754e68"]
+
+
+@pytest.mark.asyncio
+async def test_adopted_plan_owner_alias_survives_sync_and_reconciles_old_labeled_satellite(monkeypatch, tmp_path):
+    from llm_d_lens.cluster import component_detection, registry
+    from llm_d_lens.cluster.operations import build_operations
+    from llm_d_lens.cluster.plan import normalize_plan
+    from llm_d_lens.storage.store import StorageVolumeStore
+
+    cluster = registry.create_cluster("adopt-alias-sync", "", "kubeconfig: {}", draft=True)
+    cluster_id = cluster.id
+    store = StorageVolumeStore(tmp_path)
+    new_id = "storage-80b3b205"
+    old_id = "storage-c37cec8b"
+    pvc_name = f"prism-storage-{old_id}"
+    plan = normalize_plan(
+        {
+            "lensNamespace": f"lens-system-{cluster_id}",
+            "gateway": {"provider": "istio", "name": "lens-gateway"},
+            "accelerators": [],
+            "storage": {
+                "kind": "local-disk",
+                "hostPath": "/data/models",
+                "namespaceMode": "existing",
+                "capacity": "50Gi",
+                "accessMode": "ReadWriteMany",
+                "purposes": ["model-cache"],
+                "readOnly": False,
+                "volumeId": new_id,
+                "adoptExisting": {
+                    "pvcName": pvc_name,
+                    "pvName": pvc_name,
+                    "ownerId": old_id,
+                    "capacity": "50Gi",
+                    "accessMode": "ReadWriteMany",
+                },
+            },
+            "hfTokenSecret": {"tokenSource": "existing-secret:shared-hf-token", "secretNamespace": "lens-edit"},
+            "modelCache": {"enabled": False},
+            "stack": {"lwsEnabled": False, "crdsEnabled": False, "imagePrepullEnabled": False},
+            "runtime": {"inotifyEnabled": False},
+        },
+        cluster_id=cluster_id,
+    )
+    home_namespace = plan.lens_namespace
+    satellite_namespace = "lens-deploy-01"
+    satellite_pv_name = storage_service._satellite_pv_name(
+        StorageVolume(
+            id=new_id,
+            clusterId=cluster_id,
+            name="cache",
+            kind=StorageVolumeKind.LOCAL_DISK,
+            capacity="50Gi",
+            readOnly=False,
+            localDisk=LocalDiskSpec(hostPath="/data/models", namespace=home_namespace),
+            purposes=[StorageVolumePurpose.MODEL_CACHE],
+            pvcName=pvc_name,
+            pvName=pvc_name,
+        ),
+        namespace=satellite_namespace,
+    )
+
+    # Before sync there is no alias record for the new cluster/volume id, but
+    # the plan's adoptExisting.ownerId is accepted by detection and the script.
+    assert storage_service._storage_owner_aliases(cluster_id, new_id) == []
+    spec = next(
+        item
+        for item in component_detection.component_specs(plan, cluster_id=cluster_id)
+        if item.key == f"storage-satellites:{new_id}"
+    )
+    assert set(spec.storage_owner_ids) == {new_id, old_id}
+    monkeypatch.setattr(
+        "llm_d_lens.deploy.namespace_pool.standard_pool_namespaces",
+        lambda _cluster_id: [satellite_namespace],
+    )
+    operations = {op.id: op for op in build_operations(plan, cluster_id=cluster_id)}
+    satellite_script = operations["storage.satellites"].apply.stdin
+    assert f"ACCEPTED_STORAGE_VOLUME_IDS='{new_id} {old_id}'" in satellite_script
+
+    async def _ready_nodes(_cluster_id):
+        return []
+
+    monkeypatch.setattr(storage_service, "_ready_schedulable_node_names", _ready_nodes)
+    synced = await storage_service.sync_planned_storage_for_cluster(cluster_id, plan, store=store)
+    assert synced is not None
+    assert storage_service._storage_owner_aliases(cluster_id, synced.id) == [old_id]
+
+    desired_pv = storage_service._satellite_pv_manifest(synced, namespace=satellite_namespace)
+    old_labeled_pvc = storage_service._satellite_pvc_manifest(synced, namespace=satellite_namespace)
+    old_labeled_pvc["metadata"]["labels"]["prism.ai/storage-volume-id"] = old_id
+    old_labeled_pvc["metadata"]["uid"] = "new-pvc-uid"
+    old_labeled_pvc["status"] = {"phase": "Pending"}
+    old_labeled_pv = {**desired_pv, "metadata": {**desired_pv["metadata"]}}
+    old_labeled_pv["metadata"]["labels"] = {
+        **desired_pv["metadata"]["labels"],
+        "prism.ai/storage-volume-id": old_id,
+    }
+    old_labeled_pv["status"] = {"phase": "Released"}
+    old_labeled_pv["spec"] = {**desired_pv["spec"], "claimRef": {"uid": "old-pvc-uid"}}
+
+    class _OldLabeledRunner:
+        def __init__(self) -> None:
+            self.calls: list[list[str]] = []
+
+        async def run(self, argv, **kwargs):
+            cmd = [str(item) for item in argv]
+            self.calls.append(cmd)
+            namespace = cmd[cmd.index("--namespace") + 1] if "--namespace" in cmd else ""
+            if cmd[:3] == ["kubectl", "get", "pvc"]:
+                if namespace == satellite_namespace:
+                    return FakeResult(0, stdout=json.dumps(old_labeled_pvc))
+                if namespace == home_namespace:
+                    return FakeResult(
+                        0,
+                        stdout=json.dumps(
+                            {
+                                "metadata": {"name": pvc_name, "namespace": home_namespace},
+                                "spec": {"volumeName": pvc_name},
+                                "status": {"phase": "Bound"},
+                            }
+                        ),
+                    )
+            if cmd[:3] == ["kubectl", "get", "pv"]:
+                name = cmd[3]
+                if name == satellite_pv_name:
+                    return FakeResult(0, stdout=json.dumps(old_labeled_pv))
+                if name == pvc_name:
+                    return FakeResult(
+                        0,
+                        stdout=json.dumps(
+                            {
+                                "metadata": {"name": pvc_name},
+                                "spec": {"hostPath": {"path": "/data/models"}},
+                            }
+                        ),
+                    )
+            if cmd[:2] == ["kubectl", "patch"]:
+                return FakeResult(0, stdout="patched")
+            return FakeResult(0, stdout="")
+
+    runner = _OldLabeledRunner()
+    monkeypatch.setattr(storage_service, "scoped_runner", lambda _cid: runner)
+    monkeypatch.setattr(storage_service, "pool_namespaces_for_cluster", lambda _cid: [satellite_namespace])
+    applied: list[list[dict]] = []
+
+    async def _capture(manifests, *, cluster_id):
+        applied.append(manifests)
+
+    monkeypatch.setattr(storage_service, "_kubectl_apply_list", _capture)
+
+    reconciled = await storage_service.reconcile_satellite_volume(
+        synced, namespace=satellite_namespace, cluster_id=cluster_id, runner=runner
+    )
+    assert reconciled["foreign"] is False
+    assert reconciled["pvNeedsClaimClear"] is True
+    assert any(
+        call[:4] == ["kubectl", "patch", "pv", satellite_pv_name] and "claimRef" in " ".join(call)
+        for call in runner.calls
+    )
+
+    applied_namespaces = await storage_service.precreate_satellites(synced, cluster_id=cluster_id)
+    assert applied_namespaces == [satellite_namespace]
+    assert len(applied) == 1
+    assert {item["kind"] for item in applied[0]} == {"PersistentVolume", "PersistentVolumeClaim"}
 
 
 @pytest.mark.asyncio
@@ -4320,16 +4523,55 @@ def test_satellite_owner_aliases_never_accept_another_live_volume_id(tmp_path, m
     )
     store.create(volume)
     store.create(other)
+    aliases = {
+        "storage-current": ["storage-other", "storage-prior", "storage-prior storage-injected"],
+        "storage-other": [],
+    }
     monkeypatch.setattr(
         storage_service,
         "_storage_owner_aliases",
-        lambda _cluster_id, _volume_id: ["storage-other", "storage-prior"],
+        lambda _cluster_id, volume_id: aliases.get(volume_id, []),
     )
 
     accepted = storage_service._accepted_satellite_owner_ids(volume, store)
 
     assert accepted == {"storage-current", "storage-prior"}
     assert "storage-other" not in storage_service._accepted_owner_selector(volume, store)
+
+    accepted_with_plan_alias = storage_service._accepted_satellite_owner_ids(
+        volume,
+        store,
+        extra_aliases=["storage-other", "storage-plan-alias", "storage-plan-alias storage-live"],
+    )
+
+    assert accepted_with_plan_alias == {"storage-current", "storage-prior", "storage-plan-alias"}
+    assert "storage-other" not in accepted_with_plan_alias
+    assert "storage-prior storage-injected" not in accepted
+
+
+def test_satellite_owner_aliases_exclude_recorded_alias_of_another_live_volume(tmp_path, monkeypatch):
+    store = StorageVolumeStore(tmp_path)
+    volume = _local_disk_volume(id="storage-current", name="current-cache")
+    other = _local_disk_volume(id="storage-other", name="other-cache")
+    store.create(volume)
+    store.create(other)
+    aliases = {
+        "storage-current": [],
+        "storage-other": ["storage-adopted-old"],
+    }
+    monkeypatch.setattr(
+        storage_service,
+        "_storage_owner_aliases",
+        lambda _cluster_id, volume_id: aliases.get(volume_id, []),
+    )
+
+    accepted = storage_service._accepted_satellite_owner_ids(
+        volume,
+        store,
+        extra_aliases=["storage-adopted-old"],
+    )
+
+    assert accepted == {"storage-current"}
 
 
 def test_storage_create_script_precreates_satellites_in_pool_namespaces(monkeypatch):
