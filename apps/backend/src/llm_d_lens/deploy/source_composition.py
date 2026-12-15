@@ -8,6 +8,7 @@ import inspect
 import json
 import logging
 import math
+import posixpath
 import re
 import shutil
 import tarfile
@@ -186,6 +187,98 @@ async def chart_archive(chart: str, version: str) -> Path:
         return target / archives[0].name
 
 
+def _validate_source_archive(members: list[tarfile.TarInfo]) -> None:
+    """Allow regular files, directories and in-checkout symlinks; reject unsafe members."""
+    entries: dict[str, str] = {}
+    symlink_members: dict[str, tarfile.TarInfo] = {}
+    message = "Source archive contains escaping paths or unsupported links."
+    for member in members:
+        name = member.name
+        path = PurePosixPath(name)
+        if "\x00" in name or name.startswith("/") or path.is_absolute() or ".." in path.parts:
+            raise GuideError(message)
+        normalized = path.as_posix()
+        if normalized in {"", "."} or normalized in entries:
+            raise GuideError(message)
+        if member.isreg():
+            kind = "file"
+        elif member.isdir():
+            kind = "dir"
+        elif member.issym():
+            kind = "symlink"
+            symlink_members[normalized] = member
+        else:
+            raise GuideError(message)
+        entries[normalized] = kind
+
+    directories = {name for name, kind in entries.items() if kind == "dir"}
+    for name in entries:
+        for parent in PurePosixPath(name).parents:
+            key = parent.as_posix()
+            if key != ".":
+                if entries.get(key) in {"file", "symlink"}:
+                    raise GuideError(message)
+                directories.add(key)
+
+    symlinks = set(symlink_members)
+    directory_edges: dict[str, set[str]] = defaultdict(set)
+    for name in directories:
+        directory_edges[posixpath.dirname(name)].add(name)
+    for name, member in symlink_members.items():
+        linkname = member.linkname
+        if not linkname or "\x00" in linkname or PurePosixPath(linkname).is_absolute():
+            raise GuideError(message)
+        target_is_directory = linkname.endswith(("/", "/.")) or linkname == "."
+        stack = name.split("/")[:-1]
+        parts = PurePosixPath(linkname).parts
+        for index, part in enumerate(parts):
+            if part == ".":
+                continue
+            if part == "..":
+                if not stack:
+                    raise GuideError(message)
+                stack.pop()
+                continue
+            stack.append(part)
+            candidate = "/".join(stack)
+            if candidate in symlinks:
+                raise GuideError(message)
+            is_final = index == len(parts) - 1
+            if entries.get(candidate) == "file":
+                if not is_final or target_is_directory:
+                    raise GuideError(message)
+                continue
+            if candidate not in directories:
+                raise GuideError(message)
+        resolved = "/".join(stack)
+        if not resolved or resolved in symlinks:
+            raise GuideError(message)
+        if entries.get(resolved) == "file":
+            if target_is_directory:
+                raise GuideError(message)
+        elif resolved in directories:
+            directory_edges[posixpath.dirname(name)].add(resolved)
+        else:
+            raise GuideError(message)
+
+    nodes = {"", *directories}
+    indegree = dict.fromkeys(nodes, 0)
+    for children in directory_edges.values():
+        for child in children:
+            indegree[child] += 1
+    queue = [node for node, degree in indegree.items() if degree == 0]
+    visited = 0
+    while queue:
+        node = queue.pop()
+        visited += 1
+        for child in directory_edges.get(node, ()):
+            indegree[child] -= 1
+            if indegree[child] == 0:
+                queue.append(child)
+    if visited != len(nodes):
+        raise GuideError(message)
+
+
 async def source_checkout(root: Path, commit: str) -> Path:
     """Return a read-only extracted checkout of `commit`, built once per source and commit."""
     key = hashlib.sha256(f"{root.resolve()}@{commit}".encode()).hexdigest()[:32]
@@ -203,11 +296,8 @@ async def source_checkout(root: Path, commit: str) -> Path:
             checkout = staging / "source"
             checkout.mkdir()
             with tarfile.open(archive) as source:
-                if any(
-                    member.issym() or member.islnk() or member.name.startswith("/") or ".." in Path(member.name).parts
-                    for member in source.getmembers()
-                ):
-                    raise GuideError("Source archives containing links or escaping paths are not supported.")
+                members = source.getmembers()
+                _validate_source_archive(members)
                 source.extractall(checkout, filter="data")
             archive.unlink()
             shutil.rmtree(target, ignore_errors=True)

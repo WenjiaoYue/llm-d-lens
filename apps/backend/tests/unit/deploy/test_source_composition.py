@@ -1,5 +1,7 @@
 import asyncio
 import json
+import re
+import tarfile
 from copy import deepcopy
 from types import SimpleNamespace
 
@@ -530,6 +532,180 @@ def test_source_checkout_is_extracted_once_per_commit(source_tree, monkeypatch):
 
     asyncio.run(run())
     assert sum(argv[:2] == ["git", "-C"] for argv in archives) == 1
+
+
+SOURCE_ARCHIVE_ERROR = "Source archive contains escaping paths or unsupported links."
+
+
+def _symlink_source_repo(root, links, *, directories=()):
+    root.mkdir(parents=True)
+    shell.run_sync(["git", "-C", str(root), "init", "-q"])
+    (root / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+    for directory in directories:
+        path = root / directory
+        path.mkdir(parents=True, exist_ok=True)
+        (path / "README.md").write_text(f"# {directory}\n", encoding="utf-8")
+    for link, target in links.items():
+        link_path = root / link
+        link_path.parent.mkdir(parents=True, exist_ok=True)
+        link_path.symlink_to(target)
+    shell.run_sync(["git", "-C", str(root), "add", "."])
+    result = shell.run_sync(
+        [
+            "git",
+            "-C",
+            str(root),
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            "symlinks",
+        ]
+    )
+    assert result.ok
+    return shell.run_sync(["git", "-C", str(root), "rev-parse", "HEAD"]).stdout.strip()
+
+
+def test_source_checkout_keeps_internal_symlinks(tmp_path, monkeypatch):
+    monkeypatch.setenv("LENS_SCRATCH_DIR", str(tmp_path / "scratch"))
+    monkeypatch.setenv("LENS_CACHE_DIR", str(tmp_path / "cache"))
+    repo = tmp_path / "source"
+    head = _symlink_source_repo(
+        repo,
+        {
+            "CLAUDE.md": "AGENTS.md",
+            ".github/copilot-instructions.md": "../AGENTS.md",
+            "docs": "guides",
+        },
+        directories=("guides",),
+    )
+
+    checkout = asyncio.run(composition.source_checkout(repo, head))
+
+    assert (checkout / "CLAUDE.md").is_symlink()
+    assert (checkout / "CLAUDE.md").read_text(encoding="utf-8") == "# Agents\n"
+    assert (checkout / ".github/copilot-instructions.md").is_symlink()
+    assert (checkout / ".github/copilot-instructions.md").read_text(encoding="utf-8") == "# Agents\n"
+    assert (checkout / "CLAUDE.md").resolve() == (checkout / "AGENTS.md").resolve()
+    assert (checkout / "docs").is_symlink()
+    assert (checkout / "docs/README.md").read_text(encoding="utf-8") == "# guides\n"
+
+
+@pytest.mark.parametrize(
+    ("name", "links"),
+    [
+        ("escaping", {"escape.md": "../outside.md"}),
+        ("absolute", {"absolute.md": "/etc/passwd"}),
+        ("dangling", {"dangling.md": "missing.md"}),
+        ("chain", {"a.md": "b.md", "b.md": "AGENTS.md"}),
+        ("loop", {"a.md": "b.md", "b.md": "a.md"}),
+        ("directory-cycle", {"a/loop": "."}),
+        ("mutual-directory-cycle", {"a/to_b": "../b", "b/to_a": "../a"}),
+    ],
+)
+def test_source_checkout_rejects_unsafe_symlinks(tmp_path, monkeypatch, name, links):
+    monkeypatch.setenv("LENS_SCRATCH_DIR", str(tmp_path / "scratch"))
+    monkeypatch.setenv("LENS_CACHE_DIR", str(tmp_path / "cache"))
+    repo = tmp_path / name
+    head = _symlink_source_repo(repo, links)
+
+    with pytest.raises(composition.GuideError, match=re.escape(SOURCE_ARCHIVE_ERROR)):
+        asyncio.run(composition.source_checkout(repo, head))
+
+
+def _tar_member(name, kind=tarfile.REGTYPE, linkname=""):
+    member = tarfile.TarInfo(name)
+    member.type = kind
+    member.linkname = linkname
+    return member
+
+
+@pytest.mark.parametrize(
+    "members",
+    [
+        pytest.param([_tar_member("hardlink", tarfile.LNKTYPE, "AGENTS.md")], id="hardlink"),
+        pytest.param([_tar_member("pipe", tarfile.FIFOTYPE)], id="fifo"),
+        pytest.param([_tar_member("/etc/passwd")], id="absolute"),
+        pytest.param([_tar_member("../escape")], id="parent-escape"),
+        pytest.param(
+            [
+                _tar_member("real", tarfile.DIRTYPE),
+                _tar_member("link", tarfile.SYMTYPE, "real"),
+                _tar_member("link/child"),
+            ],
+            id="under-symlink",
+        ),
+        pytest.param([_tar_member("a"), _tar_member("a")], id="duplicate"),
+        pytest.param(
+            [_tar_member("a/", tarfile.DIRTYPE), _tar_member("a")],
+            id="duplicate-dir-file",
+        ),
+        pytest.param([_tar_member("a//b"), _tar_member("a/b")], id="duplicate-normalized"),
+        pytest.param([_tar_member("a"), _tar_member("a/b")], id="file-parent-conflict"),
+        pytest.param(
+            [
+                _tar_member("a", tarfile.DIRTYPE),
+                _tar_member("a/loop", tarfile.SYMTYPE, "."),
+            ],
+            id="directory-cycle",
+        ),
+        pytest.param(
+            [
+                _tar_member("a", tarfile.DIRTYPE),
+                _tar_member("b", tarfile.DIRTYPE),
+                _tar_member("a/to_b", tarfile.SYMTYPE, "../b"),
+                _tar_member("b/to_a", tarfile.SYMTYPE, "../a"),
+            ],
+            id="mutual-directory-cycle",
+        ),
+        pytest.param(
+            [
+                _tar_member("sub", tarfile.DIRTYPE),
+                _tar_member("f"),
+                _tar_member("d", tarfile.SYMTYPE, "sub"),
+                _tar_member("x", tarfile.SYMTYPE, "d/../f"),
+            ],
+            id="traverses-symlink-component",
+        ),
+        pytest.param(
+            [
+                _tar_member("p", tarfile.DIRTYPE),
+                _tar_member("p/q", tarfile.DIRTYPE),
+                _tar_member("p/r", tarfile.DIRTYPE),
+                _tar_member("p/z"),
+                _tar_member("p/q/a", tarfile.SYMTYPE, "../r"),
+                _tar_member("x", tarfile.SYMTYPE, "p/q/a/../../z"),
+            ],
+            id="traverses-symlink-before-parent",
+        ),
+        pytest.param(
+            [
+                _tar_member("AGENTS.md"),
+                _tar_member("link", tarfile.SYMTYPE, "AGENTS.md/"),
+            ],
+            id="trailing-slash-file",
+        ),
+    ],
+)
+def test_validate_source_archive_rejects_unsafe_members(members):
+    with pytest.raises(composition.GuideError, match=re.escape(SOURCE_ARCHIVE_ERROR)):
+        composition._validate_source_archive(members)
+
+
+def test_validate_source_archive_accepts_safe_symlinks():
+    composition._validate_source_archive(
+        [
+            _tar_member("AGENTS.md"),
+            _tar_member("guides", tarfile.DIRTYPE),
+            _tar_member("guides/README.md"),
+            _tar_member("CLAUDE.md", tarfile.SYMTYPE, "AGENTS.md"),
+            _tar_member("docs", tarfile.SYMTYPE, "guides"),
+            _tar_member(".github/copilot-instructions.md", tarfile.SYMTYPE, "../AGENTS.md"),
+            _tar_member("root-instructions.md", tarfile.SYMTYPE, ".github/../AGENTS.md"),
+        ]
+    )
 
 
 def test_python_composition_round_trip_and_stale_edits(source_tree, monkeypatch):
