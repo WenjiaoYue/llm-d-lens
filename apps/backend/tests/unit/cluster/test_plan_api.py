@@ -33,6 +33,8 @@ from llm_d_lens.storage.store import default_store
 
 cluster_router = importlib.import_module("llm_d_lens.cluster.router")
 
+_real_cluster_is_ready = service.cluster_is_ready
+
 CLUSTER_ID = "01234567"
 
 
@@ -2758,6 +2760,39 @@ def test_list_clusters_exposes_kubeconfig_namespace():
     by_id = {item["id"]: item for item in response.json()["items"]}
     assert by_id[c_ns.id]["kubeconfigNamespace"] == "lens-edit"
     assert by_id[c_no_ns.id]["kubeconfigNamespace"] is None
+
+
+def test_list_clusters_reports_unloadable_kubeconfig_cluster_as_not_ready(monkeypatch):
+    from kubernetes.aio.config.config_exception import ConfigException
+
+    monkeypatch.setattr(service, "cluster_is_ready", _real_cluster_is_ready)
+    malformed = registry.create_cluster(
+        "list-malformed",
+        "",
+        "apiVersion: v1\nkind: Config\nclusters: []\ncontexts: []\nusers: []\n",
+        draft=False,
+    )
+    healthy = registry.create_cluster(
+        "list-healthy",
+        "",
+        _kubeconfig_with_namespace("lens-edit"),
+        draft=False,
+    )
+
+    async def fake_kubectl(args, *, cluster_id=None, **_kwargs):
+        if cluster_id == malformed.id:
+            raise ConfigException("Kubernetes configuration or authentication failed")
+        return CommandResult(tuple(args), 0, "ok\n", "")
+
+    monkeypatch.setattr(service, "run_kubectl", fake_kubectl)
+
+    with TestClient(app) as client:
+        response = client.get("/api/cluster/clusters")
+
+    assert response.status_code == 200, response.text
+    by_id = {item["id"]: item for item in response.json()["items"]}
+    assert by_id[malformed.id]["ready"] is False
+    assert by_id[healthy.id]["ready"] is True
 
 
 def test_put_plan_defaults_storage_to_lens_storage_cluster_id_without_auto_aligning(monkeypatch):
