@@ -1344,7 +1344,11 @@ case "${SCENARIO:-}" in
       *"/apis/inference.networking.k8s.io/v1"*)
         printf '{"resources":[{"name":"inferencepools"}]}' ;;
       *"/apis/llm-d.ai/v1alpha2"*)
-        printf '{"resources":[{"name":"other"}]}' ;;
+        if [[ "${DISCOVERY_ALL_SERVED:-0}" == "1" ]]; then
+          printf '{"resources":[{"name":"inferencemodelrewrites"}]}'
+        else
+          printf '{"resources":[{"name":"other"}]}'
+        fi ;;
       *"get --raw"*) printf '{"resources":[]}' ;;
     esac ;;
   matcher_template)
@@ -1440,6 +1444,48 @@ case "${SCENARIO:-}" in
         printf 'v0.7.0' ;;
       *"get deployment ai-gateway-controller"*readyReplicas*) printf '1' ;;
       *"get deployment ai-gateway-controller"*spec.replicas*) printf '1' ;;
+    esac ;;
+  lws)
+    case "$cmd" in
+      *"get deployments --all-namespaces"*)
+        if [[ "${LWS_CLUSTER_FORBIDDEN:-0}" == "1" ]]; then
+          echo "Error from server (Forbidden): forbidden" >&2; exit 1
+        fi
+        if [[ "${LWS_CLUSTER_ITEMS+x}" == "x" ]]; then printf '%s' "$LWS_CLUSTER_ITEMS"
+        else printf 'lens-system-abc12345\x1flws-controller-manager\n'; fi ;;
+      *"get deployments -n "*)
+        if [[ "${LWS_NAMESPACED_FORBIDDEN:-0}" == "1" ]]; then
+          echo "Error from server (Forbidden): forbidden" >&2; exit 1
+        fi
+        printf '%s' "${LWS_NAMESPACED_ITEMS:-}" ;;
+      *"get deployment lws-controller-manager"*"containers[0].image"*)
+        printf '%s' "${LWS_IMAGE:-}" ;;
+      *"get deployment lws-controller-manager"*"metadata.labels.app"*)
+        if [[ "${LWS_LABEL_BY_NAMESPACE:-0}" == "1" ]]; then
+          case "$cmd" in
+            *"-n lws-system"*) printf '%s' "${LWS_LABEL_LWS_SYSTEM:-}" ;;
+            *"-n aaa"*) printf '%s' "${LWS_LABEL_EXTERNAL:-}" ;;
+            *) printf '%s' "${LWS_LABEL:-}" ;;
+          esac
+        else
+          printf '%s' "${LWS_LABEL:-}"
+        fi ;;
+      *"get deployment lws-controller-manager"*readyReplicas*)
+        printf '%s' "${LWS_READY:-1}" ;;
+      *"get deployment lws-controller-manager"*spec.replicas*)
+        printf '1' ;;
+      *"get pods -n lens-system-abc12345"*)
+        printf '' ;;
+      *"get services --all-namespaces"*|*"get services -n "*)
+        printf '%s' "${LWS_SERVICES:-}" ;;
+      *"get endpoints --all-namespaces"*|*"get endpoints -n "*)
+        printf '%s' "${LWS_ENDPOINTS:-}" ;;
+      *"get --raw /apis"*)
+        if [[ "${LWS_APIS+x}" == "x" ]]; then
+          printf '%s' "$LWS_APIS"
+        else
+          printf '{"groups":[{"name":"leaderworkerset.x-k8s.io"}]}'
+        fi ;;
     esac ;;
 esac
 """
@@ -5720,9 +5766,11 @@ def test_bash_versioned_crd_detection_matches_python_states_metadata_and_keys(tm
     assert "never downgrades" in (mixed["detail"] or "")
 
     unverified = _bash_detect_record(tmp_path, spec, "crd_bundles", {"GIE_ANNOTATION": "0"})
-    assert unverified["state"] == detection.COMPONENT_STATE_SKIPPED
+    assert unverified["state"] == detection.COMPONENT_STATE_OUTDATED
     assert _INFERENCEPOOLS_CRD in (unverified["detail"] or "")
     assert "inference.networking.k8s.io/bundle-version" in (unverified["detail"] or "")
+    assert "version could not be verified" in (unverified["detail"] or "")
+    assert "will apply the pinned" in (unverified["detail"] or "")
     unverified_meta = _parse_bash_meta(unverified["meta"])
     assert unverified_meta["versionVerified"] == "false"
 
@@ -6245,3 +6293,1238 @@ async def test_pruned_admin_patched_keys_are_explicitly_deleted_even_when_not_la
     assert runner.data["component.gateway-envoy-ai-gateway.key"] == "gateway:envoy-ai-gateway"
     assert runner.data["op.gateway.crds.state"] == "done"
     assert runner.data["clusterId"] == "abc12345"
+
+
+def _lws_plan(lws_version="v1.1.0"):
+    return _plan(
+        stack={
+            "lwsEnabled": True,
+            "lwsVersion": lws_version,
+            "ippVersion": "0.3.0",
+            "crdsEnabled": True,
+        }
+    )
+
+
+def _lws_spec(plan=None, *, version_signal="lws"):
+    plan = plan or _lws_plan()
+    spec = next(spec for spec in detection.component_specs(plan) if spec.key == "lws")
+    if version_signal is None:
+        return detection.DetectionSpec(
+            key=spec.key,
+            title=spec.title,
+            namespace=spec.namespace,
+            kind=spec.kind,
+            required_version=spec.required_version,
+            selector=spec.selector,
+            name_contains=spec.name_contains,
+            release_names=spec.release_names,
+            api_group=spec.api_group,
+            service_name_contains=spec.service_name_contains,
+            upgradeable_namespace=spec.upgradeable_namespace,
+        )
+    return spec
+
+
+def _lws_deployment(
+    namespace,
+    *,
+    name="lws-controller-manager",
+    version_label=None,
+    image=None,
+    ready=1,
+    desired=1,
+):
+    labels = {"app.kubernetes.io/name": "lws"}
+    if version_label is not None:
+        labels["app.kubernetes.io/version"] = version_label
+    containers = [{"image": image}] if image else []
+    return {
+        "metadata": {"name": name, "namespace": namespace, "generation": 1, "labels": labels},
+        "spec": {"replicas": desired, "template": {"spec": {"containers": containers}}},
+        "status": {"readyReplicas": ready, "observedGeneration": 1},
+    }
+
+
+class _LwsRunner(FakeRunner):
+    def __init__(
+        self,
+        objects=None,
+        *,
+        forbidden=(),
+        cluster_wide_forbidden=(),
+        helm=None,
+        groups=("leaderworkerset.x-k8s.io",),
+    ):
+        super().__init__(objects, forbidden=forbidden, helm=helm)
+        self.cluster_wide_forbidden = set(cluster_wide_forbidden)
+        self.groups = tuple(groups)
+
+    async def run(self, argv, *, timeout=30, input=None):  # noqa: A002
+        argv = list(argv)
+        if argv[:3] == ["kubectl", "get", "--raw"]:
+            self.calls.append(argv)
+            path = argv[3] if len(argv) > 3 else ""
+            payload = {"groups": [{"name": group} for group in self.groups]} if path == "/apis" else {"resources": []}
+            return CommandResult(tuple(argv), 0, json.dumps(payload), "")
+        resource = argv[2] if len(argv) > 2 else ""
+        if resource in self.cluster_wide_forbidden and "--all-namespaces" in argv:
+            self.calls.append(argv)
+            return CommandResult(tuple(argv), 1, "", "Error from server (Forbidden): forbidden")
+        return await super().run(argv, timeout=timeout, input=input)
+
+
+def _detect_lws(spec, items, *, helm=None, forbidden=(), cluster_wide_forbidden=()):
+    runner = _LwsRunner(
+        _empty_objects(deployments={"items": list(items)}),
+        forbidden=forbidden,
+        cluster_wide_forbidden=cluster_wide_forbidden,
+        helm=list(helm or ()),
+    )
+    return asyncio_run(detection.detect_component(detection._Inventory(runner=runner), spec))
+
+
+def test_crd_metadata_unverified_and_versioned_component_requirements():
+    assert detection.crd_metadata_unverified({"versionVerified": False}) is True
+    assert detection.crd_metadata_unverified({"crdVersions": {}}) is True
+    assert detection.crd_metadata_unverified({"versionVerified": True}) is False
+    assert detection.crd_metadata_unverified({"other": 1}) is False
+    assert detection.crd_metadata_unverified(None) is False
+
+    plan = _lws_plan("v1.1.0")
+    requirements = detection.versioned_component_requirements(plan)
+    assert set(requirements) == set(detection.versioned_component_keys())
+    assert detection.versioned_component_keys() == ("gateway.crds", "stack.crds", "lws.crds", "lws")
+
+    gateway = requirements["gateway.crds"]
+    assert gateway.kind == "crds"
+    assert gateway.version_signal is None
+    assert gateway.required_crd_versions
+    assert all(version for version in gateway.required_crd_versions.values())
+    assert gateway.spec is not None and gateway.spec.key == "gateway.crds"
+
+    lws_crds = requirements["lws.crds"]
+    assert lws_crds.kind == "crds"
+    assert lws_crds.required_version == "v1.1.0"
+    assert lws_crds.version_signal is None
+    assert set(lws_crds.required_crd_versions) == {
+        "leaderworkersets.leaderworkerset.x-k8s.io",
+        "disaggregatedsets.disaggregatedset.x-k8s.io",
+        "disaggregatedsetrolescalers.disaggregatedset.x-k8s.io",
+    }
+    assert set(lws_crds.required_crd_versions.values()) == {"v1.1.0"}
+    assert lws_crds.crd_bundles[0][0] == "lws"
+    assert set(lws_crds.crd_bundles[0][1]) == set(lws_crds.required_crd_versions)
+
+    lws = requirements["lws"]
+    assert lws.kind == "deployment"
+    assert lws.version_signal == "lws"
+    assert lws.upgradeable_namespace is True
+    assert lws.required_version == "v1.1.0"
+    assert lws.required_crd_versions == {}
+
+
+def test_component_version_proof_current_for_crds_and_lws_controller():
+    plan = _lws_plan("v1.1.0")
+    requirements = detection.versioned_component_requirements(plan)
+    lws_spec = next(spec for spec in detection.component_specs(plan) if spec.key == "lws")
+    lws_crds_spec = next(spec for spec in detection.component_specs(plan) if spec.key == "lws.crds")
+    pinned = detection._spec_required_crd_versions(lws_crds_spec)
+    crd_entry = {
+        "key": "lws.crds",
+        "state": "skipped-existing",
+        "metadata": {
+            "versionVerified": True,
+            "versionSource": "lens-apply",
+            "crdVersions": dict(pinned),
+            "requiredCrdVersions": dict(pinned),
+        },
+    }
+    for state in ("skipped-existing", "running", "installed"):
+        assert detection.component_version_proof_current(requirements["lws.crds"], {**crd_entry, "state": state})
+    assert detection.component_version_proof_current(plan, crd_entry)
+    for state in ("unknown", "absent", "outdated", "version-mismatch", "unhealthy", "version-unknown"):
+        assert not detection.component_version_proof_current(requirements["lws.crds"], {**crd_entry, "state": state})
+    assert not detection.component_version_proof_current(
+        requirements["lws.crds"], {**crd_entry, "metadata": {**crd_entry["metadata"], "versionVerified": False}}
+    )
+    assert not detection.component_version_proof_current(
+        requirements["lws.crds"],
+        {**crd_entry, "metadata": {"versionSource": "lens-apply"}},
+    )
+    assert not detection.component_version_proof_current(
+        requirements["lws.crds"],
+        {
+            **crd_entry,
+            "metadata": {
+                **crd_entry["metadata"],
+                "requiredCrdVersions": dict.fromkeys(pinned, "v1.0.0"),
+            },
+        },
+    )
+    assert not detection.component_version_proof_current(
+        requirements["lws.crds"],
+        {
+            **crd_entry,
+            "metadata": {
+                **crd_entry["metadata"],
+                "crdVersions": dict.fromkeys(pinned, "v1.0.0"),
+            },
+        },
+    )
+    assert not detection.component_version_proof_current(
+        requirements["lws.crds"], {**crd_entry, "metadata": {"versionSource": "lens-apply"}}
+    )
+
+    controller_entry = {
+        "key": "lws",
+        "state": "skipped-existing",
+        "version": "v1.1.0",
+        "requiredVersion": "v1.1.0",
+        "metadata": {"versionVerified": True, "versionSource": "lws-deployment-label"},
+    }
+    for state in ("skipped-existing", "running", "installed"):
+        assert detection.component_version_proof_current(requirements["lws"], {**controller_entry, "state": state})
+    assert detection.component_version_proof_current(plan, controller_entry)
+    assert detection.component_version_proof_current(lws_spec, controller_entry)
+    other_spec = next(spec for spec in detection.component_specs(plan) if spec.key == "gateway.crds")
+    assert detection.component_version_proof_current(other_spec, controller_entry) is False
+    for state in ("unknown", "absent", "outdated", "version-mismatch", "unhealthy", "version-unknown"):
+        assert not detection.component_version_proof_current(requirements["lws"], {**controller_entry, "state": state})
+    assert not detection.component_version_proof_current(
+        requirements["lws"],
+        {**controller_entry, "metadata": {"versionVerified": False, "versionSource": "lws-deployment-label"}},
+    )
+    assert not detection.component_version_proof_current(
+        requirements["lws"], {**controller_entry, "metadata": {"versionSource": "lws-deployment-label"}}
+    )
+    assert not detection.component_version_proof_current(requirements["lws"], {**controller_entry, "version": "v1.0.0"})
+    assert not detection.component_version_proof_current(
+        requirements["lws"], {**controller_entry, "requiredVersion": "v1.0.0"}
+    )
+    assert detection.component_version_proof_current(plan, controller_entry, key="lws") is True
+
+    # ComponentDetection objects work as state info.
+    verified_detection = detection.ComponentDetection(
+        key="lws",
+        title="LeaderWorkerSet",
+        state=detection.COMPONENT_STATE_SKIPPED,
+        namespace=lws_spec.namespace,
+        version="v1.1.0",
+        required_version="v1.1.0",
+        metadata={"versionVerified": True, "versionSource": "lws-helm-release"},
+    )
+    assert detection.component_version_proof_current(plan, verified_detection)
+    assert not detection.component_version_proof_current(
+        plan,
+        detection.ComponentDetection(
+            key="lws",
+            title="LeaderWorkerSet",
+            state=detection.COMPONENT_STATE_SKIPPED,
+            namespace=lws_spec.namespace,
+            version="v1.1.0",
+            required_version="v1.1.0",
+            metadata={"versionVerified": False, "versionSource": "lws-helm-release"},
+        ),
+    )
+
+
+def test_restricted_crd_reads_return_unverified_skipped_metadata():
+    class Runner:
+        async def run(self, argv, *, timeout=30, input=None):  # noqa: A002
+            argv = list(argv)
+            if argv[:3] == ["kubectl", "get", "--raw"]:
+                path = argv[3] if len(argv) > 3 else ""
+                resources = []
+                if "gateway.networking.k8s.io/v1" in path:
+                    resources = [{"name": "gateways"}, {"name": "httproutes"}]
+                elif "inference.networking.k8s.io/v1" in path:
+                    resources = [{"name": "inferencepools"}]
+                elif "llm-d.ai/v1alpha2" in path:
+                    resources = [{"name": "inferencemodelrewrites"}]
+                elif "leaderworkerset.x-k8s.io/v1" in path:
+                    resources = [{"name": "leaderworkersets"}]
+                elif "disaggregatedset.x-k8s.io/v1" in path:
+                    resources = [{"name": "disaggregatedsets"}]
+                elif path == "/apis":
+                    return CommandResult(
+                        tuple(argv),
+                        0,
+                        json.dumps({"groups": [{"name": "leaderworkerset.x-k8s.io"}]}),
+                        "",
+                    )
+                return CommandResult(tuple(argv), 0, json.dumps({"resources": resources}), "")
+            return CommandResult(tuple(argv), 1, "", "Error from server (Forbidden): forbidden")
+
+    plan = _lws_plan("v1.1.0")
+    requirements = detection.versioned_component_requirements(plan)
+    results = asyncio_run(detection.detect_components(Runner(), plan))
+
+    for key in ("gateway.crds", "stack.crds", "lws.crds"):
+        result = results[key]
+        assert result.state == detection.COMPONENT_STATE_SKIPPED
+        assert result.action() == "skip"
+        assert result.is_error is False
+        assert result.metadata["versionVerified"] is False
+        assert result.metadata["versionSource"] == "api-discovery"
+        assert result.metadata["crdVersions"] == {}
+        assert result.metadata["requiredCrdVersions"] == requirements[key].required_crd_versions
+        assert "missing" not in (result.detail or "").lower()
+
+
+def test_lws_controller_version_signal_precedence_and_states():
+    plan = _lws_plan("v1.1.0")
+    spec = _lws_spec(plan)
+    namespace = plan.lens_namespace
+    helm_release = [
+        {
+            "name": "lws",
+            "namespace": namespace,
+            "chart": "lws-0.8.0",
+            "app_version": "v1.1.0",
+        }
+    ]
+
+    labelled = _detect_lws(
+        spec,
+        [
+            _lws_deployment(
+                namespace,
+                version_label="v1.1.0",
+                image="registry.example/lws:v0.9.0",
+            )
+        ],
+        helm=[{"name": "lws", "namespace": namespace, "chart": "lws-0.8.0", "app_version": "v0.8.0"}],
+    )
+    assert labelled.state == detection.COMPONENT_STATE_SKIPPED
+    assert labelled.version == "v1.1.0"
+    assert labelled.metadata == {"versionVerified": True, "versionSource": "lws-deployment-label"}
+
+    from_helm = _detect_lws(
+        spec,
+        [_lws_deployment(namespace, image="registry.example/lws:v0.9.0")],
+        helm=helm_release,
+    )
+    assert from_helm.state == detection.COMPONENT_STATE_SKIPPED
+    assert from_helm.version == "v1.1.0"
+    assert from_helm.metadata == {"versionVerified": True, "versionSource": "lws-helm-release"}
+
+    from_image = _detect_lws(
+        spec,
+        [_lws_deployment(namespace, image="registry.example/lws:v1.1.0")],
+        helm=[],
+    )
+    assert from_image.state == detection.COMPONENT_STATE_SKIPPED
+    assert from_image.version == "v1.1.0"
+    assert from_image.metadata == {"versionVerified": True, "versionSource": "lws-image-tag"}
+
+    older = _detect_lws(spec, [_lws_deployment(namespace, version_label="v1.0.0")])
+    assert older.state == detection.COMPONENT_STATE_OUTDATED
+    assert older.action() == "upgrade"
+    assert older.version == "v1.0.0"
+    assert older.metadata == {"versionVerified": False, "versionSource": "lws-deployment-label"}
+
+    newer = _detect_lws(spec, [_lws_deployment(namespace, version_label="v1.2.0")])
+    assert newer.state == detection.COMPONENT_STATE_VERSION_MISMATCH
+    assert newer.is_error is True
+    assert newer.metadata["versionVerified"] is False
+
+    unparseable = _detect_lws(spec, [_lws_deployment(namespace, version_label="latest")])
+    assert unparseable.state == detection.COMPONENT_STATE_VERSION_MISMATCH
+    assert unparseable.metadata["versionVerified"] is False
+
+    no_signal = _detect_lws(spec, [_lws_deployment(namespace)], helm=[])
+    assert no_signal.state == detection.COMPONENT_STATE_SKIPPED
+    assert no_signal.action() == "skip"
+    assert no_signal.is_error is False
+    assert no_signal.metadata["versionVerified"] is False
+    assert "versionSource" not in no_signal.metadata
+
+
+def test_lws_controller_namespace_fallback_and_external_namespace_rules():
+    plan = _lws_plan("v1.1.0")
+    spec = _lws_spec(plan)
+    namespace = plan.lens_namespace
+    readable_empty = _detect_lws(spec, [])
+    assert readable_empty.state == detection.COMPONENT_STATE_ABSENT
+
+    namespaced_match = _detect_lws(
+        spec,
+        [_lws_deployment(namespace, version_label="v1.1.0")],
+        cluster_wide_forbidden=("deployments",),
+    )
+    assert namespaced_match.state == detection.COMPONENT_STATE_SKIPPED
+    assert namespaced_match.version == "v1.1.0"
+    assert namespaced_match.metadata["versionVerified"] is True
+    assert namespaced_match.metadata["versionSource"] == "lws-deployment-label"
+
+    fallback_empty = _detect_lws(
+        spec,
+        [],
+        cluster_wide_forbidden=("deployments",),
+    )
+    assert fallback_empty.state == detection.COMPONENT_STATE_UNKNOWN
+    assert fallback_empty.is_error is False
+    assert fallback_empty.metadata == {"versionVerified": False}
+    assert fallback_empty.detail == detection.CLUSTER_WIDE_UNKNOWN_DETAIL
+
+    fallback_unavailable = _detect_lws(
+        spec,
+        [],
+        forbidden=("deployments",),
+    )
+    assert fallback_unavailable.state == detection.COMPONENT_STATE_UNKNOWN
+    assert fallback_unavailable.metadata == {"versionVerified": False}
+    assert fallback_unavailable.detail == detection.CLUSTER_WIDE_UNKNOWN_DETAIL
+
+    # A namespaced fallback only processes a match in the plan namespace; an
+    # external object cannot be mistaken for the owned copy.
+    external_filtered = _detect_lws(
+        spec,
+        [_lws_deployment("other-ns", version_label="v1.1.0")],
+        cluster_wide_forbidden=("deployments",),
+    )
+    assert external_filtered.state == detection.COMPONENT_STATE_UNKNOWN
+    assert external_filtered.metadata == {"versionVerified": False}
+
+    external_older = _detect_lws(spec, [_lws_deployment("other-ns", version_label="v1.0.0")])
+    assert external_older.state == detection.COMPONENT_STATE_VERSION_MISMATCH
+    assert external_older.is_error is True
+    assert external_older.namespace == "other-ns"
+    assert "other-ns" in (external_older.detail or "")
+
+    external_equal = _detect_lws(spec, [_lws_deployment("other-ns", version_label="v1.1.0")])
+    assert external_equal.state == detection.COMPONENT_STATE_SKIPPED
+    assert external_equal.metadata == {
+        "versionVerified": True,
+        "versionSource": "lws-deployment-label",
+    }
+
+    external_upper = _detect_lws(spec, [_lws_deployment("other-ns", version_label="V1.1.0")])
+    assert external_upper.state == detection.COMPONENT_STATE_SKIPPED
+    assert external_upper.metadata == {
+        "versionVerified": True,
+        "versionSource": "lws-deployment-label",
+    }
+
+
+def test_lws_controller_in_lws_system_is_lens_owned_and_upgraded_in_place():
+    plan = _lws_plan("v1.1.0")
+    spec = _lws_spec(plan)
+    assert detection.lws_owned_namespaces(plan) == (plan.lens_namespace, "lws-system")
+    assert spec.namespace == plan.lens_namespace
+    assert spec.owned_namespaces == ("lws-system",)
+    assert detection.versioned_component_requirements(plan)["lws"].owned_namespaces == ("lws-system",)
+
+    matching = _detect_lws(spec, [_lws_deployment("lws-system", version_label="v1.1.0")])
+    assert matching.state == detection.COMPONENT_STATE_SKIPPED
+    assert matching.action() == "skip"
+    assert matching.namespace == "lws-system"
+    assert matching.version == "v1.1.0"
+    assert matching.required_version == "v1.1.0"
+    assert matching.metadata == {"versionVerified": True, "versionSource": "lws-deployment-label"}
+    assert detection.component_version_proof_current(plan, matching) is True
+
+    outdated = _detect_lws(spec, [_lws_deployment("lws-system", version_label="v1.0.0")])
+    assert outdated.state == detection.COMPONENT_STATE_OUTDATED
+    assert outdated.action() == "upgrade"
+    assert outdated.namespace == "lws-system"
+    assert outdated.version == "v1.0.0"
+    assert "will upgrade it" in (outdated.detail or "")
+    assert outdated.metadata == {"versionVerified": False, "versionSource": "lws-deployment-label"}
+
+    newer = _detect_lws(spec, [_lws_deployment("lws-system", version_label="v1.2.0")])
+    assert newer.state == detection.COMPONENT_STATE_VERSION_MISMATCH
+    assert newer.is_error is True
+    assert newer.metadata["versionVerified"] is False
+
+    unparseable = _detect_lws(spec, [_lws_deployment("lws-system", version_label="latest")])
+    assert unparseable.state == detection.COMPONENT_STATE_VERSION_MISMATCH
+    assert unparseable.metadata["versionVerified"] is False
+
+    unhealthy = _detect_lws(spec, [_lws_deployment("lws-system", version_label="v1.1.0", ready=0, desired=1)])
+    assert unhealthy.state == detection.COMPONENT_STATE_UNHEALTHY
+    assert unhealthy.namespace == "lws-system"
+    assert unhealthy.metadata == {"versionVerified": False, "versionSource": "lws-deployment-label"}
+
+    restricted = _detect_lws(
+        spec,
+        [_lws_deployment("lws-system", version_label="v1.1.0")],
+        cluster_wide_forbidden=("deployments",),
+    )
+    assert restricted.state == detection.COMPONENT_STATE_UNKNOWN
+    assert restricted.metadata == {"versionVerified": False}
+    assert restricted.detail == detection.CLUSTER_WIDE_UNKNOWN_DETAIL
+
+    empty = _detect_lws(spec, [])
+    assert empty.state == detection.COMPONENT_STATE_ABSENT
+    assert empty.namespace == plan.lens_namespace
+
+
+def test_lws_controller_duplicate_in_owned_namespaces_fails_closed():
+    plan = _lws_plan("v1.1.0")
+    spec = _lws_spec(plan)
+    runner = _LwsRunner(
+        _empty_objects(
+            deployments={
+                "items": [
+                    _lws_deployment(plan.lens_namespace, version_label="v1.1.0"),
+                    _lws_deployment("lws-system", version_label="v1.1.0"),
+                ]
+            }
+        )
+    )
+    result = asyncio_run(detection.detect_component(detection._Inventory(runner=runner), spec))
+    assert result.state == detection.COMPONENT_STATE_UNHEALTHY
+    assert result.is_error is True
+    assert result.namespace == plan.lens_namespace
+    assert result.metadata == {"versionVerified": False}
+    detail = result.detail or ""
+    assert "multiple Lens-owned namespaces" in detail
+    assert plan.lens_namespace in detail
+    assert "lws-system" in detail
+    assert not any(call[:3] == ["kubectl", "get", "deployment"] for call in runner.calls)
+
+
+def test_lws_system_version_proof_round_trips_authoritative_and_marker_records():
+    plan = _lws_plan("v1.1.0")
+    spec = _lws_spec(plan)
+    verified = detection.ComponentDetection(
+        key="lws",
+        title=spec.title,
+        state=detection.COMPONENT_STATE_SKIPPED,
+        namespace="lws-system",
+        version="v1.1.0",
+        required_version="v1.1.0",
+        metadata={"versionVerified": True, "versionSource": "lws-deployment-label"},
+    )
+    stale = detection.ComponentDetection(
+        key="lws",
+        title=spec.title,
+        state=detection.COMPONENT_STATE_SKIPPED,
+        namespace="lws-system",
+        version="v1.0.0",
+        required_version="v1.1.0",
+        metadata={"versionVerified": True, "versionSource": "lws-deployment-label"},
+    )
+    assert detection.component_version_proof_current(plan, verified) is True
+    assert detection.component_version_proof_current(plan, stale) is False
+
+    payload = detection.detection_payload({"lws": verified}, "plan-hash")
+    assert payload["authoritative"]["lws"]["namespace"] == "lws-system"
+    fresh = detection.fresh_components(
+        {"cache": payload["cache"], "authoritative": payload["authoritative"]},
+        "plan-hash",
+        specs=[spec],
+    )
+    assert fresh is not None
+    assert fresh["lws"]["namespace"] == "lws-system"
+    assert fresh["lws"]["metadata"]["versionVerified"] is True
+
+    unknown = {
+        "lws": detection.ComponentDetection(
+            key="lws",
+            title=spec.title,
+            state=detection.COMPONENT_STATE_UNKNOWN,
+            namespace=spec.namespace,
+        )
+    }
+    marker = {
+        **detection.marker_component_data({"lws": verified}),
+        "status": "complete",
+        "completedAt": "2026-02-01T00:00:00Z",
+    }
+    merged = detection.merge_admin_record_results(unknown, marker, [spec], source=detection.LEGACY_MARKER_SOURCE)
+    assert merged["lws"].state == detection.COMPONENT_STATE_SKIPPED
+    assert merged["lws"].namespace == "lws-system"
+    assert merged["lws"].version == "v1.1.0"
+    assert merged["lws"].metadata["versionVerified"] is True
+    assert merged["lws"].metadata["versionSource"] == "lws-deployment-label"
+    assert "Reused from the earlier admin handoff" in (merged["lws"].detail or "")
+
+    stale_marker = {
+        **detection.marker_component_data({"lws": stale}),
+        "status": "complete",
+        "completedAt": "2026-02-01T00:00:00Z",
+    }
+    merged_stale = detection.merge_admin_record_results(unknown, stale_marker, [spec])
+    assert merged_stale["lws"].state == detection.COMPONENT_STATE_SKIPPED
+    assert merged_stale["lws"].namespace == "lws-system"
+    assert merged_stale["lws"].metadata["versionVerified"] is False
+    assert "does not verify the currently pinned version" in (merged_stale["lws"].detail or "")
+    stale_authoritative = detection.detection_payload({"lws": stale}, "plan-hash")["authoritative"]
+    merged_authoritative = detection.merge_authoritative_results(
+        unknown, {"authoritative": stale_authoritative}, [spec]
+    )
+    assert merged_authoritative["lws"].metadata["versionVerified"] is False
+
+
+def test_lws_crds_without_crd_level_proof_are_unverified_not_verified():
+    from llm_d_lens.cluster.operations import LWS_CRDS
+
+    plan = _lws_plan("v1.1.0")
+    spec = next(spec for spec in detection.component_specs(plan) if spec.key == "lws.crds")
+    items = [
+        {
+            "metadata": {"name": name, "annotations": {}},
+            "spec": {"versions": [{"name": "v1", "served": True}]},
+            "status": {"conditions": [{"type": "Established", "status": "True"}]},
+        }
+        for name in LWS_CRDS
+    ]
+    objects = _empty_objects(
+        deployments={"items": [_lws_deployment(plan.lens_namespace, version_label="v1.1.0")]},
+        customresourcedefinitions={"items": items},
+    )
+    runner = _LwsRunner(objects)
+    result = asyncio_run(detection.detect_component(detection._Inventory(runner=runner), spec))
+    assert result.state == detection.COMPONENT_STATE_SKIPPED
+    assert result.is_error is False
+    assert result.metadata["versionVerified"] is False
+    assert result.metadata["versionSource"] == "crd-annotation"
+    assert result.metadata["crdVersions"] == {}
+    pinned = dict.fromkeys(LWS_CRDS, "v1.1.0")
+    assert result.metadata["requiredCrdVersions"] == pinned
+    assert result.metadata["bundles"]["lws"]["status"] == "unverified"
+    requirement = detection.versioned_component_requirements(plan)["lws.crds"]
+    assert detection.component_version_proof_current(requirement, result) is False
+
+    verified_entry = {
+        "key": "lws.crds",
+        "state": "installed",
+        "metadata": {
+            "versionVerified": True,
+            "versionSource": "lens-apply",
+            "crdVersions": pinned,
+            "requiredCrdVersions": pinned,
+        },
+    }
+    assert detection.component_version_proof_current(requirement, verified_entry) is True
+
+
+def test_fresh_components_and_admin_record_proof_overlay_for_lws_controller():
+    plan = _lws_plan("v1.1.0")
+    spec = _lws_spec(plan)
+    verified = detection.ComponentDetection(
+        key="lws",
+        title=spec.title,
+        state=detection.COMPONENT_STATE_SKIPPED,
+        namespace=spec.namespace,
+        version="v1.1.0",
+        required_version="v1.1.0",
+        metadata={"versionVerified": True, "versionSource": "lws-deployment-label"},
+    )
+    stale = detection.ComponentDetection(
+        key="lws",
+        title=spec.title,
+        state=detection.COMPONENT_STATE_SKIPPED,
+        namespace=spec.namespace,
+        version="v1.0.0",
+        required_version="v1.1.0",
+        metadata={"versionVerified": True, "versionSource": "lws-deployment-label"},
+    )
+    unverified = detection.ComponentDetection(
+        key="lws",
+        title=spec.title,
+        state=detection.COMPONENT_STATE_SKIPPED,
+        namespace=spec.namespace,
+        version="v1.1.0",
+        required_version="v1.1.0",
+        metadata={"versionVerified": False, "versionSource": "lws-deployment-label"},
+    )
+    verified_authoritative = detection.detection_payload({"lws": verified}, "plan-hash")["authoritative"]
+    cache_payload = detection.detection_payload({"lws": unverified}, "plan-hash")
+    upgraded = detection.fresh_components(
+        {"cache": cache_payload["cache"], "authoritative": verified_authoritative},
+        "plan-hash",
+        specs=[spec],
+    )
+    assert upgraded["lws"]["metadata"]["versionVerified"] is True
+    assert upgraded["lws"]["state"] == detection.COMPONENT_STATE_SKIPPED
+
+    stale_authoritative = detection.detection_payload({"lws": stale}, "plan-hash")["authoritative"]
+    kept = detection.fresh_components(
+        {"cache": cache_payload["cache"], "authoritative": stale_authoritative},
+        "plan-hash",
+        specs=[spec],
+    )
+    assert kept["lws"]["metadata"]["versionVerified"] is False
+
+    record = {
+        **detection.marker_component_data({"lws": verified}),
+        "status": "complete",
+        "completedAt": "2026-02-01T00:00:00Z",
+    }
+    unknown = {
+        "lws": detection.ComponentDetection(
+            key="lws",
+            title=spec.title,
+            state=detection.COMPONENT_STATE_UNKNOWN,
+            namespace=spec.namespace,
+        )
+    }
+    merged = detection.merge_admin_record_results(unknown, record, [spec])
+    assert merged["lws"].state == detection.COMPONENT_STATE_SKIPPED
+    assert merged["lws"].metadata["versionVerified"] is True
+
+    unverified_record = {
+        "status": "complete",
+        "completedAt": "2026-02-01T00:00:00Z",
+        "component.lws.key": "lws",
+        "component.lws.state": "skipped-existing",
+        "component.lws.namespace": spec.namespace,
+        "component.lws.version": "v1.1.0",
+        "component.lws.requiredVersion": "v1.1.0",
+        "component.lws.versionVerified": "false",
+        "component.lws.versionSource": "lws-deployment-label",
+    }
+    downgraded = detection.merge_admin_record_results(unknown, unverified_record, [spec])
+    assert downgraded["lws"].metadata["versionVerified"] is False
+
+    legacy_record = {
+        "status": "complete",
+        "completedAt": "2026-02-01T00:00:00Z",
+        f"component.{detection._marker_key('lws')}.key": "lws",
+        f"component.{detection._marker_key('lws')}.state": "skipped-existing",
+        f"component.{detection._marker_key('lws')}.namespace": spec.namespace,
+        f"component.{detection._marker_key('lws')}.version": "v1.1.0",
+        f"component.{detection._marker_key('lws')}.requiredVersion": "v1.1.0",
+    }
+    downgraded_legacy = detection.merge_admin_record_results(unknown, legacy_record, [spec])
+    assert downgraded_legacy["lws"].state == detection.COMPONENT_STATE_SKIPPED
+    assert downgraded_legacy["lws"].metadata["versionVerified"] is False
+
+
+def test_bash_lws_controller_version_signal_parity_and_restricted_fallback(tmp_path):
+    plan = _lws_plan("v1.1.0")
+    spec = _lws_spec(plan)
+    namespace = plan.lens_namespace
+
+    helm_json = f'[{{"name":"lws","namespace":"{namespace}","chart":"lws-0.8.0","app_version":"v0.8.0"}}]'
+    _strict_helm(tmp_path, helm_json)
+    label_bash = _bash_detect_record(
+        tmp_path,
+        spec,
+        "lws",
+        {"LWS_LABEL": "v1.1.0", "LWS_IMAGE": "registry.example/lws:v0.9.0"},
+    )
+    label_python = _detect_lws(
+        spec,
+        [
+            _lws_deployment(
+                namespace,
+                version_label="v1.1.0",
+                image="registry.example/lws:v0.9.0",
+            )
+        ],
+        helm=[{"name": "lws", "namespace": namespace, "chart": "lws-0.8.0", "app_version": "v0.8.0"}],
+    )
+    assert label_bash["state"] == label_python.state == detection.COMPONENT_STATE_SKIPPED
+    assert label_bash["version"] == label_python.version == "v1.1.0"
+    label_meta = _parse_bash_meta(label_bash["meta"])
+    assert label_meta["versionVerified"] == "true"
+    assert label_meta["versionSource"] == "lws-deployment-label"
+    assert label_python.metadata["versionSource"] == "lws-deployment-label"
+
+    _strict_helm(
+        tmp_path,
+        f'[{{"name":"lws","namespace":"{namespace}","chart":"lws-0.8.0","app_version":"v1.1.0"}}]',
+    )
+    helm_bash = _bash_detect_record(
+        tmp_path,
+        spec,
+        "lws",
+        {"LWS_LABEL": "", "LWS_IMAGE": "registry.example/lws:v0.9.0"},
+    )
+    helm_python = _detect_lws(
+        spec,
+        [_lws_deployment(namespace, image="registry.example/lws:v0.9.0")],
+        helm=[{"name": "lws", "namespace": namespace, "chart": "lws-0.8.0", "app_version": "v1.1.0"}],
+    )
+    assert helm_bash["state"] == helm_python.state == detection.COMPONENT_STATE_SKIPPED
+    assert helm_bash["version"] == helm_python.version == "v1.1.0"
+    helm_meta = _parse_bash_meta(helm_bash["meta"])
+    assert helm_meta["versionVerified"] == "true"
+    assert helm_meta["versionSource"] == "lws-helm-release"
+    assert helm_python.metadata["versionSource"] == "lws-helm-release"
+
+    _strict_helm(tmp_path, "[]")
+    image_bash = _bash_detect_record(
+        tmp_path,
+        spec,
+        "lws",
+        {"LWS_LABEL": "", "LWS_IMAGE": "registry.example/lws:v1.1.0"},
+    )
+    image_python = _detect_lws(
+        spec,
+        [_lws_deployment(namespace, image="registry.example/lws:v1.1.0")],
+    )
+    assert image_bash["state"] == image_python.state == detection.COMPONENT_STATE_SKIPPED
+    assert image_bash["version"] == image_python.version == "v1.1.0"
+    image_meta = _parse_bash_meta(image_bash["meta"])
+    assert image_meta["versionVerified"] == "true"
+    assert image_meta["versionSource"] == "lws-image-tag"
+    assert image_python.metadata["versionSource"] == "lws-image-tag"
+
+    older_bash = _bash_detect_record(tmp_path, spec, "lws", {"LWS_LABEL": "v1.0.0", "LWS_IMAGE": ""})
+    older_python = _detect_lws(spec, [_lws_deployment(namespace, version_label="v1.0.0")])
+    assert older_bash["state"] == older_python.state == detection.COMPONENT_STATE_OUTDATED
+    assert "will upgrade" in (older_bash["detail"] or "")
+    assert _parse_bash_meta(older_bash["meta"])["versionVerified"] == "false"
+
+    newer_bash = _bash_detect_record(tmp_path, spec, "lws", {"LWS_LABEL": "v1.2.0", "LWS_IMAGE": ""})
+    newer_python = _detect_lws(spec, [_lws_deployment(namespace, version_label="v1.2.0")])
+    assert newer_bash["state"] == newer_python.state == detection.COMPONENT_STATE_VERSION_MISMATCH
+
+    unparseable_bash = _bash_detect_record(tmp_path, spec, "lws", {"LWS_LABEL": "latest", "LWS_IMAGE": ""})
+    unparseable_python = _detect_lws(spec, [_lws_deployment(namespace, version_label="latest")])
+    assert unparseable_bash["state"] == unparseable_python.state == detection.COMPONENT_STATE_VERSION_MISMATCH
+
+    no_signal_bash = _bash_detect_record(tmp_path, spec, "lws", {"LWS_LABEL": "", "LWS_IMAGE": ""})
+    no_signal_python = _detect_lws(spec, [_lws_deployment(namespace)])
+    assert no_signal_bash["state"] == no_signal_python.state == detection.COMPONENT_STATE_SKIPPED
+    assert no_signal_python.is_error is False
+    assert _parse_bash_meta(no_signal_bash["meta"])["versionVerified"] == "false"
+    assert "versionVerified" in (no_signal_bash["meta"] or "")
+    assert no_signal_python.metadata["versionVerified"] is False
+
+    _strict_helm(tmp_path, "[]")
+    restricted_empty = _bash_detect_record(
+        tmp_path,
+        spec,
+        "lws",
+        {"LWS_CLUSTER_FORBIDDEN": "1", "LWS_NAMESPACED_ITEMS": "", "LWS_LABEL": "", "LWS_IMAGE": ""},
+    )
+    assert restricted_empty["state"] == detection.COMPONENT_STATE_SKIPPED
+    assert _parse_bash_meta(restricted_empty["meta"])["versionVerified"] == "false"
+
+    restricted_unavailable = _bash_detect_record(
+        tmp_path,
+        spec,
+        "lws",
+        {"LWS_CLUSTER_FORBIDDEN": "1", "LWS_NAMESPACED_FORBIDDEN": "1", "LWS_LABEL": "", "LWS_IMAGE": ""},
+    )
+    assert restricted_unavailable["state"] == detection.COMPONENT_STATE_SKIPPED
+    assert _parse_bash_meta(restricted_unavailable["meta"])["versionVerified"] == "false"
+
+    namespaced_bash = _bash_detect_record(
+        tmp_path,
+        spec,
+        "lws",
+        {
+            "LWS_CLUSTER_FORBIDDEN": "1",
+            "LWS_NAMESPACED_ITEMS": f"{namespace}\x1flws-controller-manager\n",
+            "LWS_LABEL": "v1.1.0",
+            "LWS_IMAGE": "",
+        },
+    )
+    namespaced_python = _detect_lws(
+        spec,
+        [_lws_deployment(namespace, version_label="v1.1.0")],
+        cluster_wide_forbidden=("deployments",),
+    )
+    assert namespaced_bash["state"] == namespaced_python.state == detection.COMPONENT_STATE_SKIPPED
+    assert namespaced_bash["version"] == namespaced_python.version == "v1.1.0"
+    assert _parse_bash_meta(namespaced_bash["meta"])["versionVerified"] == "true"
+
+    absent_bash = _bash_detect_record(
+        tmp_path,
+        spec,
+        "lws",
+        {"LWS_CLUSTER_FORBIDDEN": "0", "LWS_CLUSTER_ITEMS": "", "LWS_LABEL": "", "LWS_IMAGE": ""},
+    )
+    assert absent_bash["state"] == detection.COMPONENT_STATE_ABSENT
+
+    external_bash = _bash_detect_record(
+        tmp_path,
+        spec,
+        "lws",
+        {
+            "LWS_CLUSTER_FORBIDDEN": "0",
+            "LWS_CLUSTER_ITEMS": "other-ns\x1flws-controller-manager\n",
+            "LWS_LABEL": "v1.1.0",
+            "LWS_IMAGE": "",
+        },
+    )
+    external_python = _detect_lws(spec, [_lws_deployment("other-ns", version_label="v1.1.0")])
+    assert external_bash["state"] == external_python.state == detection.COMPONENT_STATE_SKIPPED
+    assert external_bash["namespace"] == "other-ns"
+    assert external_bash["version"] == external_python.version == "v1.1.0"
+    external_meta = _parse_bash_meta(external_bash["meta"])
+    assert external_meta["versionVerified"] == "true"
+    assert external_meta["versionSource"] == "lws-deployment-label"
+    assert external_python.metadata == {
+        "versionVerified": True,
+        "versionSource": "lws-deployment-label",
+    }
+
+    external_upper_bash = _bash_detect_record(
+        tmp_path,
+        spec,
+        "lws",
+        {
+            "LWS_CLUSTER_FORBIDDEN": "0",
+            "LWS_CLUSTER_ITEMS": "other-ns\x1flws-controller-manager\n",
+            "LWS_LABEL": "V1.1.0",
+            "LWS_IMAGE": "",
+        },
+    )
+    assert external_upper_bash["state"] == detection.COMPONENT_STATE_SKIPPED
+    assert _parse_bash_meta(external_upper_bash["meta"])["versionVerified"] == "true"
+
+    external_older_bash = _bash_detect_record(
+        tmp_path,
+        spec,
+        "lws",
+        {
+            "LWS_CLUSTER_FORBIDDEN": "0",
+            "LWS_CLUSTER_ITEMS": "other-ns\x1flws-controller-manager\n",
+            "LWS_LABEL": "v1.0.0",
+            "LWS_IMAGE": "",
+        },
+    )
+    assert external_older_bash["state"] == detection.COMPONENT_STATE_VERSION_MISMATCH
+
+    external_unknown_bash = _bash_detect_record(
+        tmp_path,
+        spec,
+        "lws",
+        {
+            "LWS_CLUSTER_FORBIDDEN": "0",
+            "LWS_CLUSTER_ITEMS": "other-ns\x1flws-controller-manager\n",
+            "LWS_LABEL": "",
+            "LWS_IMAGE": "",
+        },
+    )
+    assert external_unknown_bash["state"] == detection.COMPONENT_STATE_VERSION_UNKNOWN
+
+
+def test_bash_lws_controller_owned_lws_system_and_duplicates_match_python(tmp_path):
+    plan = _lws_plan("v1.1.0")
+    spec = _lws_spec(plan)
+    legacy = "lws-system"
+    legacy_items = f"{legacy}\x1flws-controller-manager\n"
+
+    matching = _bash_detect_record(
+        tmp_path,
+        spec,
+        "lws",
+        {"LWS_CLUSTER_FORBIDDEN": "0", "LWS_CLUSTER_ITEMS": legacy_items, "LWS_LABEL": "v1.1.0", "LWS_IMAGE": ""},
+    )
+    assert matching["state"] == detection.COMPONENT_STATE_SKIPPED
+    assert matching["namespace"] == legacy
+    assert matching["version"] == "v1.1.0"
+    matching_meta = _parse_bash_meta(matching["meta"])
+    assert matching_meta["versionVerified"] == "true"
+    assert matching_meta["versionSource"] == "lws-deployment-label"
+
+    outdated = _bash_detect_record(
+        tmp_path,
+        spec,
+        "lws",
+        {"LWS_CLUSTER_FORBIDDEN": "0", "LWS_CLUSTER_ITEMS": legacy_items, "LWS_LABEL": "v1.0.0", "LWS_IMAGE": ""},
+    )
+    assert outdated["state"] == detection.COMPONENT_STATE_OUTDATED
+    assert outdated["namespace"] == legacy
+    assert "will upgrade" in (outdated["detail"] or "")
+    outdated_meta = _parse_bash_meta(outdated["meta"])
+    assert outdated_meta["versionVerified"] == "false"
+    assert outdated_meta["versionSource"] == "lws-deployment-label"
+
+    newer = _bash_detect_record(
+        tmp_path,
+        spec,
+        "lws",
+        {"LWS_CLUSTER_FORBIDDEN": "0", "LWS_CLUSTER_ITEMS": legacy_items, "LWS_LABEL": "v1.2.0", "LWS_IMAGE": ""},
+    )
+    assert newer["state"] == detection.COMPONENT_STATE_VERSION_MISMATCH
+    unparseable = _bash_detect_record(
+        tmp_path,
+        spec,
+        "lws",
+        {"LWS_CLUSTER_FORBIDDEN": "0", "LWS_CLUSTER_ITEMS": legacy_items, "LWS_LABEL": "latest", "LWS_IMAGE": ""},
+    )
+    assert unparseable["state"] == detection.COMPONENT_STATE_VERSION_MISMATCH
+
+    unhealthy = _bash_detect_record(
+        tmp_path,
+        spec,
+        "lws",
+        {
+            "LWS_CLUSTER_FORBIDDEN": "0",
+            "LWS_CLUSTER_ITEMS": legacy_items,
+            "LWS_LABEL": "v1.1.0",
+            "LWS_IMAGE": "",
+            "LWS_READY": "0",
+        },
+    )
+    assert unhealthy["state"] == detection.COMPONENT_STATE_UNHEALTHY
+    assert unhealthy["namespace"] == legacy
+    assert _parse_bash_meta(unhealthy["meta"])["versionVerified"] == "false"
+
+    duplicate = _bash_detect_record(
+        tmp_path,
+        spec,
+        "lws",
+        {
+            "LWS_CLUSTER_FORBIDDEN": "0",
+            "LWS_CLUSTER_ITEMS": (
+                f"{legacy}\x1flws-controller-manager\n{plan.lens_namespace}\x1flws-controller-manager\n"
+            ),
+            "LWS_LABEL": "v1.1.0",
+            "LWS_IMAGE": "",
+        },
+    )
+    assert duplicate["state"] == detection.COMPONENT_STATE_UNHEALTHY
+    assert duplicate["namespace"] == plan.lens_namespace
+    duplicate_detail = duplicate["detail"] or ""
+    assert "multiple Lens-owned namespaces" in duplicate_detail
+    assert legacy in duplicate_detail
+    assert plan.lens_namespace in duplicate_detail
+    assert _parse_bash_meta(duplicate["meta"])["versionVerified"] == "false"
+
+    restricted = _bash_detect_record(
+        tmp_path,
+        spec,
+        "lws",
+        {
+            "LWS_CLUSTER_FORBIDDEN": "1",
+            "LWS_NAMESPACED_ITEMS": "",
+            "LWS_LABEL": "v1.1.0",
+            "LWS_IMAGE": "",
+        },
+    )
+    assert restricted["state"] == detection.COMPONENT_STATE_SKIPPED
+    assert restricted["namespace"] == plan.lens_namespace
+    assert _parse_bash_meta(restricted["meta"])["versionVerified"] == "false"
+    assert "cannot list cluster-wide" in (restricted["detail"] or "")
+
+    absent = _bash_detect_record(
+        tmp_path,
+        spec,
+        "lws",
+        {"LWS_CLUSTER_FORBIDDEN": "0", "LWS_CLUSTER_ITEMS": "", "LWS_LABEL": "", "LWS_IMAGE": ""},
+    )
+    assert absent["state"] == detection.COMPONENT_STATE_ABSENT
+    assert absent["namespace"] == plan.lens_namespace
+
+    external_older = _bash_detect_record(
+        tmp_path,
+        spec,
+        "lws",
+        {
+            "LWS_CLUSTER_FORBIDDEN": "0",
+            "LWS_CLUSTER_ITEMS": "other-ns\x1flws-controller-manager\n",
+            "LWS_LABEL": "v1.0.0",
+            "LWS_IMAGE": "",
+        },
+    )
+    assert external_older["state"] == detection.COMPONENT_STATE_VERSION_MISMATCH
+
+
+def test_bash_lws_crds_present_unproven_apply_pinned_and_record_lens_apply(tmp_path):
+    from llm_d_lens.cluster.operations import LWS_CRDS
+
+    plan = _lws_plan("v1.1.0")
+    spec = next(spec for spec in detection.component_specs(plan) if spec.key == "lws.crds")
+    record = _bash_detect_record(tmp_path, spec, "crd_bundles")
+    assert record["state"] == detection.COMPONENT_STATE_OUTDATED
+    assert "version could not be verified" in (record["detail"] or "")
+    assert "will apply the pinned" in (record["detail"] or "")
+    meta = _parse_bash_meta(record["meta"])
+    assert meta["versionVerified"] == "false"
+    pinned = dict.fromkeys(LWS_CRDS, "v1.1.0")
+    assert detection._decode_crd_version_map(meta["requiredCrdVersions"]) == pinned
+    assert detection._decode_crd_version_map(meta.get("crdVersions", "")) == {}
+
+    encoded = detection._encode_crd_version_map(pinned)
+    install_meta = f"crdVersions={encoded};requiredCrdVersions={encoded};versionVerified=true;versionSource=lens-apply;"
+    lines = detection.render_admin_detection_lines([spec])
+    script = (
+        "#!/usr/bin/env bash\nset -euo pipefail\n"
+        + "\n".join(lines)
+        + "\n"
+        + f"lens_component_installed 'lws.crds' 'v1.1.0' '{plan.lens_namespace}' '{install_meta}'\n"
+        + 'printf "%s" "${MARKER_COMPONENT_LINES[-1]}"\n'
+    )
+    result = subprocess.run(
+        ["/bin/bash", "-c", script],
+        text=True,
+        capture_output=True,
+        check=False,
+        env={"PATH": f"{tmp_path}:{os.environ.get('PATH', '')}"},
+    )
+    assert result.returncode == 0, result.stderr
+    fields = result.stdout.strip().split("|")
+    assert fields[1] == detection.COMPONENT_STATE_INSTALLED
+    installed_meta = _parse_bash_meta(fields[8])
+    assert installed_meta["versionVerified"] == "true"
+    assert installed_meta["versionSource"] == "lens-apply"
+    assert detection._decode_crd_version_map(installed_meta["crdVersions"]) == pinned
+    assert detection._decode_crd_version_map(installed_meta["requiredCrdVersions"]) == pinned
+
+
+def test_bash_lws_and_versioned_crd_detection_script_is_valid(tmp_path):
+    plan = _lws_plan("v1.1.0")
+    specs = [
+        spec
+        for spec in detection.component_specs(plan)
+        if spec.key in {"gateway.crds", "stack.crds", "lws.crds", "lws"}
+    ]
+    script = "#!/usr/bin/env bash\nset -euo pipefail\n" + "\n".join(
+        detection.render_admin_detection_lines(specs, cluster_id="abc12345")
+    )
+    path = tmp_path / "detect.sh"
+    path.write_text(script, encoding="utf-8")
+    result = subprocess.run(["bash", "-n", str(path)], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+
+
+def test_bash_versioned_crd_forbidden_objects_fail_closed(tmp_path):
+    spec = _versioned_crd_spec()
+    record = _bash_detect_record(
+        tmp_path,
+        spec,
+        "crd_bundles_discovery",
+        {"DISCOVERY_ALL_SERVED": "1"},
+    )
+    assert record["state"] == detection.COMPONENT_STATE_VERSION_UNKNOWN
+    assert record["detail"]
+    assert _parse_bash_meta(record["meta"])["versionVerified"] == "false"
+
+
+def test_lws_matching_controller_with_unready_webhook_service_and_missing_api_group_matches_bash(tmp_path):
+    plan = _lws_plan("v1.1.0")
+    spec = _lws_spec(plan)
+    base_env = {
+        "LWS_CLUSTER_FORBIDDEN": "0",
+        "LWS_CLUSTER_ITEMS": "lws-system\x1flws-controller-manager\n",
+        "LWS_LABEL": "v1.1.0",
+        "LWS_IMAGE": "",
+    }
+
+    def python_detect(*, services=(), endpoints=(), groups=("leaderworkerset.x-k8s.io",)):
+        runner = _LwsRunner(
+            _empty_objects(
+                deployments={"items": [_lws_deployment("lws-system", version_label="v1.1.0")]},
+                services={"items": list(services)},
+                endpoints={"items": list(endpoints)},
+            ),
+            groups=groups,
+        )
+        return asyncio_run(detection.detect_component(detection._Inventory(runner=runner), spec))
+
+    service = _service("lws-webhook-service", "lws-system")
+    no_endpoints = {"metadata": {"name": "lws-webhook-service", "namespace": "lws-system"}, "subsets": []}
+    python_unready = python_detect(services=[service], endpoints=[no_endpoints])
+    bash_unready = _bash_detect_record(
+        tmp_path,
+        spec,
+        "lws",
+        {
+            **base_env,
+            "LWS_SERVICES": "lws-system\x1flws-webhook-service\n",
+            "LWS_ENDPOINTS": "",
+        },
+    )
+    assert python_unready.state == bash_unready["state"] == detection.COMPONENT_STATE_UNHEALTHY
+    assert python_unready.namespace == bash_unready["namespace"] == "lws-system"
+    assert "its Service has no ready endpoints" in (python_unready.detail or "")
+    assert "its Service has no ready endpoints" in (bash_unready["detail"] or "")
+    assert _parse_bash_meta(bash_unready["meta"])["versionVerified"] == "false"
+
+    python_ready = python_detect(
+        services=[service],
+        endpoints=[_endpoints("lws-webhook-service", "lws-system")],
+    )
+    bash_ready = _bash_detect_record(
+        tmp_path,
+        spec,
+        "lws",
+        {
+            **base_env,
+            "LWS_SERVICES": "lws-system\x1flws-webhook-service\n",
+            "LWS_ENDPOINTS": "lws-system\x1flws-webhook-service\x1f1\n",
+        },
+    )
+    assert python_ready.state == bash_ready["state"] == detection.COMPONENT_STATE_SKIPPED
+    assert _parse_bash_meta(bash_ready["meta"])["versionVerified"] == "true"
+
+    python_no_group = python_detect(groups=("other.example",))
+    bash_no_group = _bash_detect_record(
+        tmp_path,
+        spec,
+        "lws",
+        {**base_env, "LWS_APIS": '{"groups":[{"name":"other.example"}]}'},
+    )
+    assert python_no_group.state == bash_no_group["state"] == detection.COMPONENT_STATE_UNHEALTHY
+    assert python_no_group.namespace == bash_no_group["namespace"] == "lws-system"
+    assert "API group is not served" in (python_no_group.detail or "")
+    assert "API group is not served" in (bash_no_group["detail"] or "")
+    assert _parse_bash_meta(bash_no_group["meta"])["versionVerified"] == "false"
+
+
+def test_lws_owned_preference_when_plan_namespace_is_lws_system_matches_bash(tmp_path):
+    plan = _plan(
+        lensNamespace="lws-system",
+        gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        stack={"lwsEnabled": True, "lwsVersion": "v1.1.0", "ippVersion": "0.3.0", "crdsEnabled": False},
+    )
+    spec = _lws_spec(plan)
+    assert spec.namespace == "lws-system"
+    assert spec.owned_namespaces == ()
+    cluster_items = "aaa\x1flws-controller-manager\nlws-system\x1flws-controller-manager\n"
+
+    python_outdated = _detect_lws(
+        spec,
+        [
+            _lws_deployment("aaa", version_label="v1.1.0"),
+            _lws_deployment("lws-system", version_label="v1.0.0"),
+        ],
+    )
+    bash_outdated = _bash_detect_record(
+        tmp_path,
+        spec,
+        "lws",
+        {
+            "LWS_CLUSTER_FORBIDDEN": "0",
+            "LWS_CLUSTER_ITEMS": cluster_items,
+            "LWS_LABEL_BY_NAMESPACE": "1",
+            "LWS_LABEL_EXTERNAL": "v1.1.0",
+            "LWS_LABEL_LWS_SYSTEM": "v1.0.0",
+            "LWS_IMAGE": "",
+        },
+    )
+    assert python_outdated.state == bash_outdated["state"] == detection.COMPONENT_STATE_OUTDATED
+    assert python_outdated.namespace == bash_outdated["namespace"] == "lws-system"
+    assert python_outdated.version == bash_outdated["version"] == "v1.0.0"
+    assert "will upgrade" in (bash_outdated["detail"] or "")
+    assert _parse_bash_meta(bash_outdated["meta"])["versionVerified"] == "false"
+
+    python_skipped = _detect_lws(
+        spec,
+        [
+            _lws_deployment("aaa", version_label="v1.0.0"),
+            _lws_deployment("lws-system", version_label="v1.1.0"),
+        ],
+    )
+    bash_skipped = _bash_detect_record(
+        tmp_path,
+        spec,
+        "lws",
+        {
+            "LWS_CLUSTER_FORBIDDEN": "0",
+            "LWS_CLUSTER_ITEMS": cluster_items,
+            "LWS_LABEL_BY_NAMESPACE": "1",
+            "LWS_LABEL_EXTERNAL": "v1.0.0",
+            "LWS_LABEL_LWS_SYSTEM": "v1.1.0",
+            "LWS_IMAGE": "",
+        },
+    )
+    assert python_skipped.state == bash_skipped["state"] == detection.COMPONENT_STATE_SKIPPED
+    assert python_skipped.namespace == bash_skipped["namespace"] == "lws-system"
+    assert python_skipped.version == bash_skipped["version"] == "v1.1.0"
+    assert python_skipped.metadata["versionVerified"] is True
+    bash_meta = _parse_bash_meta(bash_skipped["meta"])
+    assert bash_meta["versionVerified"] == "true"
+    assert bash_meta["versionSource"] == "lws-deployment-label"

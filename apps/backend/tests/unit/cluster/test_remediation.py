@@ -5366,11 +5366,14 @@ def test_gateway_crds_admin_script_upgrades_outdated_and_blocks_newer_and_skips_
     unverified.pop(inference_pools, None)
     result, log, marker = _run_gateway_crds_admin_script(tmp_path / "unverified", plan, unverified)
     assert result.returncode == 0, result.stderr
-    assert "already exists and is healthy; skipping install." in result.stderr
-    assert "--server-side" not in log
+    assert "already exists and is healthy; skipping install." not in result.stderr
+    assert "--server-side" in log
     data = marker["data"]
-    assert data["component.gateway.crds.state"] == "skipped-existing"
-    assert data["component.gateway.crds.versionVerified"] == "false"
+    assert data["component.gateway.crds.state"] == "installed"
+    assert data["component.gateway.crds.versionVerified"] == "true"
+    assert data["component.gateway.crds.versionSource"] == "lens-apply"
+    assert data["component.gateway.crds.crdVersions"] == encoded
+    assert data["component.gateway.crds.requiredCrdVersions"] == encoded
 
 
 def test_gateway_repair_handoff_reuses_the_stale_webhook_preflight():
@@ -5413,3 +5416,713 @@ def test_gateway_repair_handoff_reuses_the_stale_webhook_preflight():
     routes = render("routes")
     assert "lens_check_stale_istio_webhooks" not in routes
     assert "lens_istio_webhook_targets" not in routes
+
+
+def test_fresh_component_detection_persist_clears_record_shortcut_when_record_is_missing(monkeypatch):
+    import asyncio
+    import importlib
+    from types import SimpleNamespace
+
+    from llm_d_lens.cluster import component_detection
+    from llm_d_lens.cluster.plan import plan_hashes
+
+    cluster_router = importlib.import_module("llm_d_lens.cluster.router")
+
+    plan = _plan(gateway={"provider": "istio", "namespace": "lens-gateway", "name": "lens-gateway"})
+    hashes = plan_hashes(plan)
+    state = SimpleNamespace(plan=plan, plan_hash=hashes.plan_hash)
+
+    class _Dao:
+        def __init__(self):
+            self.stored = {
+                "cache": {"planHash": hashes.plan_hash, "computedAt": "2026-01-01T00:00:00Z", "components": {}},
+                "recordOperationStates": {"gateway.manifests": "done"},
+                "recordClusterId": CLUSTER_ID,
+            }
+
+        def get_component_detections(self, _cluster_id):
+            return dict(self.stored)
+
+        def mutate_component_detections(self, _cluster_id, mutator):
+            self.stored = dict(mutator(dict(self.stored)))
+            return dict(self.stored)
+
+    dao = _Dao()
+
+    async def no_record(*_args, **_kwargs):
+        return {}, None
+
+    monkeypatch.setattr("llm_d_lens.db.dao.cluster.ClusterDao", lambda: dao)
+    monkeypatch.setattr(component_detection, "detect_components_with_admin_record_and_record", no_record)
+
+    results = asyncio.run(
+        cluster_router._fresh_component_detections(
+            SimpleNamespace(id=CLUSTER_ID),
+            state,
+            runner=object(),
+            force=True,
+        )
+    )
+    assert results == {}
+    assert "recordOperationStates" not in dao.stored
+    assert "recordClusterId" not in dao.stored
+
+
+def test_admin_script_accepts_advisory_only_operations_and_rejects_overlap():
+    plan = _plan(
+        gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
+    )
+    operations = _operations(plan)
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=plan,
+        operations=operations,
+        admin_operation_ids=(),
+        advisory_operation_ids=("lws.controller",),
+        completed_operation_ids=("lws.namespace", "lws.crds"),
+    )
+    assert generated.admin_operations == ("lws.controller",)
+    lines = generated.script.splitlines()
+    assert "# operations: lws.controller" in lines
+    assert "# adminOperations: " in lines
+    assert "# advisoryOperations: lws.controller" in lines
+    assert "# operation: lws.controller" in generated.script
+
+    with pytest.raises(AdminScriptValidationError, match="advisory operations must be disjoint"):
+        render_admin_operations_script(
+            cluster_id=CLUSTER_ID,
+            plan=plan,
+            operations=operations,
+            admin_operation_ids=("lws.controller",),
+            advisory_operation_ids=("lws.controller",),
+        )
+
+
+def test_lws_controller_script_records_verified_install_metadata_and_rejects_unverified_skip(tmp_path):
+    from llm_d_lens.cluster import component_detection
+
+    plan = _plan(
+        gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
+    )
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=plan,
+        operations=_operations(plan),
+        admin_operation_ids=("lws.namespace", "lws.crds", "lws.controller"),
+        resolver=_fake_resolver,
+    )
+    install_line = next(
+        line for line in generated.script.splitlines() if line.startswith("lens_component_installed lws ")
+    )
+    assert "versionVerified=true;versionSource=lens-apply;" in install_line
+    assert 'printf -v "LENS_COMPONENT_LWS_META" "%s" "${LENS_DETECT_META:-}"' in generated.script
+    assert 'if [[ "${LENS_COMPONENT_LWS_META:-}" != *"versionVerified=true"* ]]; then' in generated.script
+    assert 'die "Component lws exists but its version could not be verified"' in generated.script
+    assert generated.script.index('die "Component lws exists but its version could not be verified"') < (
+        generated.script.index("append_done lws.controller")
+    )
+    assert generated.source_digests["lws.crds"] == "sha256:" + "a" * 64
+
+    scenario = tmp_path / "lws-unverified-skip"
+    scenario.mkdir(parents=True)
+    bindir = scenario / "bin"
+    bindir.mkdir()
+    log_file = scenario / "kubectl.log"
+    marker_capture = scenario / "marker.yaml"
+    kubectl = bindir / "kubectl"
+    kubectl.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -e\n"
+        'args="$*"\n'
+        'printf \'%s\\n\' "$args" >> "$KUBECTL_LOG"\n'
+        'if [[ "$args" == *"get deployments --all-namespaces"* ]]; then exit 1; fi\n'
+        'if [[ "$args" == *"get deployments -n"* ]]; then exit 0; fi\n'
+        'if [[ "$1" == "apply" && "$args" == *"-f -"* ]]; then cat > "$MARKER_CAPTURE"; exit 0; fi\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    kubectl.chmod(0o755)
+    script = scenario / "admin.sh"
+    script.write_text(
+        render_admin_operations_script(
+            cluster_id=CLUSTER_ID,
+            plan=plan,
+            operations=_operations(plan),
+            admin_operation_ids=(),
+            advisory_operation_ids=("lws.controller",),
+            completed_operation_ids=("lws.namespace", "lws.crds"),
+        ).script,
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    env = {
+        **os.environ,
+        "PATH": f"{bindir}:{os.environ['PATH']}",
+        "KUBECTL_LOG": str(log_file),
+        "MARKER_CAPTURE": str(marker_capture),
+    }
+    result = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, timeout=30)
+    assert result.returncode != 0
+    assert "Component lws exists but its version could not be verified" in result.stderr
+    log = log_file.read_text(encoding="utf-8")
+    assert "helm upgrade" not in log
+    import yaml
+
+    marker = yaml.safe_load(marker_capture.read_text(encoding="utf-8"))
+    data = marker["data"]
+    assert data["operations"] == ""
+    assert data["status"] == "failed"
+    assert data["component.lws.state"] == "skipped-existing"
+    assert data["component.lws.versionVerified"] == "false"
+    assert data["op.lws.controller.state"] == "failed"
+    assert "component.lws.versionSource" not in data
+    assert component_detection.versioned_component_keys() == ("gateway.crds", "stack.crds", "lws.crds", "lws")
+
+
+def test_lws_controller_admin_script_accepts_external_matching_version_proof(tmp_path):
+    from llm_d_lens.cluster import component_detection
+
+    plan = _plan(
+        gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
+    )
+    required = next(spec.required_version for spec in component_detection.component_specs(plan) if spec.key == "lws")
+    assert required
+    scenario = tmp_path / "lws-external-match"
+    scenario.mkdir(parents=True)
+    bindir = scenario / "bin"
+    bindir.mkdir()
+    marker_capture = scenario / "marker.yaml"
+    kubectl = bindir / "kubectl"
+    kubectl.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -e\n"
+        'args="$*"\n'
+        'if [[ "$args" == *"get deployments --all-namespaces"* ]]; then\n'
+        "  printf 'other-ns\\x1flws-controller-manager\\n'\n"
+        "  exit 0\n"
+        "fi\n"
+        'if [[ "$args" == *"get deployment lws-controller-manager"*"metadata.labels."* ]]; then\n'
+        "  printf '%s' \"$LWS_VERSION\"\n"
+        "  exit 0\n"
+        "fi\n"
+        'if [[ "$args" == *"get deployment lws-controller-manager"*"readyReplicas"* ]]; then\n'
+        "  printf '1'\n"
+        "  exit 0\n"
+        "fi\n"
+        'if [[ "$args" == *"get deployment lws-controller-manager"*"spec.replicas"* ]]; then\n'
+        "  printf '1'\n"
+        "  exit 0\n"
+        "fi\n"
+        'if [[ "$1" == "apply" && "$args" == *"-f -"* ]]; then cat > "$MARKER_CAPTURE"; exit 0; fi\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    kubectl.chmod(0o755)
+    script = scenario / "admin.sh"
+    script.write_text(
+        render_admin_operations_script(
+            cluster_id=CLUSTER_ID,
+            plan=plan,
+            operations=_operations(plan),
+            admin_operation_ids=(),
+            advisory_operation_ids=("lws.controller",),
+            completed_operation_ids=("lws.namespace", "lws.crds"),
+        ).script,
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    env = {
+        **os.environ,
+        "PATH": f"{bindir}:{os.environ['PATH']}",
+        "LWS_VERSION": required,
+        "MARKER_CAPTURE": str(marker_capture),
+    }
+    result = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    assert "Component lws exists but its version could not be verified" not in result.stderr
+    assert "Component lws already exists and is healthy; skipping install." in result.stderr
+    import yaml
+
+    marker = yaml.safe_load(marker_capture.read_text(encoding="utf-8"))
+    data = marker["data"]
+    assert data["component.lws.state"] == "skipped-existing"
+    assert data["component.lws.versionVerified"] == "true"
+    assert data["component.lws.versionSource"] == "lws-deployment-label"
+
+
+def _run_lws_legacy_admin_script(
+    scenario_dir: Path,
+    plan,
+    *,
+    admin_ids=(),
+    advisory_ids=(),
+    completed_ids=("lws.namespace", "lws.crds"),
+    cluster_items: str,
+    label_version: str,
+    ready: str = "1",
+    helm_status_ok: bool = True,
+    helm_status_fail_first: bool = False,
+    services: str = "",
+    endpoints: str = "",
+    api_groups: str = "",
+):
+    import yaml
+
+    scenario_dir.mkdir(parents=True)
+    bindir = scenario_dir / "bin"
+    bindir.mkdir()
+    kubectl_log = scenario_dir / "kubectl.log"
+    helm_log = scenario_dir / "helm.log"
+    marker_capture = scenario_dir / "marker.yaml"
+    kubectl = bindir / "kubectl"
+    kubectl.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -e\n"
+        'args="$*"\n'
+        'printf \'kubectl %s\\n\' "$args" >> "$KUBECTL_LOG"\n'
+        'if [[ "$1" == "get" && "$2" == "crd" ]]; then\n'
+        '  if [[ "$3" == "-o" ]]; then exit 0; fi\n'
+        '  echo "Error from server (NotFound): customresourcedefinitions.apiextensions.k8s.io/$3 not found" >&2\n'
+        "  exit 1\n"
+        "fi\n"
+        'if [[ "$1" == "get" && "$2" == "namespace" ]]; then exit 0; fi\n'
+        'if [[ "$args" == *"get deployments --all-namespaces"* ]]; then\n'
+        "  printf '%s' \"$LWS_CLUSTER_ITEMS\"; exit 0\n"
+        "fi\n"
+        'if [[ "$args" == *"get deployments -n "* ]]; then\n'
+        "  printf '%s' \"${LWS_NAMESPACED_ITEMS:-}\"; exit 0\n"
+        "fi\n"
+        'if [[ "$args" == *"get deployment lws-controller-manager"*"metadata.labels."* ]]; then\n'
+        "  printf '%s' \"$LWS_LABEL_VERSION\"; exit 0\n"
+        "fi\n"
+        'if [[ "$args" == *"get deployment lws-controller-manager"*"containers[0].image"* ]]; then\n'
+        "  exit 0\n"
+        "fi\n"
+        'if [[ "$args" == *"get deployment lws-controller-manager"*"readyReplicas"* ]]; then\n'
+        "  printf '%s' \"${LWS_READY:-1}\"; exit 0\n"
+        "fi\n"
+        'if [[ "$args" == *"get deployment lws-controller-manager"*"spec.replicas"* ]]; then\n'
+        "  printf '1'; exit 0\n"
+        "fi\n"
+        'if [[ "$args" == *"get services --all-namespaces"* ]]; then\n'
+        "  printf '%s' \"${LWS_SERVICES:-}\"; exit 0\n"
+        "fi\n"
+        'if [[ "$args" == *"get endpoints --all-namespaces"* ]]; then\n'
+        "  printf '%s' \"${LWS_ENDPOINTS:-}\"; exit 0\n"
+        "fi\n"
+        'if [[ "$args" == *"get --raw /apis"* ]]; then\n'
+        "  printf '%s' \"${LWS_APIS:-}\"; exit 0\n"
+        "fi\n"
+        'if [[ "$1" == "get" && "$2" == "configmap" ]]; then exit 0; fi\n'
+        'if [[ "$1" == "apply" && "$args" == *"-f -"* ]]; then cat > "$MARKER_CAPTURE"; exit 0; fi\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    kubectl.chmod(0o755)
+    status_count_file = scenario_dir / "helm-status-count"
+    helm = bindir / "helm"
+    helm.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -e\n"
+        'args="$*"\n'
+        'printf \'helm %s\\n\' "$args" >> "$HELM_LOG"\n'
+        'if [[ "$1" == "list" ]]; then printf \'%s\' "${HELM_LIST:-[]}"; exit 0; fi\n'
+        'if [[ "$1" == "status" ]]; then\n'
+        "  count=0\n"
+        '  if [[ -f "$HELM_STATUS_COUNT" ]]; then count="$(cat "$HELM_STATUS_COUNT")"; fi\n'
+        "  count=$((count + 1))\n"
+        '  printf \'%s\' "$count" > "$HELM_STATUS_COUNT"\n'
+        '  if [[ "${HELM_STATUS_FAIL_FIRST:-0}" == "1" && "$count" == "1" ]]; then exit 1; fi\n'
+        '  if [[ "${HELM_STATUS_OK:-1}" == "1" ]]; then exit 0; else exit 1; fi\n'
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    helm.chmod(0o755)
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=plan,
+        operations=_operations(plan),
+        admin_operation_ids=admin_ids,
+        advisory_operation_ids=advisory_ids,
+        completed_operation_ids=completed_ids,
+        resolver=_fake_resolver,
+    )
+    script = scenario_dir / "admin.sh"
+    script.write_text(generated.script, encoding="utf-8")
+    script.chmod(0o755)
+    env = {
+        **os.environ,
+        "PATH": f"{bindir}:{os.environ['PATH']}",
+        "KUBECTL_LOG": str(kubectl_log),
+        "HELM_LOG": str(helm_log),
+        "MARKER_CAPTURE": str(marker_capture),
+        "LWS_CLUSTER_ITEMS": cluster_items,
+        "LWS_LABEL_VERSION": label_version,
+        "LWS_READY": ready,
+        "HELM_STATUS_OK": "1" if helm_status_ok else "0",
+        "HELM_STATUS_FAIL_FIRST": "1" if helm_status_fail_first else "0",
+        "HELM_STATUS_COUNT": str(status_count_file),
+        "LWS_SERVICES": services,
+        "LWS_ENDPOINTS": endpoints,
+        "LWS_APIS": api_groups,
+    }
+    result = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, timeout=30)
+    marker = yaml.safe_load(marker_capture.read_text(encoding="utf-8")) if marker_capture.exists() else None
+    return (
+        result,
+        kubectl_log.read_text(encoding="utf-8") if kubectl_log.exists() else "",
+        helm_log.read_text(encoding="utf-8") if helm_log.exists() else "",
+        marker,
+        generated,
+    )
+
+
+def test_lws_controller_admin_script_upgrades_legacy_lws_system_in_place(tmp_path):
+    from llm_d_lens.cluster import component_detection
+
+    plan = _plan(
+        gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
+    )
+    required = next(spec.required_version for spec in component_detection.component_specs(plan) if spec.key == "lws")
+    assert required
+    result, kubectl_log, helm_log, marker, generated = _run_lws_legacy_admin_script(
+        tmp_path / "lws-legacy",
+        plan,
+        admin_ids=("lws.crds", "lws.controller"),
+        cluster_items="lws-system\x1flws-controller-manager\n",
+        label_version="v1.0.0",
+    )
+    assert result.returncode == 0, result.stderr
+    assert generated.script.index("# operation: lws.crds") < generated.script.index("# operation: lws.controller")
+    assert "lws.crds" in kubectl_log
+    helm_lines = [line for line in helm_log.splitlines() if line.strip()]
+    guard_call = "helm status lws --namespace lws-system"
+    assert guard_call in helm_lines
+    upgrade_lines = [line for line in helm_lines if line.startswith("helm upgrade")]
+    assert len(upgrade_lines) == 1
+    upgrade = upgrade_lines[0]
+    assert upgrade.startswith("helm upgrade --install lws ")
+    assert "--namespace lws-system" in upgrade
+    assert "--skip-crds" in upgrade
+    assert "--wait" in upgrade
+    assert plan.lens_namespace not in helm_log
+    import re
+
+    script = generated.script
+    assert re.search(
+        rf'LENS_TARGET_NS_[0-9A-F]{{12}}="\$\{{LENS_COMPONENT_LWS_NS:-{re.escape(plan.lens_namespace)}\}}"',
+        script,
+    )
+    assert re.search(r'case "\$\{LENS_TARGET_NS_[0-9A-F]{12}\}" in', script)
+    assert f"  {plan.lens_namespace}) ;;" in script.splitlines()
+    assert "  lws-system) ;;" in script.splitlines()
+    assert '*) die "Refusing to target namespace' in script
+    assert "not a Lens-owned namespace" in script
+    assert re.search(
+        r'if ! helm status lws --namespace "\$\{LENS_TARGET_NS_[0-9A-F]{12}\}" >/dev/null 2>&1; then',
+        script,
+    )
+    assert "without a Helm release named lws; Lens refuses to create a duplicate" in script
+    assert re.search(r'recover_pending_helm_release lws "\$\{LENS_TARGET_NS_[0-9A-F]{12}\}"', script)
+    assert re.search(r'--namespace "\$\{LENS_TARGET_NS_[0-9A-F]{12}\}"', script)
+
+    assert marker is not None
+    data = marker["data"]
+    assert data["status"] == "complete"
+    assert "lws.crds" in data["operations"]
+    assert "lws.controller" in data["operations"]
+    assert data["component.lws.state"] == "installed"
+    assert data["component.lws.namespace"] == "lws-system"
+    assert data["component.lws.version"] == required
+    assert data["component.lws.versionVerified"] == "true"
+    assert data["component.lws.versionSource"] == "lens-apply"
+
+
+def test_lws_controller_advisory_only_script_reuses_completed_ids_and_upgrades_lws_system(tmp_path):
+    from llm_d_lens.cluster import component_detection
+
+    plan = _plan(
+        gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
+    )
+    required = next(spec.required_version for spec in component_detection.component_specs(plan) if spec.key == "lws")
+    assert required
+    result, _kubectl_log, helm_log, marker, _generated = _run_lws_legacy_admin_script(
+        tmp_path / "lws-advisory-legacy",
+        plan,
+        advisory_ids=("lws.controller",),
+        completed_ids=("lws.namespace", "lws.crds"),
+        cluster_items="lws-system\x1flws-controller-manager\n",
+        label_version="v1.0.0",
+    )
+    assert result.returncode == 0, result.stderr
+    assert "helm upgrade --install lws " in helm_log
+    assert "--namespace lws-system" in helm_log
+    assert plan.lens_namespace not in helm_log
+    assert marker is not None
+    data = marker["data"]
+    assert data["status"] == "complete"
+    assert data["component.lws.state"] == "installed"
+    assert data["component.lws.namespace"] == "lws-system"
+    assert data["component.lws.version"] == required
+    assert data["component.lws.versionVerified"] == "true"
+    assert data["component.lws.versionSource"] == "lens-apply"
+
+
+def test_lws_controller_script_refuses_existing_controller_without_helm_release(tmp_path):
+    plan = _plan(
+        gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
+    )
+
+    result, _kubectl_log, helm_log, marker, _generated = _run_lws_legacy_admin_script(
+        tmp_path / "lws-missing-release",
+        plan,
+        advisory_ids=("lws.controller",),
+        cluster_items="lws-system\x1flws-controller-manager\n",
+        label_version="v1.0.0",
+        helm_status_ok=False,
+    )
+    assert result.returncode != 0
+    assert "without a Helm release named lws; Lens refuses to create a duplicate" in result.stderr
+    assert "helm status lws --namespace lws-system" in helm_log
+    assert "helm upgrade" not in helm_log
+    assert marker is not None
+    data = marker["data"]
+    assert data["status"] == "failed"
+    assert data["operations"] == ""
+    assert data["op.lws.controller.state"] == "failed"
+
+
+def test_lws_controller_script_rejects_external_older_lws_and_never_helm_upgrades(tmp_path):
+    plan = _plan(
+        gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
+    )
+
+    result, _kubectl_log, helm_log, marker, _generated = _run_lws_legacy_admin_script(
+        tmp_path / "lws-external-older",
+        plan,
+        advisory_ids=("lws.controller",),
+        cluster_items="other-ns\x1flws-controller-manager\n",
+        label_version="v1.0.0",
+    )
+    assert result.returncode != 0
+    assert "Component lws exists but cannot be used" in result.stderr
+    assert "helm upgrade" not in helm_log
+    assert marker is not None
+    data = marker["data"]
+    assert data["status"] == "failed"
+    assert data["op.lws.controller.state"] == "failed"
+
+
+def test_lws_controller_script_absent_installs_in_plan_namespace_without_release_guard(tmp_path):
+    from llm_d_lens.cluster import component_detection
+
+    plan = _plan(
+        gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
+    )
+    required = next(spec.required_version for spec in component_detection.component_specs(plan) if spec.key == "lws")
+    assert required
+    result, _kubectl_log, helm_log, marker, _generated = _run_lws_legacy_admin_script(
+        tmp_path / "lws-absent",
+        plan,
+        advisory_ids=("lws.controller",),
+        cluster_items="",
+        label_version="",
+        helm_status_fail_first=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "Lens refuses to create a duplicate" not in result.stderr
+    upgrade_lines = [line for line in helm_log.splitlines() if line.startswith("helm upgrade")]
+    assert len(upgrade_lines) == 1
+    assert f"--namespace {plan.lens_namespace}" in upgrade_lines[0]
+    assert "lws-system" not in helm_log
+    assert marker is not None
+    data = marker["data"]
+    assert data["status"] == "complete"
+    assert data["component.lws.state"] == "installed"
+    assert data["component.lws.namespace"] == plan.lens_namespace
+    assert data["component.lws.version"] == required
+    assert data["component.lws.versionVerified"] == "true"
+    assert data["component.lws.versionSource"] == "lens-apply"
+
+
+def test_lws_controller_script_skips_matching_verified_lws_without_helm(tmp_path):
+    from llm_d_lens.cluster import component_detection
+
+    plan = _plan(
+        gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
+    )
+    required = next(spec.required_version for spec in component_detection.component_specs(plan) if spec.key == "lws")
+    assert required
+    result, _kubectl_log, helm_log, marker, _generated = _run_lws_legacy_admin_script(
+        tmp_path / "lws-matching-legacy",
+        plan,
+        advisory_ids=("lws.controller",),
+        cluster_items="lws-system\x1flws-controller-manager\n",
+        label_version=required,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "Component lws already exists and is healthy; skipping install." in result.stderr
+    assert helm_log == ""
+    assert marker is not None
+    data = marker["data"]
+    assert data["status"] == "complete"
+    assert data["component.lws.state"] == "skipped-existing"
+    assert data["component.lws.namespace"] == "lws-system"
+    assert data["component.lws.versionVerified"] == "true"
+    assert data["component.lws.versionSource"] == "lws-deployment-label"
+
+
+def test_lws_controller_script_refuses_unhealthy_unready_webhook_service_before_upgrade(tmp_path):
+    from llm_d_lens.cluster import component_detection
+
+    plan = _plan(
+        gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
+    )
+    required = next(spec.required_version for spec in component_detection.component_specs(plan) if spec.key == "lws")
+    assert required
+    result, _kubectl_log, helm_log, marker, _generated = _run_lws_legacy_admin_script(
+        tmp_path / "lws-unready-webhook",
+        plan,
+        advisory_ids=("lws.controller",),
+        cluster_items="lws-system\x1flws-controller-manager\n",
+        label_version=required,
+        services="lws-system\x1fwebhook-service\n",
+        endpoints="",
+        api_groups='{"groups":[{"name":"leaderworkerset.x-k8s.io"}]}',
+    )
+    assert result.returncode != 0
+    assert "Component lws exists but cannot be used" in result.stderr
+    assert "its Service has no ready endpoints" in result.stderr
+    assert "helm upgrade" not in helm_log
+    assert marker is not None
+    data = marker["data"]
+    assert data["status"] == "failed"
+    assert data["component.lws.state"] == "unhealthy"
+    assert data["component.lws.versionVerified"] == "false"
+    assert data["op.lws.controller.state"] == "failed"
+
+
+def test_lws_controller_script_refuses_missing_api_group_before_upgrade(tmp_path):
+    from llm_d_lens.cluster import component_detection
+
+    plan = _plan(
+        gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
+    )
+    required = next(spec.required_version for spec in component_detection.component_specs(plan) if spec.key == "lws")
+    assert required
+    result, _kubectl_log, helm_log, marker, _generated = _run_lws_legacy_admin_script(
+        tmp_path / "lws-missing-api-group",
+        plan,
+        advisory_ids=("lws.controller",),
+        cluster_items="lws-system\x1flws-controller-manager\n",
+        label_version=required,
+        api_groups='{"groups":[{"name":"other.example"}]}',
+    )
+    assert result.returncode != 0
+    assert "Component lws exists but cannot be used" in result.stderr
+    assert "API group is not served" in result.stderr
+    assert "helm upgrade" not in helm_log
+    assert marker is not None
+    data = marker["data"]
+    assert data["component.lws.state"] == "unhealthy"
+    assert data["component.lws.versionVerified"] == "false"
+
+
+def test_lws_controller_script_plan_namespace_lws_system_still_guards_helm_release(tmp_path):
+    plan = _plan(
+        lensNamespace="lws-system",
+        gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
+    )
+    result, _kubectl_log, helm_log, marker, generated = _run_lws_legacy_admin_script(
+        tmp_path / "lws-plan-is-lws-system",
+        plan,
+        advisory_ids=("lws.controller",),
+        cluster_items="lws-system\x1flws-controller-manager\n",
+        label_version="v1.0.0",
+        helm_status_ok=False,
+    )
+    assert result.returncode != 0
+    assert "without a Helm release named lws; Lens refuses to create a duplicate" in result.stderr
+    assert "helm status lws --namespace lws-system" in helm_log
+    assert "helm upgrade" not in helm_log
+    script = generated.script
+    assert "  lws-system) ;;" in script.splitlines()
+    assert "Refusing to target namespace" in script
+    assert "not a Lens-owned namespace" in script
+    assert 'helm status lws --namespace "${LENS_TARGET_NS_' in script
+    assert marker is not None
+    data = marker["data"]
+    assert data["status"] == "failed"
+    assert data["op.lws.controller.state"] == "failed"
+
+
+def test_lws_controller_helm_apply_without_namespace_flag_appends_dynamic_namespace():
+    from dataclasses import replace
+
+    from llm_d_lens.cluster import remediation
+
+    plan = _plan(
+        gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
+    )
+    assert remediation._helm_namespace_argv(["helm", "upgrade", "--install", "lws", "chart"], "__PLACEHOLDER__") == [
+        "helm",
+        "upgrade",
+        "--install",
+        "lws",
+        "chart",
+        "--namespace",
+        "__PLACEHOLDER__",
+    ]
+
+    operations = _operations(plan)
+    controller = next(operation for operation in operations if operation.id == "lws.controller")
+    argv = list(controller.apply.argv)
+    namespace_index = argv.index("--namespace")
+    assert argv[namespace_index + 1] == plan.lens_namespace
+    del argv[namespace_index : namespace_index + 2]
+    assert remediation.extract_helm_upgrade_target(argv) == ("lws", "default")
+    without_namespace = replace(controller, apply=replace(controller.apply, argv=tuple(argv)))
+    updated = [without_namespace if operation.id == "lws.controller" else operation for operation in operations]
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=plan,
+        operations=updated,
+        admin_operation_ids=(),
+        advisory_operation_ids=("lws.controller",),
+        completed_operation_ids=("lws.namespace", "lws.crds"),
+        resolver=_fake_resolver,
+    )
+    script = generated.script
+    assert "Refusing to target namespace" in script
+    assert 'if ! helm status lws --namespace "${LENS_TARGET_NS_' in script
+    lws_upgrade = next(line for line in script.splitlines() if line.startswith("helm upgrade --install lws "))
+    assert '--namespace "${LENS_TARGET_NS_' in lws_upgrade
+    assert "--namespace default" not in lws_upgrade
+    assert 'recover_pending_helm_release lws "${LENS_TARGET_NS_' in script
+
+    mismatched_argv = list(argv) + ["--namespace", "other-ns"]
+    mismatched = replace(controller, apply=replace(controller.apply, argv=tuple(mismatched_argv)))
+    with pytest.raises(AdminScriptValidationError, match="does not match apply namespace"):
+        render_admin_operations_script(
+            cluster_id=CLUSTER_ID,
+            plan=plan,
+            operations=[mismatched if operation.id == "lws.controller" else operation for operation in operations],
+            admin_operation_ids=(),
+            advisory_operation_ids=("lws.controller",),
+            completed_operation_ids=("lws.namespace", "lws.crds"),
+            resolver=_fake_resolver,
+        )

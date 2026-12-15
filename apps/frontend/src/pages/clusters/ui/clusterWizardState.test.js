@@ -15,6 +15,8 @@ import {
     STORAGE_NAMESPACE_PREFIX,
     WIZARD_STEP_IDS,
     adminVerificationReady,
+    advisoryOperationActionable,
+    blockingAdminOperations,
     canExecuteOperationRun,
     canNavigateBackFromExecute,
     canRunPreflight,
@@ -23,6 +25,7 @@ import {
     clearResumeDraftId,
     clearResumeState,
     clusterDetailSyncForReport,
+    componentReportRendering,
     completeFailureAction,
     createResumeGate,
     defaultMonitoringNamespace,
@@ -34,6 +37,7 @@ import {
     handoffFallbackFromVerifyError,
     hfTokenSatisfiedForRun,
     hfTokenSecretValid,
+    isAdvisoryOperation,
     lensNamespaceValidationError,
     loadExecutionToken,
     loadResumeDraftId,
@@ -47,6 +51,7 @@ import {
     operationSkipped,
     reconcileNotRequiredSkips,
     operationProgressForLedger,
+    permissionAdvisoryOnly,
     permissionPanelVisible,
     planConfigFromWizardState,
     planExecutionRecovery,
@@ -57,6 +62,7 @@ import {
     plannedStorageVolumeName,
     preferredStorageCandidate,
     proxyFieldsFromCluster,
+    reportAdvisoryOperations,
     resolveLensNamespace,
     resolveStackRowStatus,
     resumeStepForPlan,
@@ -1518,6 +1524,9 @@ test('CreateClusterWizard wires self-healing refresh, forceVerify preflight, ban
     assert.match(source, /completeFailureAction\(nextError\)/);
     assert.match(source, /permissionPanelVisible\(refreshedReport\)/);
     assert.match(source, /permissionPanelVisible\(permissionReport\)/);
+    assert.match(source, /advisoryOperations=\{reportAdvisoryOperations\(permissionReport\)\}/);
+    assert.match(source, /advisoryOnly=\{permissionAdvisoryOnly\(permissionReport\)/);
+    assert.match(source, /const \{ tone, label: actionLabel \} = componentReportRendering\(component\);/);
     assert.match(source, /error\?\.code === 'operation_blocked'/);
 });
 
@@ -1614,6 +1623,286 @@ test('permissionPanelVisible matches PermissionHandoffPanel visibility rules', (
         permissionPanelVisible({ status: 'ready', adminOperations: [], blockedOperations: [{ id: 'gateway.exposure', executor: 'lens' }] }),
         true,
     );
+});
+
+test('advisory operations are non-blocking, keep the panel visible, and skip handoff loading', () => {
+    const advisory = [{
+        id: 'gateway.crds',
+        title: 'Upgrade Gateway API CRDs',
+        executor: 'admin',
+        missing: [],
+        advisoryReason: 'version-unverified',
+        adminActionable: true,
+    }];
+    const camelReport = {
+        status: 'ready',
+        sufficient: true,
+        planHash: 'plan-hash',
+        adminOperations: [],
+        blockedOperations: [],
+        advisoryOperations: advisory,
+        userOperations: [{ id: 'storage.pvc', title: 'Create the storage claim' }],
+    };
+    const snakeReport = {
+        status: 'ready',
+        sufficient: true,
+        planHash: 'plan-hash',
+        admin_operations: [],
+        blocked_operations: [],
+        advisory_operations: [{
+            id: 'gateway.crds',
+            title: 'Upgrade Gateway API CRDs',
+            executor: 'admin',
+            missing: [],
+            advisory_reason: 'version-unverified-no-admin-action',
+            admin_actionable: false,
+        }],
+    };
+    const mixedReport = {
+        ...camelReport,
+        status: 'admin_required',
+        sufficient: false,
+        adminOperations: [{ id: 'gateway.namespace', title: 'Create the gateway namespace' }],
+    };
+
+    assert.equal(permissionPanelVisible(camelReport), true);
+    assert.equal(permissionPanelVisible(snakeReport), true);
+    assert.equal(permissionPanelVisible({ status: 'ready', sufficient: true, adminOperations: [], blockedOperations: [] }), false);
+    assert.equal(permissionPanelVisible({ ...camelReport, advisoryOperations: [] }), false);
+
+    assert.equal(permissionAdvisoryOnly(camelReport), true);
+    assert.equal(permissionAdvisoryOnly(snakeReport), true);
+    assert.equal(permissionAdvisoryOnly(mixedReport), false);
+    assert.equal(permissionAdvisoryOnly({ status: 'admin_required', sufficient: false, adminOperations: [], advisoryOperations: advisory }), false);
+
+    // Advisory-only reports need no administrator handoff, token, or admin verification.
+    assert.equal(shouldLoadHandoff(camelReport), false);
+    assert.equal(shouldLoadHandoff(snakeReport), false);
+    assert.equal(shouldLoadHandoff(mixedReport), true);
+    assert.equal(canExecuteOperationRun({ reportStatus: camelReport.status }), true);
+    assert.equal(
+        wizardStepCanAdvance('review', {
+            ...FULL_STATE,
+            permissionsSufficient: true,
+            permissionsFresh: true,
+        }),
+        true,
+    );
+
+    assert.equal(reportAdvisoryOperations(camelReport).length, 1);
+    assert.equal(reportAdvisoryOperations(snakeReport).length, 1);
+    assert.equal(advisoryOperationActionable(advisory[0]), true);
+    assert.equal(advisoryOperationActionable(snakeReport.advisory_operations[0]), false);
+});
+
+test('advisory operation status entries are non-blocking and excluded from admin/missing checks', () => {
+    const report = {
+        status: 'ready',
+        sufficient: true,
+        adminOperations: [
+            { id: 'gateway.crds', title: 'Upgrade Gateway API CRDs', executor: 'admin', status: 'advisory' },
+        ],
+        blockedOperations: [
+            { id: 'llm-d.router.crds', title: 'Upgrade llm-d Router CRDs', status: 'advisory' },
+        ],
+        userOperations: [
+            { id: 'storage.pvc', title: 'Create the storage claim', status: 'advisory' },
+            { id: 'gateway.namespace', title: 'Create the gateway namespace' },
+        ],
+    };
+
+    assert.equal(isAdvisoryOperation(report.adminOperations[0]), true);
+    assert.equal(blockingAdminOperations(report).length, 0);
+    assert.equal(permissionPanelVisible(report), true);
+    assert.equal(permissionAdvisoryOnly(report), true);
+    assert.equal(shouldLoadHandoff(report), false);
+    assert.equal(reportAdvisoryOperations(report).length, 3);
+
+    assert.equal(operationDone({ 'gateway.crds': 'advisory' }, 'gateway.crds'), true);
+    assert.equal(operationSatisfied({
+        statuses: [{ key: 'gateway.crds', state: 'advisory' }],
+        operationId: 'gateway.crds',
+    }), true);
+    const progress = operationProgressForLedger(report, {});
+    assert.equal(progress.some((row) => row.key === 'gateway.crds'), false);
+    assert.equal(progress.some((row) => row.key === 'storage.pvc'), false);
+    assert.equal(progress.find((row) => row.key === 'gateway.namespace')?.state, 'pending');
+    const skips = reconcileNotRequiredSkips(new Set(['storage.pvc', 'gateway.namespace']), report);
+    assert.equal(skips.has('storage.pvc'), true);
+    assert.equal(skips.has('gateway.namespace'), false);
+});
+
+test('componentReportRendering keeps action precedence over unverified metadata', () => {
+    assert.deepEqual(
+        componentReportRendering({ action: 'error', state: 'version-mismatch', metadata: { versionVerified: false } }),
+        { tone: 'danger', label: 'Error' },
+    );
+    assert.deepEqual(
+        componentReportRendering({ action: 'upgrade', state: 'outdated', metadata: { versionVerified: false } }),
+        { tone: 'info', label: 'Will upgrade' },
+    );
+    assert.deepEqual(
+        componentReportRendering({ action: 'install', state: 'absent', metadata: { versionVerified: false } }),
+        { tone: 'info', label: 'Will install' },
+    );
+    assert.deepEqual(
+        componentReportRendering({ action: 'skip', state: 'skipped-existing', metadata: { versionVerified: false } }),
+        { tone: 'neutral', label: 'Version unverified' },
+    );
+    assert.deepEqual(
+        componentReportRendering({ action: 'admin', state: 'unknown', metadata: { versionVerified: false } }),
+        { tone: 'neutral', label: 'Version unverified' },
+    );
+    assert.deepEqual(
+        componentReportRendering({ action: 'skip', state: 'skipped-existing', metadata: { versionVerified: true } }),
+        { tone: 'success', label: 'Skip (existing)' },
+    );
+    assert.deepEqual(
+        componentReportRendering({ action: 'skip', state: 'skipped-existing', metadata: { source: 'admin-record' } }),
+        { tone: 'success', label: 'Reused admin verification' },
+    );
+    assert.deepEqual(
+        componentReportRendering({ action: 'admin', state: 'unknown' }),
+        { tone: 'warning', label: 'Needs admin' },
+    );
+});
+
+test('resolveStackRowStatus keeps unverified LWS and CRD prerequisites neutral and never reused', () => {
+    const lwsRow = { label: 'LeaderWorkerSet (LWS) controller', lws: true };
+    const unverifiedInspection = {
+        components: [{
+            key: 'lws',
+            state: 'skipped-existing',
+            metadata: { versionVerified: false },
+        }],
+    };
+    const unverified = resolveStackRowStatus(lwsRow, {
+        lwsStatus: { ready: true },
+        inspection: unverifiedInspection,
+    });
+    assert.deepEqual(unverified, {
+        state: 'unverified',
+        label: 'Version unverified',
+        tone: 'neutral',
+        spinning: false,
+        errorMessage: null,
+        tooltip: 'Presence is proven, but the installed version could not be verified',
+    });
+    assert.notEqual(unverified.tone, 'warning');
+    assert.notEqual(unverified.tone, 'danger');
+    assert.equal(reuseComponentLabel(unverifiedInspection, 'lws'), null);
+    assert.equal(componentReused(unverifiedInspection, 'lws'), false);
+
+    for (const component of [
+        { key: 'lws', state: 'unknown', metadata: { versionVerified: false } },
+        { key: 'lws', state: 'unknown' },
+        { key: 'lws', state: 'unreadable' },
+    ]) {
+        const status = resolveStackRowStatus(lwsRow, {
+            lwsStatus: { ready: true },
+            inspection: { components: [component] },
+        });
+        assert.equal(status.state, 'unverified', `${component.state} should be unverified`);
+        assert.equal(status.label, 'Version unverified');
+        assert.equal(status.tone, 'neutral');
+    }
+
+    const versionMismatch = resolveStackRowStatus(lwsRow, {
+        lwsStatus: { ready: true },
+        inspection: {
+            components: [{
+                key: 'lws',
+                state: 'version-mismatch',
+                detail: 'found 0.8.0 in lws-system, Lens requires 0.7.0',
+                metadata: { versionVerified: false },
+            }],
+        },
+    });
+    assert.equal(versionMismatch.state, 'failed');
+    assert.equal(versionMismatch.label, 'Version mismatch');
+    assert.equal(versionMismatch.tone, 'danger');
+    assert.match(versionMismatch.tooltip, /0\.8\.0/);
+
+    const outdated = resolveStackRowStatus(lwsRow, {
+        lwsStatus: { ready: true },
+        inspection: {
+            components: [{
+                key: 'lws',
+                state: 'outdated',
+                version: '0.6.0',
+                requiredVersion: '0.7.0',
+                detail: 'LeaderWorkerSet lws-controller-manager has installed version 0.6.0; Lens requires 0.7.0 and will upgrade it',
+                metadata: { versionVerified: false },
+            }],
+        },
+    });
+    assert.equal(outdated.state, 'to_be_upgraded');
+    assert.equal(outdated.label, 'Will upgrade');
+    assert.equal(outdated.tone, 'info');
+    assert.match(outdated.tooltip, /will upgrade/i);
+
+    for (const state of ['version-unknown', 'unhealthy']) {
+        const failed = resolveStackRowStatus(lwsRow, {
+            lwsStatus: { ready: true },
+            inspection: {
+                components: [{
+                    key: 'lws',
+                    state,
+                    detail: state === 'unhealthy' ? 'pod lws-controller-manager crashed' : 'no readable version',
+                    metadata: { versionVerified: false },
+                }],
+            },
+        });
+        assert.equal(failed.state, 'failed', `${state} should fail`);
+        assert.equal(failed.label, 'Failed');
+        assert.equal(failed.tone, 'danger');
+    }
+
+    const failedStatus = resolveStackRowStatus(lwsRow, {
+        lwsStatus: { ready: false, failed: true, message: 'helm install failed' },
+        inspection: unverifiedInspection,
+    });
+    assert.deepEqual(failedStatus, {
+        state: 'failed',
+        label: 'Failed',
+        tone: 'danger',
+        spinning: false,
+        errorMessage: 'helm install failed',
+        tooltip: 'helm install failed',
+    });
+
+    const verifiedReady = resolveStackRowStatus(lwsRow, {
+        lwsStatus: { ready: true },
+        inspection: {
+            components: [{
+                key: 'lws',
+                state: 'skipped-existing',
+                metadata: { versionVerified: true },
+            }],
+        },
+    });
+    assert.deepEqual(verifiedReady, {
+        state: 'ready',
+        label: 'Installed',
+        tone: 'success',
+        spinning: false,
+        errorMessage: null,
+        tooltip: null,
+    });
+
+    const crdRow = { label: 'Kubernetes Gateway API', value: 'v1.7.0', crd: 'gateway_api', reuseKey: 'gateway.crds' };
+    const crdInspection = {
+        components: [{
+            key: 'gateway.crds',
+            state: 'skipped-existing',
+            metadata: { versionVerified: false },
+        }],
+    };
+    const crdStatus = resolveStackRowStatus(crdRow, { inspection: crdInspection });
+    assert.equal(crdStatus.state, 'unverified');
+    assert.equal(crdStatus.label, 'Version unverified');
+    assert.equal(crdStatus.tone, 'neutral');
+    assert.equal(reuseComponentLabel(crdInspection, 'gateway.crds'), null);
 });
 
 test('monitoringValidationError and monitoringStepValid validate namespace, NodePorts, host, collisions, and URLs', () => {

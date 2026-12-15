@@ -1660,6 +1660,31 @@ def test_lws_operations_use_b_prime_metadata_and_helm_values():
     }
     assert controller.depends_on == ("lws.crds", "lws.namespace")
     assert controller.apply.wait[0].kind == "helm"
+    assert namespace.apply.manifests[0]["metadata"]["name"] == LENS_NAMESPACE
+    assert controller.namespace == LENS_NAMESPACE
+    assert controller.apply.namespace == LENS_NAMESPACE
+    assert controller.apply.owned_namespaces == ("lws-system",)
+    argv = list(controller.apply.argv)
+    assert argv[argv.index("--namespace") + 1] == LENS_NAMESPACE
+    assert controller.apply.wait[0].namespace == LENS_NAMESPACE
+    assert operations["lws.namespace"].component_key == f"namespace:{LENS_NAMESPACE}"
+
+
+def test_lws_controller_keeps_owned_namespace_when_plan_namespace_is_lws_system():
+    operations = _by_id(
+        build_operations(
+            _plan(lensNamespace="lws-system", stack={"lwsEnabled": True}),
+            cluster_id=CLUSTER_ID,
+        )
+    )
+
+    controller = operations["lws.controller"]
+    assert controller.namespace == "lws-system"
+    assert controller.apply.namespace == "lws-system"
+    assert controller.apply.owned_namespaces == ("lws-system",)
+    argv = list(controller.apply.argv)
+    assert argv[argv.index("--namespace") + 1] == "lws-system"
+    assert controller.apply.wait[0].namespace == "lws-system"
 
 
 def test_gateway_authz_is_a_manifest_operation_with_ssar_checks(monkeypatch):

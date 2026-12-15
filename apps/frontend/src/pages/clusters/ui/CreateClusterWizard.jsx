@@ -69,6 +69,7 @@ import {
     clearExecutionToken,
     clearResumeState,
     clusterDetailSyncForReport,
+    componentReportRendering,
     defaultLensNamespace,
     executeDisabledReason,
     hfTokenSatisfiedForRun,
@@ -108,13 +109,17 @@ import {
     shouldLoadHandoff,
     shouldShowSetupProgress,
     adminVerificationReady,
+    blockingAdminEntries,
+    blockingAdminOperations,
     canRunPreflight,
     completeFailureAction,
     createResumeGate,
     executionCompletedForPlan,
     executionFailureAction,
     handoffFallbackFromVerifyError,
+    permissionAdvisoryOnly,
     permissionPanelVisible,
+    reportAdvisoryOperations,
     verificationFailureAction,
     verificationBlocksRun,
     verifyRefreshesOperationLedger,
@@ -1540,7 +1545,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                     if (!preserveError) setHandoffError('');
                     setHandoffWarning('');
                     setExecutionBlocked(false);
-                    const verifiedAdminIds = (verifiedBody?.adminOperations || [])
+                    const verifiedAdminIds = blockingAdminEntries(verifiedBody?.adminOperations)
                         .map((entry) => (typeof entry === 'string' ? entry : entry?.id))
                         .filter(Boolean);
                     const needsLedgerRefresh = verifyRefreshesOperationLedger(currentToken, verified.token)
@@ -2645,7 +2650,10 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         hasHfToken: hasHfTokenForRun,
         adminVerified,
         hasToken: Boolean(executionToken),
-        hasAdminOperations: Boolean((permissionReport?.adminOperations || []).length || (handoffInfo?.adminOperations || []).length),
+        hasAdminOperations: Boolean(
+            blockingAdminOperations(permissionReport).length
+            || blockingAdminEntries(handoffInfo?.adminOperations).length,
+        ),
     });
     const showSetupProgress = shouldShowSetupProgress({
         finishing,
@@ -3279,7 +3287,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                         value: stackVersions?.k8s_lws,
                                         lws: true,
                                         reuseKey: 'lws',
-                                        help: 'Lens installs the Kubernetes SIGs LeaderWorkerSet controller during Execute. It provides the DisaggregatedSet API used by llm-d P/D deployments and runs in the lws-system namespace.',
+                                        help: 'Lens installs the Kubernetes SIGs LeaderWorkerSet controller in the Lens namespace during Execute. It provides the DisaggregatedSet API used by llm-d P/D deployments; a legacy installation in lws-system is upgraded in place.',
                                     },
                                     ...(reuseExtras
                                         ? [{
@@ -4166,31 +4174,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                             <div className="space-y-3">
                                 <ul className="divide-y divide-theme-border">
                                     {(componentReport.components || []).map((component) => {
-                                        const unverified = component.metadata?.versionVerified === false;
-                                        const tone = component.action === 'error'
-                                            ? 'danger'
-                                            : component.action === 'upgrade'
-                                                ? 'info'
-                                                : component.action === 'install'
-                                                    ? 'info'
-                                                    : component.action === 'skip'
-                                                        ? unverified
-                                                            ? 'neutral'
-                                                            : 'success'
-                                                        : 'warning';
-                                        const actionLabel = component.action === 'error'
-                                            ? 'Error'
-                                            : component.action === 'upgrade'
-                                                ? 'Will upgrade'
-                                                : component.action === 'install'
-                                                    ? 'Will install'
-                                                    : component.action === 'skip'
-                                                        ? unverified
-                                                            ? 'Version unverified'
-                                                            : component.metadata?.source === 'admin-record'
-                                                                ? 'Reused admin verification'
-                                                                : 'Skip (existing)'
-                                                        : 'Needs admin';
+                                        const { tone, label: actionLabel } = componentReportRendering(component);
                                         return (
                                             <li key={component.key} className="flex flex-wrap items-start justify-between gap-2 py-2 first:pt-0 last:pb-0">
                                                 <div className="min-w-0">
@@ -4337,6 +4321,8 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                         && (
                             <PermissionHandoffPanel
                                 report={permissionReport}
+                                advisoryOperations={reportAdvisoryOperations(permissionReport)}
+                                advisoryOnly={permissionAdvisoryOnly(permissionReport) && !componentReport?.pool?.adminRequired}
                                 script={remediationScript}
                                 filename={remediationInfo?.filename}
                                 instructions={remediationInfo?.instructions}

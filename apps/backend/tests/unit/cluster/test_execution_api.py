@@ -1783,6 +1783,248 @@ def test_record_component_installed_does_not_verify_crds_without_required_versio
     assert entry["version"] is None
 
 
+def test_record_component_installed_records_versioned_lws_metadata_and_clears_cache():
+    from types import SimpleNamespace
+
+    from llm_d_lens.cluster import component_detection
+
+    cluster = _cluster("executor-lws-record")
+    state = _store_plan_state(
+        cluster,
+        stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
+    )
+    required = next(
+        spec.required_version
+        for spec in component_detection.component_specs(state.plan, cluster_id=cluster.id)
+        if spec.key == "lws"
+    )
+    assert required
+    ClusterDao().mutate_component_detections(
+        cluster.id,
+        lambda _stored: {
+            "cache": {"planHash": "old", "components": {"lws": {"state": "outdated"}}},
+            "authoritative": {"lws": {"state": "outdated", "namespace": LENS_NAMESPACE}},
+        },
+    )
+    operation = SimpleNamespace(id="lws.controller", component_key="lws", namespace="lws-system")
+    execution._record_component_installed(cluster.id, operation, {})
+
+    stored = ClusterDao().get_component_detections(cluster.id) or {}
+    assert "cache" not in stored
+    entry = stored["authoritative"]["lws"]
+    assert entry["namespace"] == "lws-system"
+    assert entry["version"] == required
+    assert entry["requiredVersion"] == required
+    assert entry["metadata"] == {"versionVerified": True, "versionSource": "lens-apply"}
+
+
+@pytest.mark.asyncio
+async def test_execute_user_operation_upgrades_outdated_lws_in_lws_system_and_records_metadata():
+    from llm_d_lens.cluster import component_detection
+
+    cluster = _cluster("executor-lws-legacy-namespace")
+    state = _store_plan_state(
+        cluster,
+        stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
+    )
+    operation = next(
+        op for op in cluster_router.build_operations(state.plan, cluster_id=cluster.id) if op.id == "lws.controller"
+    )
+    assert operation.apply.owned_namespaces == ("lws-system",)
+    required = next(
+        spec.required_version
+        for spec in component_detection.component_specs(state.plan, cluster_id=cluster.id)
+        if spec.key == "lws"
+    )
+    assert required
+    outdated = {
+        "state": component_detection.COMPONENT_STATE_OUTDATED,
+        "action": "upgrade",
+        "namespace": "lws-system",
+        "version": "1.0.0",
+        "requiredVersion": required,
+        "metadata": {"versionVerified": False, "versionSource": "lws-deployment-label"},
+    }
+    ClusterDao().mutate_component_detections(
+        cluster.id,
+        lambda _stored: {
+            "cache": {
+                "planHash": state.plan_hash,
+                "components": {"lws": outdated},
+            }
+        },
+    )
+
+    class _Runner:
+        def __init__(self):
+            self.calls: list[tuple[str, ...]] = []
+
+        async def run(self, argv, *, input=None, timeout=None, **_kwargs):  # noqa: A002
+            command = tuple(str(item) for item in argv)
+            self.calls.append(command)
+            return CommandResult(command, 0, "", "")
+
+    runner = _Runner()
+    await execution.execute_user_operation(cluster.id, operation, runner=runner, detections={"lws": outdated})
+
+    guard = ("helm", "status", "lws", "--namespace", "lws-system")
+    guard_index = runner.calls.index(guard)
+    upgrade_index = next(index for index, call in enumerate(runner.calls) if call[:2] == ("helm", "upgrade"))
+    assert guard_index < upgrade_index
+    upgrade = runner.calls[upgrade_index]
+    assert upgrade[upgrade.index("--namespace") + 1] == "lws-system"
+    assert LENS_NAMESPACE not in upgrade
+    assert guard in runner.calls[upgrade_index + 1 :]
+    assert ("helm", "status", "lws", "--namespace", "lws-system", "-o", "json") in runner.calls
+
+    stored = ClusterDao().get_component_detections(cluster.id) or {}
+    assert "cache" not in stored
+    authoritative = stored["authoritative"]["lws"]
+    assert authoritative["namespace"] == "lws-system"
+    assert authoritative["version"] == required
+    assert authoritative["requiredVersion"] == required
+    assert authoritative["metadata"] == {"versionVerified": True, "versionSource": "lens-apply"}
+
+
+@pytest.mark.asyncio
+async def test_execute_outdated_lws_refuses_without_helm_release_before_upgrade():
+    from llm_d_lens.cluster import component_detection
+
+    cluster = _cluster("executor-lws-missing-release")
+    state = _store_plan_state(
+        cluster,
+        stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
+    )
+    operation = next(
+        op for op in cluster_router.build_operations(state.plan, cluster_id=cluster.id) if op.id == "lws.controller"
+    )
+    required = next(
+        spec.required_version
+        for spec in component_detection.component_specs(state.plan, cluster_id=cluster.id)
+        if spec.key == "lws"
+    )
+    outdated = {
+        "state": component_detection.COMPONENT_STATE_OUTDATED,
+        "action": "upgrade",
+        "namespace": "lws-system",
+        "version": "1.0.0",
+        "requiredVersion": required,
+    }
+
+    class _Runner:
+        def __init__(self):
+            self.calls: list[tuple[str, ...]] = []
+
+        async def run(self, argv, *, input=None, timeout=None, **_kwargs):  # noqa: A002
+            command = tuple(str(item) for item in argv)
+            self.calls.append(command)
+            if command[:2] == ("helm", "status"):
+                return CommandResult(command, 1, "", "Error: release: not found")
+            return CommandResult(command, 0, "", "")
+
+    runner = _Runner()
+    with pytest.raises(execution.OperationExecutionError) as error:
+        await execution.execute_user_operation(cluster.id, operation, runner=runner, detections={"lws": outdated})
+    assert error.value.code == "component_detection_failed"
+    assert "namespace 'lws-system'" in error.value.message
+    assert "named 'lws'" in error.value.message
+    assert "refuses to create a duplicate" in error.value.message
+    assert not any(call[:2] == ("helm", "upgrade") for call in runner.calls)
+    assert ("helm", "status", "lws", "--namespace", "lws-system") in runner.calls
+
+
+@pytest.mark.asyncio
+async def test_execute_outdated_lws_rejects_external_namespace_before_running_commands():
+    from llm_d_lens.cluster import component_detection
+
+    cluster = _cluster("executor-lws-external-reject")
+    state = _store_plan_state(
+        cluster,
+        stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
+    )
+    operation = next(
+        op for op in cluster_router.build_operations(state.plan, cluster_id=cluster.id) if op.id == "lws.controller"
+    )
+    required = next(
+        spec.required_version
+        for spec in component_detection.component_specs(state.plan, cluster_id=cluster.id)
+        if spec.key == "lws"
+    )
+    outdated = {
+        "state": component_detection.COMPONENT_STATE_OUTDATED,
+        "action": "upgrade",
+        "namespace": "other-ns",
+        "version": "1.0.0",
+        "requiredVersion": required,
+    }
+
+    class _Runner:
+        def __init__(self):
+            self.calls: list[tuple[str, ...]] = []
+
+        async def run(self, argv, *, input=None, timeout=None, **_kwargs):  # noqa: A002
+            command = tuple(str(item) for item in argv)
+            self.calls.append(command)
+            return CommandResult(command, 0, "", "")
+
+    runner = _Runner()
+    with pytest.raises(execution.OperationExecutionError) as error:
+        await execution.execute_user_operation(cluster.id, operation, runner=runner, detections={"lws": outdated})
+    assert error.value.code == "component_detection_failed"
+    assert "other-ns" in error.value.message
+    assert "not a Lens-owned namespace" in error.value.message
+    assert runner.calls == []
+
+
+@pytest.mark.asyncio
+async def test_execute_absent_lws_installs_in_plan_namespace_without_release_guard():
+    from llm_d_lens.cluster import component_detection
+
+    cluster = _cluster("executor-lws-fresh-install")
+    state = _store_plan_state(
+        cluster,
+        stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
+    )
+    operation = next(
+        op for op in cluster_router.build_operations(state.plan, cluster_id=cluster.id) if op.id == "lws.controller"
+    )
+    required = next(
+        spec.required_version
+        for spec in component_detection.component_specs(state.plan, cluster_id=cluster.id)
+        if spec.key == "lws"
+    )
+    absent = {
+        "state": component_detection.COMPONENT_STATE_ABSENT,
+        "namespace": LENS_NAMESPACE,
+    }
+
+    class _Runner:
+        def __init__(self):
+            self.calls: list[tuple[str, ...]] = []
+
+        async def run(self, argv, *, input=None, timeout=None, **_kwargs):  # noqa: A002
+            command = tuple(str(item) for item in argv)
+            self.calls.append(command)
+            return CommandResult(command, 0, "", "")
+
+    runner = _Runner()
+    await execution.execute_user_operation(cluster.id, operation, runner=runner, detections={"lws": absent})
+
+    upgrade_index = next(index for index, call in enumerate(runner.calls) if call[:2] == ("helm", "upgrade"))
+    upgrade = runner.calls[upgrade_index]
+    assert upgrade[upgrade.index("--namespace") + 1] == LENS_NAMESPACE
+    assert ("helm", "status", "lws", "--namespace", LENS_NAMESPACE) not in runner.calls[:upgrade_index]
+    assert ("helm", "status", "lws", "--namespace", LENS_NAMESPACE, "-o", "json") in runner.calls[:upgrade_index]
+    assert ("helm", "status", "lws", "--namespace", LENS_NAMESPACE) in runner.calls[upgrade_index + 1 :]
+
+    stored = ClusterDao().get_component_detections(cluster.id) or {}
+    authoritative = stored["authoritative"]["lws"]
+    assert authoritative["namespace"] == LENS_NAMESPACE
+    assert authoritative["version"] == required
+    assert authoritative["requiredVersion"] == required
+    assert authoritative["metadata"] == {"versionVerified": True, "versionSource": "lens-apply"}
+
+
 def test_executor_does_not_record_crds_when_the_before_snapshot_fails():
     import asyncio
     from dataclasses import replace
@@ -6072,6 +6314,8 @@ def test_complete_non_admin_marker_gateway_port_succeeds_with_unreadable_service
     monkeypatch.setattr(GatewayOpsService, "_probe_gateway_http", fake_probe)
     monkeypatch.setenv("LENS_MODEL_GATEWAY_PUBLIC_URL", "http://10.0.0.9:32617")
     monkeypatch.setattr(execution, "execute_lens_operation", _ORIGINAL_EXECUTE_LENS_OPERATION)
+    detection = _mutable_detection(monkeypatch)
+    detection["value"] = "skipped-existing"
 
     with TestClient(app) as client:
         stored = _store_plan(
@@ -6308,7 +6552,23 @@ def _mutable_detection(monkeypatch):
     mode = {"value": "absent"}
 
     async def fake(_cluster, state, **_kwargs):
-        return {spec.key: {"state": mode["value"]} for spec in component_detection.component_specs(state.plan)}
+        requirements = component_detection.versioned_component_requirements(state.plan)
+        results = {}
+        for spec in component_detection.component_specs(state.plan):
+            entry = {"state": mode["value"]}
+            requirement = requirements.get(spec.key)
+            if requirement is not None and mode["value"] in {"skipped-existing", "running", "installed"}:
+                metadata = {"versionVerified": True, "versionSource": "test"}
+                if requirement.kind == "crds" or requirement.required_crd_versions:
+                    pinned = {name: str(version) for name, version in requirement.required_crd_versions.items()}
+                    metadata["crdVersions"] = pinned
+                    metadata["requiredCrdVersions"] = pinned
+                else:
+                    entry["version"] = requirement.required_version
+                    entry["requiredVersion"] = requirement.required_version
+                entry["metadata"] = metadata
+            results[spec.key] = entry
+        return results
 
     monkeypatch.setattr(cluster_router, "_fresh_component_detections", fake)
     return mode
@@ -6544,7 +6804,7 @@ def test_complete_ignores_a_marker_listing_a_user_owned_secret_operation(monkeyp
     monkeypatch.setattr(execution, "execute_user_operation", noop_execute)
     monkeypatch.setattr(cluster_router, "check_namespace_operator_permissions", allowed)
     monkeypatch.setattr(cluster_router, "_reconcile_marker_live_prometheus", _keep_marker)
-    _mutable_detection(monkeypatch)
+    detection = _mutable_detection(monkeypatch)
     marker_holder: dict = {}
     monkeypatch.setattr(cluster_router, "_read_handoff_marker", _async_marker(marker_holder))
 
@@ -6568,6 +6828,7 @@ def test_complete_ignores_a_marker_listing_a_user_owned_secret_operation(monkeyp
         )
         # A marker that lists a user-owned Secret operation must not make it a
         # completed administrator operation.
+        detection["value"] = "skipped-existing"
         marker_holder.update(_marker_for(state, admin_operations))
         marker_holder["operations"].append("cache.hf-secret")
 
@@ -7260,17 +7521,17 @@ def test_a_done_operation_outside_the_optional_set_also_replays(monkeypatch):
         state = _stored_state(cluster.id)
         _mock_plan_evaluation(monkeypatch, _operation_report(state, status="ready"))
         token = execution.acquire(cluster.id)
-        assert execution.mark_operation(cluster.id, token, "gateway.crds", "user_done")
+        assert execution.mark_operation(cluster.id, token, "gateway.provider.0", "user_done")
         response = client.post(
-            f"/api/cluster/clusters/{cluster.id}/operations/gateway.crds/execute",
+            f"/api/cluster/clusters/{cluster.id}/operations/gateway.provider.0/execute",
             headers=_headers(stored["planHash"]),
         )
 
     assert response.status_code == 200, response.text
     body = response.json()
-    assert body["operationId"] == "gateway.crds"
+    assert body["operationId"] == "gateway.provider.0"
     assert body["status"] == "user_done"
-    assert body["executionOperations"] == {"gateway.crds": "user_done"}
+    assert body["executionOperations"] == {"gateway.provider.0": "user_done"}
 
 
 def test_admin_done_gateway_authz_replays_without_running_the_lens_apply(monkeypatch):
@@ -8369,3 +8630,98 @@ def test_async_operation_progress_row_survives_the_client_copy(monkeypatch):
     row = next(item for item in body["operations"] if item["id"] == "images.prepull")
     assert row["progressItems"] == [{"label": "vllm/vllm-openai:v0.30.0", "state": "pulling"}]
     assert row["detail"] == "Pulling images · 0 of 1 ready"
+
+
+def test_admin_handoff_verify_invalidates_the_fresh_component_detection_cache(monkeypatch):
+    cluster = _cluster("verify-invalidates-detection-cache")
+    with TestClient(app) as client:
+        stored = _store_plan(client, cluster)
+        state = _stored_state(cluster.id)
+        marker = {
+            "namespace": "default",
+            "name": f"lens-admin-handoff-{stored['planHash'][:16]}",
+            "status": "complete",
+            "verified": True,
+            "operations": ["gateway.namespace", "gateway.manifests"],
+        }
+        _mock_plan_evaluation(
+            monkeypatch,
+            _operation_report(
+                state,
+                status="admin_required",
+                admin_ids=("gateway.namespace", "gateway.manifests"),
+                marker=marker,
+            ),
+        )
+        ClusterDao().mutate_component_detections(
+            cluster.id,
+            lambda _current: {
+                "cache": {
+                    "planHash": state.plan_hash,
+                    "computedAt": datetime.now(UTC).isoformat(),
+                    "components": {},
+                },
+                "authoritative": {"gateway.crds": {"state": "installed", "versionVerified": True}},
+            },
+        )
+        verified = client.post(f"/api/cluster/clusters/{cluster.id}/admin-handoff/verify")
+
+    assert verified.status_code == 200, verified.text
+    stored_detections = ClusterDao().get_component_detections(cluster.id) or {}
+    assert "cache" not in stored_detections
+    assert stored_detections["authoritative"]["gateway.crds"] == {
+        "state": "installed",
+        "versionVerified": True,
+    }
+
+
+@pytest.mark.asyncio
+async def test_execute_outdated_lws_plan_namespace_lws_system_refuses_missing_release():
+    from llm_d_lens.cluster import component_detection
+
+    cluster = _cluster("executor-lws-plan-lws-system")
+    state = _store_plan_state(
+        cluster,
+        lensNamespace="lws-system",
+        gateway={"provider": "gke", "namespace": "lws-system", "name": "lens-gateway"},
+        stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
+    )
+    operation = next(
+        op for op in cluster_router.build_operations(state.plan, cluster_id=cluster.id) if op.id == "lws.controller"
+    )
+    assert operation.namespace == "lws-system"
+    assert operation.apply.namespace == "lws-system"
+    assert operation.apply.owned_namespaces == ("lws-system",)
+    required = next(
+        spec.required_version
+        for spec in component_detection.component_specs(state.plan, cluster_id=cluster.id)
+        if spec.key == "lws"
+    )
+    outdated = {
+        "state": component_detection.COMPONENT_STATE_OUTDATED,
+        "action": "upgrade",
+        "namespace": "lws-system",
+        "version": "1.0.0",
+        "requiredVersion": required,
+    }
+
+    class _Runner:
+        def __init__(self):
+            self.calls: list[tuple[str, ...]] = []
+
+        async def run(self, argv, *, input=None, timeout=None, **_kwargs):  # noqa: A002
+            command = tuple(str(item) for item in argv)
+            self.calls.append(command)
+            if command[:2] == ("helm", "status"):
+                return CommandResult(command, 1, "", "Error: release: not found")
+            return CommandResult(command, 0, "", "")
+
+    runner = _Runner()
+    with pytest.raises(execution.OperationExecutionError) as error:
+        await execution.execute_user_operation(cluster.id, operation, runner=runner, detections={"lws": outdated})
+    assert error.value.code == "component_detection_failed"
+    assert "namespace 'lws-system'" in error.value.message
+    assert "named 'lws'" in error.value.message
+    assert "refuses to create a duplicate" in error.value.message
+    assert not any(call[:2] == ("helm", "upgrade") for call in runner.calls)
+    assert ("helm", "status", "lws", "--namespace", "lws-system") in runner.calls

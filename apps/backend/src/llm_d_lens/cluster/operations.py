@@ -75,6 +75,7 @@ from llm_d_lens.storage.contracts import (
 )
 from llm_d_lens.versions import (
     LWS_CHART,
+    LWS_NAMESPACE,
     LWS_RELEASE,
     gateway_provider_version,
     inference_payload_processor_chart,
@@ -218,6 +219,9 @@ class OperationApply:
     skip_if_driver_ready: str | None = None
     #: Runtime NFD detection, NodeFeatureRule application, and Helm value overrides.
     nfd_coexistence: NfdCoexistence | None = None
+    #: Additional Lens-owned namespaces where an existing installation may be
+    #: upgraded in place (for example the legacy ``lws-system`` LWS namespace).
+    owned_namespaces: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1290,6 +1294,7 @@ def _lws_operations(plan: ProvisioningPlan) -> list[Operation]:
                     timeout_seconds=300,
                 ),
             ),
+            owned_namespaces=(LWS_NAMESPACE,),
         ),
         requirement=OperationRequirement(
             checks=_combine_checks(
