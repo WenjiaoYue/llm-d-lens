@@ -13,6 +13,7 @@ from llm_d_lens.configuration.router_compatibility import (
     compatible_router_values,
     compose_prefix_routing,
     configure_slice_routing,
+    plan_wide_ep_target_ports,
 )
 from llm_d_lens.infrastructure import yaml_dumps
 from llm_d_lens.versions import router_chart, router_chart_version
@@ -67,6 +68,7 @@ async def build_guide_deployment_bundle(
     prefix_routing=None,
     slice_routing="inherit",
     precise_routing: bool = False,
+    router_target_ports: list[int] | None = None,
 ) -> dict:
     if guide not in ROUTER_PATHS:
         raise ValueError("This Guide does not have a supported deployment bundle.")
@@ -101,7 +103,10 @@ async def build_guide_deployment_bundle(
             raise ValueError("Wide-EP requires a known accelerator profile for router selection.")
         variant_text = await read_source(f"guides/wide-ep/router/{profile.upstream_variant}.values.yaml")
         routing_assets.append(asset("router-accelerator.yaml", variant_text))
-        _merge(values, _mapping(variant_text))
+        _merge(values, _mapping(variant_text, allow_empty=True))
+        if router_target_ports:
+            # Wide-EP planning may run fewer data-parallel ranks per pod than upstream; route only to live ranks.
+            plan_wide_ep_target_ports(values, len(router_target_ports))
     if router_values.strip():
         _merge(values, _mapping(router_values))
     if guide == "precise-prefix-cache-routing":

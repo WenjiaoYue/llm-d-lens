@@ -165,7 +165,13 @@ Slices are retained. External scaling with multiple Slices is rejected. `sliceRo
 is `inherit` or `prefer`; the latter requires supported llm-d Router 1.0 single-EPP
 profiles and adds a soft prefill affinity scorer, not a strict routing guarantee.
 Official and remote custom sources render from fixed Git snapshots; external Kustomize
-dependencies must be vendored. Local inputs and referenced files are copied before
+dependencies must be vendored (remote directory paths resolve `kustomization.yaml`, and GitHub
+403/429 rate limits fall back to `git` before returning 503; set `GITHUB_TOKEN` to raise API
+quota). For `wide-ep`, `plan` also accepts `{role}DataParallelSize`,
+`{role}WideEpTensorParallelSize`, `{role}WideEpRanksPerPod`, `{role}WideEpReplicas` (`role` is
+`prefill` or `decode`) and `wideEpObjective` (`"min-accelerators"` or `"kv-headroom"`), returning
+per-role `placement`, `crossNode`, `accelerators`, `tensorParallelSize` and `ranksPerPod` in
+`summary.wideEp`, and `start_run` rechecks live per-node free accelerators before apply. Local inputs and referenced files are copied before
 rendering. Local provenance uses `revisionKind="content-snapshot"`, `snapshotChecksum`
 (SHA-256) and its first 40 hex characters in `commit`, not the dirty tree's Git HEAD.
 `POST /api/v1/configurations/render` accepts `candidate_config.disaggregated_set`,

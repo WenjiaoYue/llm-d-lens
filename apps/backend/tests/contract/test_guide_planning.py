@@ -496,6 +496,57 @@ async def test_remote_bundle_falls_back_to_flat_router_path(monkeypatch):
     assert any("/router/optimized-baseline.values.yaml" in url for url in fetched)
 
 
+@pytest.mark.asyncio
+async def test_remote_source_reads_a_directory_and_falls_back_to_git_when_rate_limited(monkeypatch, tmp_path):
+    from unittest.mock import AsyncMock
+
+    import httpx
+
+    commit = "b" * 40
+    (tmp_path / "guides/custom").mkdir(parents=True)
+    (tmp_path / "guides/custom/kustomization.yaml").write_text("resources: []\n")
+
+    async def fetch(url, _accept):
+        if "/commits/" in url:
+            response = httpx.Response(403, request=httpx.Request("GET", url))
+            response.raise_for_status()
+        if url.split("?")[0].endswith("/guides/custom"):
+            return '[{"type": "file", "name": "kustomization.yaml"}]'
+        return "kind: ConfigMap\n"
+
+    shell = []
+
+    class Shell:
+        async def run(self, argv, timeout=None):
+            shell.append(argv)
+            return type("Result", (), {"ok": True, "stdout": f"{commit}\trefs/heads/main\n"})()
+
+    monkeypatch.setattr(sources, "fetch_source", fetch)
+    monkeypatch.setattr(sources, "ShellClient", Shell)
+    monkeypatch.setattr(sources, "prism_temp_root", lambda _name: tmp_path / "cache")
+    monkeypatch.setattr(sources, "snapshot_guide_source", AsyncMock(return_value=tmp_path))
+    monkeypatch.setattr(sources, "validate_kustomize_dependencies", lambda *_args: {})
+    monkeypatch.setattr(sources, "command_output", AsyncMock(return_value="kind: Rendered\n"))
+    loaded = await sources.load_selected_manifests(
+        None, {"source": {"mode": "remote", "repository": "example/repo", "path": "guides/custom"}}
+    )
+    assert shell[0][:2] == ["git", "ls-remote"]
+    assert loaded["source"]["commit"] == commit
+    assert loaded["files"][0]["path"] == "guides/custom/kustomization.yaml"
+    assert loaded["rendered"] == "kind: Rendered\n"
+
+    class Failing(Shell):
+        async def run(self, argv, timeout=None):
+            return type("Result", (), {"ok": False, "stdout": ""})()
+
+    monkeypatch.setattr(sources, "ShellClient", Failing)
+    with pytest.raises(guide.GuideError) as error:
+        await sources.load_selected_manifests(
+            None, {"source": {"mode": "remote", "repository": "example/repo", "path": "guides/custom"}}
+        )
+    assert error.value.status == 503 and "GITHUB_TOKEN" in str(error.value)
+
+
 @pytest.mark.parametrize(
     ("operation", "loader", "status", "message"),
     [

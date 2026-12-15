@@ -111,6 +111,9 @@ export function configurationTopologyErrors({ guide, topologies }) {
 }
 
 export function expandConfigurationTopologies({ guide, replicaVariants, tensorParallelVariants, prefillReplicaVariants, prefillTensorParallelVariants, pdTopologyVariants = '', topologies, sweep, maxConfigurations = MAX_EVALUATION_CONFIGURATIONS }) {
+    if (guide === 'wide-ep' && sweep === undefined && topologies === undefined) {
+        return [{ prefillReplicaCount: 0, replicaCount: 1, prefillTpCount: 0, tpCount: 1, gpuCount: 0 }];
+    }
     if (sweep !== undefined) {
         const result = analyzeConfigurationSweep(sweep, maxConfigurations);
         if (result.errors.length) throw new Error(result.errors[0].message);

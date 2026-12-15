@@ -644,6 +644,7 @@ def plan_documents(
     requested: dict | None = None,
     *,
     cluster_vllm_image: str | None = None,
+    model_facts: dict | None = None,
 ) -> dict:
     requested = requested or {}
     try:
@@ -725,7 +726,8 @@ def plan_documents(
     model_argument = "/model-cache" if model_source == "shared-path" and host_path else model
     dual = requested.get("guide") == "pd-disaggregation"
     fixed_topology = requested.get("guide") == "wide-ep"
-    claims, tp_by_role, guide_by_role, planned_by_role = {}, {}, {}, {}
+    has_dual_roles = dual or {"prefill", "decode"}.issubset({workload["role"] for workload in workloads})
+    claims, tp_by_role, dp_by_role, guide_by_role, planned_by_role = {}, {}, {}, {}, {}
     guide_replicas = planned_replicas = accelerators_per_replica = cpu_per_replica = memory_per_replica = (
         nic_requests
     ) = 0
@@ -741,7 +743,9 @@ def plan_documents(
         target[key] = value
 
     def selected_value(role, suffix, flat):
-        return float(requested.get(role + suffix) or (requested.get(flat) if role == "serving" or not dual else 0) or 0)
+        return float(
+            requested.get(role + suffix) or (requested.get(flat) if role == "serving" or not has_dual_roles else 0) or 0
+        )
 
     unverified_device_classes: set[str] = set()
     for document_index, document in enumerate(documents):
@@ -849,6 +853,103 @@ def plan_documents(
                 )
         if template_accelerators:
             claims[role] = max(claims.get(role, 0), template_accelerators)
+
+    # Clusters on the device plugin (no DRA inventory) still publish the model and per-card memory as
+    # feature-discovery node labels named by the hardware profile.
+    label_model, label_memory = "", 0.0
+    if profile:
+        memory_labels = profile.planning.node_memory
+        for node in (cluster or {}).get("nodes", []):
+            labels = node.get("labels") or {}
+            label_model = label_model or next(
+                (str(labels[key]) for key in profile.planning.model_label_keys if labels.get(key)), ""
+            )
+            per_device = labels.get(memory_labels.get("per_device_label", ""), "")
+            if not label_memory and str(per_device).isdecimal():
+                label_memory = quantity_number(f"{per_device}{memory_labels.get('unit', '')}")
+    reported = cluster_accel.get("memoryGiB") or label_memory or machine_accel.get("memoryGiB") or 0
+    accelerator_model = cluster_accel.get("model") or label_model or machine_accel.get("model") or ""
+    accelerator_memory = reported or next(
+        (
+            entry["gib"]
+            for registered in all_profiles()
+            for entry in registered.planning.memory_models
+            if re.search(entry["pattern"], accelerator_model, re.IGNORECASE)
+        ),
+        0,
+    )
+    memory_source = "cluster-reported" if reported else "known-model-fallback" if accelerator_memory else None
+    if memory_source == "known-model-fallback":
+        warnings.append(
+            f"Accelerator memory was not reported by DRA; using the known {accelerator_memory} GiB "
+            f"capacity for {accelerator_model}."
+        )
+    wide_ep_plan = None
+    if fixed_topology:
+        from llm_d_lens.deploy.providers.wide_ep import _release, plan_wide_ep_topology
+
+        def repository(image: str) -> str:
+            name = image.split("@")[0]
+            return name.rsplit(":", 1)[0] if ":" in name.rsplit("/", 1)[-1] else name
+
+        guide_images = {
+            str(container.get("image") or "")
+            for workload in workloads
+            for container in workload["pod"].get("containers", [])
+            if is_model_server_container(container)
+        }
+        newer = [
+            candidate
+            for candidate in guide_images
+            if resolved_model_image
+            and not explicit_override
+            and repository(candidate) == repository(resolved_model_image)
+            and _release(candidate)
+            and _release(resolved_model_image)
+            and _release(candidate) > _release(resolved_model_image)
+        ]
+        if newer:
+            # Wide-EP flags need the Guide's newer release of the same runtime image.
+            warnings.append(
+                f"Using the Guide's runtime image {max(newer, key=_release)} instead of the older "
+                f"{resolved_model_image}, which lacks the Wide-EP flags."
+            )
+            resolved_model_image = max(newer, key=_release)
+
+        def node_count(values: dict) -> int | None:
+            counts = [values.get(profile.id)] if profile else list(values.values())
+            if any(count is None for count in counts):
+                return None
+            count = sum(counts)
+            return min(count, len(devices)) if devices else count
+
+        wide_ep_nodes = [
+            {
+                "name": node.get("name"),
+                "capacity": node_count(node.get("accelerators") or {}),
+                "free": node_count(node.get("freeAccelerators") or {}) if node.get("freeAccelerators") else None,
+            }
+            for node in (cluster or {}).get("nodes", [])
+            if not target_node or node.get("name") == target_node
+        ]
+        wide_ep_plan = plan_wide_ep_topology(
+            workloads,
+            documents=documents,
+            claim_counts=claims,
+            model=model,
+            facts=model_facts,
+            profile=profile,
+            accelerator_model=accelerator_model,
+            accelerator_memory=accelerator_memory,
+            available=available,
+            nodes=wide_ep_nodes,
+            resource_basis=basis,
+            image=resolved_model_image,
+            requested=requested,
+            replace=replace,
+            errors=errors,
+            warnings=warnings,
+        )
 
     for workload in workloads:
         spec = workload["spec"]
@@ -1050,16 +1151,23 @@ def plan_documents(
             for container_index, container in enumerate(workload["pod"].get("containers", [])):
                 if not is_model_server_container(container):
                     continue
-                selected = [item for item in overrides if item["target"] in {"both", role if dual else "decode"}]
+                selected = [
+                    item for item in overrides if item["target"] in {"both", role if has_dual_roles else "decode"}
+                ]
                 before = deepcopy(container)
                 tp = selected_value(role, "TensorParallelSize", "tensorParallelSize")
                 if fixed_topology:
-                    from llm_d_lens.configuration.manifest_facts import manifest_tensor_parallel_size
+                    from llm_d_lens.configuration.manifest_facts import (
+                        manifest_data_parallel_size,
+                        manifest_tensor_parallel_size,
+                    )
 
                     source_tp = manifest_tensor_parallel_size(container)
                     if tp and tp != source_tp:
                         errors.append(f"Wide-EP requires {role} TP={source_tp} in the selected source topology.")
                     tp_by_role[role] = tensor_parallel = source_tp
+                    with contextlib.suppress(ValueError):
+                        dp_by_role[role] = manifest_data_parallel_size(workload, container)
                     tp = 0
                 if profile and tp > 0:
                     for group in ("limits", "requests"):
@@ -1127,26 +1235,15 @@ def plan_documents(
         errors.append(
             f"Requested TP={tensor_parallel}, but the selected Guide has no usable DRA ResourceClaimTemplate."
         )
-    reported = cluster_accel.get("memoryGiB") or machine_accel.get("memoryGiB") or 0
-    accelerator_model = cluster_accel.get("model") or machine_accel.get("model") or ""
-    accelerator_memory = reported or next(
-        (
-            entry["gib"]
-            for registered in all_profiles()
-            for entry in registered.planning.memory_models
-            if re.search(entry["pattern"], accelerator_model, re.IGNORECASE)
-        ),
-        0,
-    )
-    memory_source = "cluster-reported" if reported else "known-model-fallback" if accelerator_memory else None
-    if memory_source == "known-model-fallback":
-        warnings.append(
-            f"Accelerator memory was not reported by DRA; using the known {accelerator_memory} GiB "
-            f"capacity for {accelerator_model}."
-        )
     weight_memory = model_estimate["estimatedWeightMemoryGiB"]
     recommended_tp = (
-        max(1, math.ceil(weight_memory / (accelerator_memory * 0.9))) if weight_memory and accelerator_memory else None
+        None
+        if fixed_topology
+        else (
+            max(1, math.ceil(weight_memory / (accelerator_memory * 0.9)))
+            if weight_memory and accelerator_memory
+            else None
+        )
     )
     if recommended_tp:
         roles = ("prefill", "decode") if dual else ("serving",)
@@ -1167,7 +1264,7 @@ def plan_documents(
                     f"Estimated model weight memory {weight_memory} GiB exceeds {label}={role_tp} "
                     f"accelerator memory {accelerator_memory * float(role_tp)} GiB."
                 )
-    else:
+    elif not wide_ep_plan:
         warnings.append(model_estimate["assumption"])
     runtime_class = runtime_class_for_accelerator(cluster, requested.get("accelerator", ""))
     if runtime_class:
@@ -1237,6 +1334,7 @@ def plan_documents(
             "plannedReplicas": planned_replicas or guide_replicas or None,
             "tensorParallelSize": tensor_parallel,
             "tensorParallelSizeByRole": tp_by_role,
+            "dataParallelSizeByRole": dp_by_role,
             "guideReplicasByRole": guide_by_role,
             "plannedReplicasByRole": planned_by_role,
             "acceleratorsPerReplica": accelerators_per_replica,
@@ -1256,6 +1354,8 @@ def plan_documents(
             "recommendedTensorParallelSize": recommended_tp,
             "maxRecommendedReplicas": math.floor(available / (recommended_tp or tensor_parallel)),
             "requestedAccelerators": demand,
+            "runtimeImage": resolved_model_image,
+            "wideEp": wide_ep_plan,
         },
     }
 
@@ -1662,7 +1762,13 @@ async def prepare(request: Request):
     description=(
         "Render official, local or remote Guide inputs and validate resource and runtime settings. Optional "
         "disaggregatedSet selects slices, placementPolicy and soft sliceRouting. Official expectedSourceCommit "
-        "rejects source drift. Returns rendered manifests, saved Router inputs and workloadSummary; DS plans with "
+        "rejects source drift. For wide-ep, Lens sizes per-role DP/EP ranks from model weights, expert count, "
+        "accelerator memory and free accelerators per node, choosing the fewest cards then pods by default "
+        "(wideEpObjective kv-headroom picks the most ranks that fit). Per-role overrides: "
+        "{role}DataParallelSize, {role}WideEpTensorParallelSize, {role}WideEpRanksPerPod and "
+        "{role}WideEpReplicas; invalid or unplaceable values return errors. summary.wideEp reports ranks, "
+        "TP, pods, accelerators and per-pod node placement; dense models are rejected. "
+        "Returns rendered manifests, saved Router inputs and workloadSummary; DS plans with "
         "a cluster session also return sliceCapacity, per-placement Slice ceilings for the rendered roles (an "
         "estimate, null when inventory is unavailable). This is a reusable configuration, not an executable "
         "reviewed deployment plan. No Kubernetes resources are created. "
@@ -1743,8 +1849,19 @@ async def plan_resources(request: Request, body: dict):
             machine = dict(machine, accelerator=detected_cluster["accelerator"])
         render_started = time.monotonic()
         documents = [document for document in yaml.safe_load_all(manifest["rendered"]) if document]
+        model_facts = None
+        if guide == "wide-ep":
+            from llm_d_lens.deploy.providers.wide_ep import fetch_wide_ep_model_facts
+
+            model_facts = await measure("model_facts", fetch_wide_ep_model_facts(model))
         planned = plan_documents(
-            documents, model, machine, detected_cluster, body, cluster_vllm_image=cluster_vllm_image
+            documents,
+            model,
+            machine,
+            detected_cluster,
+            body,
+            cluster_vllm_image=cluster_vllm_image,
+            model_facts=model_facts,
         )
         try:
             body, optimization_decisions = resolve_optimization_policy(body, planned["documents"])
@@ -1901,6 +2018,7 @@ async def plan_resources(request: Request, body: dict):
                         prefix_routing=body.get("prefixRouting"),
                         slice_routing=ds_settings.get("sliceRouting", "inherit"),
                         precise_routing=precise_composed,
+                        router_target_ports=(planned["summary"].get("wideEp") or {}).get("routerTargetPorts"),
                     ),
                 )
             except (TypeError, ValueError) as error:

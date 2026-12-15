@@ -442,6 +442,37 @@ def manifest_tensor_parallel_size(container: dict) -> int:
     return int(value)
 
 
+def manifest_data_parallel_size(
+    workload: dict[str, Any], container: dict[str, Any], deployment_name: str = "guide"
+) -> int:
+    tokens = _invocation_tokens(container, deployment_name)
+    value = _argument_value(tokens, {"--data-parallel-size"}, deployment_name)
+    if value is _MISSING:
+        return 1
+    raw = str(value).strip()
+    env = _environment(container, deployment_name)
+    if raw in {"$DP_SIZE", "${DP_SIZE}"}:
+        raw = str(env.get("DP_SIZE") or "").strip()
+    elif re.fullmatch(
+        r"\$\(\(\s*(?:\$\{?LWS_GROUP_SIZE\}?|LWS_GROUP_SIZE)\s*\*\s*(?:\$\{?DP_SIZE_LOCAL\}?|DP_SIZE_LOCAL)\s*\)\)",
+        raw,
+    ):
+        group_size = (workload.get("spec") or {}).get("leaderWorkerTemplate", {}).get("size", 1)
+        dp_local = str(env.get("DP_SIZE_LOCAL") or "").strip()
+        if (
+            not isinstance(group_size, bool)
+            and isinstance(group_size, int)
+            and group_size >= 1
+            and dp_local.isascii()
+            and dp_local.isdecimal()
+            and int(dp_local) >= 1
+        ):
+            return group_size * int(dp_local)
+    if not raw.isascii() or not raw.isdecimal() or int(raw) < 1:
+        raise ValueError(f"model server {deployment_name} data parallel size is invalid: {value!r}")
+    return int(raw)
+
+
 def _environment(container: dict[str, Any], deployment_name: str) -> dict[str, str | None]:
     entries = container.get("env") or []
     if not isinstance(entries, list):
@@ -579,10 +610,18 @@ def validate_estimate_configuration(content: dict[str, Any], manifest: str) -> N
         for workload, container in matching:
             name = workload["name"]
             tokens = _invocation_tokens(container, name)
-            for flag, expected in (("pipeline-parallel-size", role.pp), ("data-parallel-size", role.dp)):
-                actual = _argument_value(tokens, {f"--{flag}"}, name)
-                if (1 if actual is _MISSING else int(str(actual))) != expected:
-                    raise ValueError(f"Simulation {flag} differs from the rendered manifest")
+            pp_raw = _argument_value(tokens, {"--pipeline-parallel-size"}, name)
+            actual_pp = (
+                1
+                if pp_raw is _MISSING
+                else int(str(pp_raw))
+                if str(pp_raw).isascii() and str(pp_raw).isdecimal()
+                else -1
+            )
+            if actual_pp != role.pp:
+                raise ValueError("Simulation pipeline-parallel-size differs from the rendered manifest")
+            if manifest_data_parallel_size(workload, container, name) != role.dp:
+                raise ValueError("Simulation data-parallel-size differs from the rendered manifest")
             expert = _argument_value(tokens, {"--enable-expert-parallel"}, name)
             if role.expert_parallel or expert is not _MISSING:
                 _validate_argument(tokens, name, "enable-expert-parallel", str(role.expert_parallel).lower())

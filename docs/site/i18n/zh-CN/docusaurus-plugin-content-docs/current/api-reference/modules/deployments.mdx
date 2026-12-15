@@ -142,7 +142,12 @@ Guide 默认角色估算，不是预留。
 合法多 Slice 不会被改写为 1；多 Slice 与 External 扩缩容组合被拒绝。`sliceRouting`
 为 `inherit` 或 `prefer`；后者要求受支持的 llm-d Router 1.0 单 EPP profile，添加 prefill
 软亲和评分器，不保证严格同 Slice 路由。官方和远程自定义源从固定 Git 快照渲染；外部
-Kustomize 依赖必须纳入源码。本地输入及引用文件先复制再渲染，来源标记
+Kustomize 依赖必须纳入源码（远程目录路径会自动解析 `kustomization.yaml`，GitHub 403/429 限流先回退到
+`git` 再返回 503；设置 `GITHUB_TOKEN` 可提高配额）。对于 `wide-ep`，`plan` 还接受
+`{role}DataParallelSize`、`{role}WideEpTensorParallelSize`、`{role}WideEpRanksPerPod`、
+`{role}WideEpReplicas`（`role` 为 `prefill` 或 `decode`）与 `wideEpObjective`（`"min-accelerators"` 或
+`"kv-headroom"`），在 `summary.wideEp` 中返回各角色的 `placement`、`crossNode`、`accelerators`、
+`tensorParallelSize` 与 `ranksPerPod`，且 `start_run` 会在 apply 前复查实时每节点空闲加速器。本地输入及引用文件先复制再渲染，来源标记
 `revisionKind="content-snapshot"`、`snapshotChecksum`（SHA-256），`commit` 为该哈希前 40 位，
 不是脏工作树的 Git HEAD。
 `POST /api/v1/configurations/render` 接收 `candidate_config.disaggregated_set`，

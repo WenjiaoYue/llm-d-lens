@@ -202,6 +202,53 @@ def apply_runtime_overrides(container: dict, overrides: list[dict]):
             container["args"] = [*args, f"--{name}" + (f"={value}" if value != "" else "")]
 
 
+def remove_runtime_argument(container: dict, name: str) -> bool:
+    """Remove every ``--name`` (with its value, if any) from the model-server invocation."""
+    script = shell_script(container)
+    if not script:
+        removed = False
+        for key in ("command", "args"):
+            parts = container.get(key) or []
+            index = len(parts) - 1
+            while index >= 0:
+                token = str(parts[index])
+                if token == f"--{name}":
+                    has_value = index + 1 < len(parts) and not str(parts[index + 1]).startswith("--")
+                    del parts[index : index + (2 if has_value else 1)]
+                    removed = True
+                elif token.startswith(f"--{name}="):
+                    del parts[index]
+                    removed = True
+                index -= 1
+        return removed
+    parts, script_index = script
+    text = parts[script_index]
+    words = shell_words(text)
+    spans = []
+    for word_index, (word, start, end) in enumerate(words):
+        if word.startswith(f"--{name}="):
+            spans.append((start, end))
+        elif word == f"--{name}":
+            following = words[word_index + 1] if word_index + 1 < len(words) else None
+            has_value = following and not following[0].startswith("--")
+            spans.append((start, following[2] if has_value else end))
+    for start, end in reversed(spans):
+        line_start = text.rfind("\n", 0, start) + 1
+        line_end = text.find("\n", end)
+        line_end = len(text) if line_end < 0 else line_end
+        rest = text[end:line_end].strip()
+        if not text[line_start:start].strip() and rest in {"", "\\"}:
+            # The flag owns the whole line: drop it, and keep the previous line's continuation valid.
+            head = text[:line_start]
+            if rest == "" and head.rstrip().endswith("\\"):
+                head = head.rstrip()[:-1].rstrip() + "\n"
+            text = head + text[line_end + 1 :]
+        else:
+            text = text[:start].rstrip(" ") + " " + text[end:].lstrip(" ")
+    parts[script_index] = text
+    return bool(spans)
+
+
 def configure_model_server(container: dict, model: str, tp: int, identity: str, precise: bool):
     script = shell_script(container)
     command, args = container.get("command") or [], container.get("args") or []

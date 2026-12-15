@@ -109,6 +109,46 @@ def test_placeholders_accept_only_shell_references_defined_by_their_container():
         "${TP_SIZE}",
         "REPLACE_MODEL_SERVER_IMAGE",
     ]
+    lws_container = {
+        "name": "vllm",
+        "command": ["/bin/bash", "-c"],
+        "args": [
+            "START_RANK=$(( ${LWS_WORKER_INDEX:-0} * DP_SIZE_LOCAL ))\n"
+            "exec vllm serve m --data-parallel-address ${LWS_LEADER_ADDRESS} --data-parallel-start-rank ${START_RANK}"
+        ],
+        "env": [{"name": "DP_SIZE_LOCAL", "value": "8"}],
+    }
+    lws_doc = {
+        "kind": "DisaggregatedSet",
+        "spec": {
+            "roles": [
+                {
+                    "name": "prefill",
+                    "spec": {"leaderWorkerTemplate": {"workerTemplate": {"spec": {"containers": [lws_container]}}}},
+                }
+            ]
+        },
+    }
+    assert list(composition.unresolved_placeholders([lws_doc])) == []
+    assert list(
+        composition.unresolved_placeholders(
+            [
+                {
+                    "kind": "Deployment",
+                    "spec": {
+                        "template": {
+                            "spec": {"containers": [{"name": "vllm", "args": ["--addr", "${LWS_LEADER_ADDRESS}"]}]}
+                        }
+                    },
+                }
+            ]
+        )
+    ) == ["${LWS_LEADER_ADDRESS}"]
+    lws_with_bad_sidecar = deepcopy(lws_doc)
+    lws_with_bad_sidecar["spec"]["roles"][0]["spec"]["leaderWorkerTemplate"]["workerTemplate"]["spec"][
+        "containers"
+    ].append({"name": "sidecar", "args": ["echo ${START_RANK}"]})
+    assert list(composition.unresolved_placeholders([lws_with_bad_sidecar])) == ["${START_RANK}"]
 
 
 def test_bind_model_points_hf_hub_cache_at_mounted_model_cache():

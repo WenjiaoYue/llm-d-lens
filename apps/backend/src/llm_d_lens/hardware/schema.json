@@ -296,6 +296,19 @@
         },
         "default_backend": { "type": "string" },
         "device_class_allow_pattern": { "type": "string" },
+        "wide_ep_kernel_models": { "$ref": "#/$defs/string_list" },
+        "wide_ep_environment": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["pattern", "env"],
+            "properties": {
+              "pattern": { "type": "string", "minLength": 1 },
+              "env": { "$ref": "#/$defs/string_map" }
+            }
+          }
+        },
         "discovery": { "type": "object" },
         "memory_models": {
           "type": "array",

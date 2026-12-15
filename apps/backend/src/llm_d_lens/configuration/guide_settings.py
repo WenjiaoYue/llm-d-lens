@@ -12,7 +12,24 @@ import yaml
 from llm_d_lens.infrastructure import yaml_dumps
 
 from .manifest_facts import _invocation_tokens, _option, is_model_server_container
-from .router_compatibility import compatible_router_values, compose_prefix_routing, configure_slice_routing
+from .router_compatibility import (
+    compatible_router_values,
+    compose_prefix_routing,
+    configure_slice_routing,
+    plan_wide_ep_target_ports,
+)
+
+
+def _nested_containers(value: Any):
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key in {"containers", "initContainers"} and isinstance(item, list):
+                yield from (container for container in item if isinstance(container, dict))
+            else:
+                yield from _nested_containers(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _nested_containers(item)
 
 
 def _rdma_device_class(content: dict) -> str | None:
@@ -22,8 +39,10 @@ def _rdma_device_class(content: dict) -> str | None:
     return profile.dranet_device_class if profile else None
 
 
-def _mapping(text: str) -> dict:
+def _mapping(text: str, *, allow_empty: bool = False) -> dict:
     value = yaml.safe_load(text)
+    if value is None and allow_empty:
+        return {}
     if not isinstance(value, dict):
         raise ValueError("Router values must be a YAML mapping")
     return value
@@ -113,7 +132,17 @@ def validate_guide_settings(content: dict[str, Any], manifest: str, guide: str) 
         raise ValueError("Deployment bundle requires original and effective router values")
     expected = _merge(_mapping(layers["router-base.yaml"]), _mapping(layers["router-guide.yaml"]))
     if guide == "wide-ep" and "router-accelerator.yaml" in layers:
-        _merge(expected, _mapping(layers["router-accelerator.yaml"]))
+        _merge(expected, _mapping(layers["router-accelerator.yaml"], allow_empty=True))
+    if guide == "wide-ep":
+        local_sizes = [
+            int(entry["value"])
+            for container in _nested_containers(documents)
+            if is_model_server_container(container)
+            for entry in container.get("env") or []
+            if entry.get("name") == "DP_SIZE_LOCAL" and str(entry.get("value", "")).isdecimal()
+        ]
+        if local_sizes:
+            plan_wide_ep_target_ports(expected, min(local_sizes))
     if router_values.strip():
         _merge(expected, _mapping(router_values))
     if guide == "precise-prefix-cache-routing":

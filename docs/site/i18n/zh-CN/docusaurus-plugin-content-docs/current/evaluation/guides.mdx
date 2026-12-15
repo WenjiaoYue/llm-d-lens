@@ -76,14 +76,25 @@ displayed_sidebar: docsSidebar
 
 ## 测试宽专家并行（Wide-EP）
 
-1. 按该方案已验证的拓扑创建 **wide-ep** 配置（NVIDIA：DisaggregatedSet DP16/DP16；
-   Intel XPU：LeaderWorkerSet TP2/TP2 with EP）。
+1. 创建 **wide-ep** 配置（NVIDIA：DisaggregatedSet；Intel XPU：带 EP 的 LeaderWorkerSet）。
+   Lens 根据模型权重、专家数、加速器显存和每节点空闲加速器数为各角色规划拓扑，并对 prefill 与 decode
+   的所有 Pod 做跨节点联合装箱。默认目标（**Fewest accelerators**，`wideEpObjective="min-accelerators"`）
+   依次优先最少总卡数、最少 Pod 数、最接近指南原值的 TP；**Most KV cache headroom**（`kv-headroom`）在联合装箱仍能放下时尽量增加 rank；
+   H200 上的 DeepSeek-R1 保持指南的 DP16/DP16。每个角色的 **DP/EP ranks**、**TP per rank**（仅 Intel XPU 等单 Pod 单 rank 布局可调）、
+   **ranks per pod** 与 **replicas** 可覆盖推荐值：非法或无法装箱的值会被拒绝，不能整除专家数的 rank 会给出专家分布不均警告，
+   低于显存推荐值会给出 KV 缓存紧张警告。稠密模型以及权重无法放入单卡显存预算的不可扩缩指南清单会被拒绝。
+   当硬件 profile 默认镜像早于指南所需参数时，若用户未手动指定镜像，Lens 会自动采用指南镜像。
+   在无法运行 DeepEP 和 DeepGEMM 内核的加速器（例如 A100）上，Lens 改用
+   `--all2all-backend allgather_reducescatter`，移除 DeepGEMM 并给出警告。对 Intel XPU 的 `base` 变体（单 Pod 单 rank），
+   当单节点空闲 XPU 放不下 TP8 时，Lens 会调整每 Pod 的 TP（`TP_SIZE`、`CCL_LOCAL_SIZE` 和 DRA XPU 数量；RDMA 网卡请求不变）并给出警告。
+   `xpu-ci` 变体保持固定拓扑。受 vLLM 启动时固定 DP/EP 规模限制，不支持运行中扩缩 rank；扩容请增加 **replicas**，或重新规划并重新部署。
+   执行部署 apply 前，Lens 会按实时每节点空闲加速器重新联合装箱，若已放不下则直接拦截部署。
 2. 添加加速器总量相同的聚合部署作为基线，并保留 **direct-vllm** 作为必需对照。
 3. 使用互不相同、不共享前缀的提示词并发发送，避免某个 DP rank 因前缀缓存亲和而被固定；
    使用 **Add matrix** 设置并发阶段（例如先 8/32，再 32/64 请求）。
-4. 比较各 DP rank 的专家/负载均衡、P/D 路由决策，以及 TTFT/ITL 的权衡。
+4. 比较各端点的负载均衡、P/D 路由决策，以及跨 worker 的 TTFT/ITL 权衡。
 
-校验会检查 Prefill 和 Decode 角色发现、KV 传输路径和各 rank 指标，确认结果可信。
+校验会检查清单拓扑事实、工作负载角色发现，以及路由器和模型服务就绪状态（在 P/D 分离变体中还会检查 P/D 路由与 KV 传输），不会强制校验各 DP rank 指标的完整性或均衡性。
 
 ## 保持比较条件一致
 

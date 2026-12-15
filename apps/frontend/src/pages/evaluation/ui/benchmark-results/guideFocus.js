@@ -35,4 +35,13 @@ export const GUIDE_FOCUS = {
         series: [['kv_restore_bytes_per_second', 'KV restore'], ['kv_offload_bytes_per_second', 'KV offload']], unit: 'bytes/s',
         workload: 'Revisit prefixes after the reusable working set exceeds HBM capacity; high occupancy by itself is insufficient.',
     },
+    'wide-ep': {
+        label: 'Wide Expert Parallelism',
+        title: 'Rank load balance & generation latency',
+        objective: 'Spread concurrent requests across DP/EP workers while keeping generation latency stable.',
+        primary: ['ttft', 'itl', 'tpot', 'tokenLoadCv'],
+        supporting: ['queue', 'hbmUsage', 'prefillQueue', 'decodeQueue', 'prefillRunning', 'decodeRunning', 'prefillGpu', 'decodeGpu', 'transferLatency', 'transferRate', 'transferBandwidth', 'transferFailures'],
+        series: [['queue_depth', 'Waiting requests'], ['prefill_waiting_requests', 'Prefill queue'], ['decode_waiting_requests', 'Decode queue']], unit: 'requests',
+        workload: 'Send concurrent distinct prompts so prefix affinity does not pin load to one DP rank.',
+    },
 };

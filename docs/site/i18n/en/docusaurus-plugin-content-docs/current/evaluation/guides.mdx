@@ -81,16 +81,35 @@ or shared-prefix length to test whether CPU caching helps under pressure.
 
 ## Test wide expert parallelism
 
-1. Create a **wide-ep** configuration at this guide's validated topology (NVIDIA: DisaggregatedSet
-   DP16/DP16; Intel XPU: LeaderWorkerSet TP2/TP2 with EP).
+1. Create a **wide-ep** configuration (NVIDIA: DisaggregatedSet; Intel XPU: LeaderWorkerSet with EP).
+   Lens sizes each role's topology from the model weights, expert count, accelerator memory and
+   per-node free accelerators, packing prefill and decode Pods jointly across worker nodes. By
+   default (**Fewest accelerators**, `wideEpObjective="min-accelerators"`) it picks the fewest
+   total cards, then fewest Pods, then TP closest to the Guide; **Most KV cache headroom**
+   (`kv-headroom`) grows ranks while joint placement still fits; DeepSeek-R1 on H200 keeps the
+   Guide's DP16/DP16. Per-role **DP/EP ranks**, **TP per rank** (on one-rank-per-Pod layouts such
+   as Intel XPU), **ranks per pod** and **replicas** override the recommendation: invalid or
+   unplaceable values are rejected, ranks that do not divide the experts warn about uneven expert
+   placement, and ranks below the memory recommendation warn about tight KV cache. Dense models
+   and unscalable Guide manifests whose weights cannot fit per-card memory are rejected. When the
+   profile's default image predates flags in the Guide, Lens adopts the Guide's runtime image
+   unless you set one explicitly. On accelerators that cannot run DeepEP and DeepGEMM kernels (for
+   example A100), Lens switches to `--all2all-backend allgather_reducescatter`, removes DeepGEMM
+   and reports a warning. For the Intel XPU `base` variant (one rank per Pod), Lens varies TP per
+   Pod (`TP_SIZE`, `CCL_LOCAL_SIZE` and the DRA XPU count; the RDMA NIC request is unchanged) when
+   TP8 cannot fit free per-node XPUs and reports a warning. The `xpu-ci` variant keeps its fixed
+   topology. Runtime rank scaling is not supported because vLLM fixes DP/EP world size at startup;
+   scale out with **replicas** or replan and redeploy. Before applying manifests, Lens rechecks
+   joint Pod placement against live free accelerators and blocks deployment if Pods no longer fit.
 2. Add an aggregated baseline using the same total accelerator budget, and keep **direct-vllm**
    as the required comparison.
 3. Use distinct, non-shared-prefix prompts sent concurrently so no single DP rank is pinned by
    prefix-cache affinity. Use **Add matrix** with concurrency stages (for example 8/32, then 32/64 requests).
-4. Compare per-rank expert/load balance, P/D routing decisions, and the TTFT/ITL trade-off across DP ranks.
+4. Compare endpoint load balance, P/D routing decisions, and the TTFT/ITL trade-off across workers.
 
-Validation checks prefill and decode role discovery, the KV transfer path and per-rank metrics
-before results are trusted.
+Validation checks manifest topology facts, workload role discovery, and router and model-server
+readiness (plus P/D routing and KV transfer when disaggregated); it does not enforce per-rank
+metric completeness or balance.
 
 ## Keep comparisons fair
 

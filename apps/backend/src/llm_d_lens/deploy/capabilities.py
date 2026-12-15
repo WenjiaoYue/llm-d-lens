@@ -202,7 +202,7 @@ _PROVIDER_CAPABILITIES = {
                     "description": (
                         "Concurrent, mixed-prompt requests across DP ranks to measure expert-load balance and "
                         "P/D isolation at this guide's validated topology (NVIDIA: DisaggregatedSet DP16/DP16; "
-                        "Intel XPU: LeaderWorkerSet TP2/TP2 with EP)."
+                        "Intel XPU: LeaderWorkerSet with EP)."
                     ),
                     "scenarios": [
                         {
@@ -237,10 +237,9 @@ _PROVIDER_CAPABILITIES = {
                 "TTFT/ITL trade-off",
             ],
             "validation": [
-                "Prefill role discovery",
-                "Decode role discovery",
-                "KV transfer path",
-                "Per-rank metrics",
+                "Manifest topology facts",
+                "Workload role discovery",
+                "Router and model metrics",
             ],
             "recommended_workload": {
                 "kind": "matrix",
@@ -548,6 +547,7 @@ _DEFAULT_EPP_SERVICE_ACCOUNTS: dict[str, tuple[str, ...]] = {
     "pd-disaggregation": ("pd-disaggregation-epp",),
     "precise-prefix-cache-routing": ("precise-prefix-cache-routing-epp",),
     "tiered-prefix-cache": ("tiered-prefix-cache-epp",),
+    "wide-ep": ("wide-ep-epp",),
 }
 
 _VERIFIED_BINDING_TTL_SECONDS = 3600.0

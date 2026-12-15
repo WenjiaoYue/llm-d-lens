@@ -423,3 +423,18 @@ async def test_saved_bundle_router_version_skips_the_crd_preflight(tmp_path, cac
 
     assert execution.status == DeploymentStatus.READY
     ensure.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_wide_ep_saved_configuration_without_data_plane_kind_installs_router_crds(
+    tmp_path, cached_model, monkeypatch
+):
+    ensure = AsyncMock(return_value={"ok": True, "applied": True, "message": ""})
+    monkeypatch.setattr("llm_d_lens.deploy.service.ensure_router_crds", ensure)
+    adapter = _ContractAdapter("wide-ep", {})
+    service = GuideAdapterDeploymentService(GuideCatalog([adapter]), lambda _: "ns", ExecutionLogArchive(tmp_path))
+
+    execution = await service.create(_router_request("wide-ep"))
+
+    assert execution.status == DeploymentStatus.READY
+    ensure.assert_awaited_once_with("cluster")

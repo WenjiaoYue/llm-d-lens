@@ -1701,16 +1701,36 @@ def apply_reviewed_placement(parsed: list[dict], runtime: dict, placement: dict 
 
 
 _SOURCE_PLACEHOLDER = re.compile(r"\$\{[A-Z][A-Z0-9_]*\}|REPLACE_MODEL_SERVER_IMAGE")
+_LWS_RUNTIME_VARIABLES = frozenset({"LWS_LEADER_ADDRESS", "LWS_WORKER_INDEX", "LWS_GROUP_SIZE"})
+_SHELL_ASSIGNMENT = re.compile(r"(?m)^[ \t]*(?:export[ \t]+)?([A-Z][A-Z0-9_]*)=")
+
+
+def _container_shell_variables(node: dict) -> set[str]:
+    command = node.get("command")
+    if not isinstance(command, list) or not command or not isinstance(command[0], str):
+        return set()
+    if PurePosixPath(command[0]).name not in {"sh", "bash"}:
+        return set()
+    combined = [*command, *(node.get("args") if isinstance(node.get("args"), list) else [])]
+    option = next((index for index, token in enumerate(combined) if token in {"-c", "-lc"}), None)
+    if option is None or option + 1 >= len(combined) or not isinstance(combined[option + 1], str):
+        return set()
+    return set(_SHELL_ASSIGNMENT.findall(combined[option + 1]))
 
 
 def unresolved_placeholders(node, defined: frozenset = frozenset()):
-    """Yield source placeholders left in the YAML; `${NAME}` is a shell reference when its container sets NAME."""
+    """Yield source placeholders left in the YAML; `${NAME}` is resolved when its container or LWS defines NAME."""
     if isinstance(node, dict):
+        if isinstance(node.get("leaderWorkerTemplate"), dict):
+            defined = defined | _LWS_RUNTIME_VARIABLES
         env = node.get("env")
         if isinstance(env, list):
             defined = defined | {
                 item["name"] for item in env if isinstance(item, dict) and isinstance(item.get("name"), str)
             }
+        shell_vars = _container_shell_variables(node)
+        if shell_vars:
+            defined = defined | shell_vars
         for value in node.values():
             yield from unresolved_placeholders(value, defined)
     elif isinstance(node, list):

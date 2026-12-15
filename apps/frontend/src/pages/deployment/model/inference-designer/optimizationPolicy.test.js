@@ -2,8 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createBlueprint } from './blueprint';
 import { DEFAULT_DEPLOYMENT_INTENT, MANUAL_PRIORITY, deploymentIntentErrors, objectivePriority, recommendOptimizations } from './optimizationPolicy';
-import { automaticSliceSizing, isDisaggregatedDraft, matchesSliceRecommendation, sliceTopologyKeys, withSourceOwnedTopology } from './sliceLayout';
-import { compositionDisplayDraft } from './compositionPolicy';
+import { automaticSliceSizing, isDisaggregatedDraft, matchesSliceRecommendation, sliceTopologyKeys, withRestoredTopology, withSourceOwnedTopology } from './sliceLayout';
+import { compositionDisplayDraft, compositionRequest } from './compositionPolicy';
 
 const catalog = {
     guides: [{ id: 'optimized-baseline', title: 'Baseline', variables: {}, steps: { deploy: {
@@ -102,13 +102,33 @@ test('slice topology keys run narrow to wide and P/D display reads Disaggregated
     assert.deepEqual([display.slices, display.prefillReplicas, display.prefillTp, display.replicas, display.tp], ['2', '1', '2', '3', '4']);
 });
 
-test('a Guide that owns its topology drops planner sizing and slice fields but keeps limits', () => {
-    const runtime = { profileId: 'intel-xpu', tp: 4, replicas: 1, prefillTp: 4, prefillReplicas: 1, slices: 1, placementPolicy: { type: 'ExclusiveSlice' }, maxModelLen: 4096 };
+test('a Guide that owns its topology drops planner sizing and slice fields on request without mutating draft state', () => {
+    const runtime = { profileId: 'intel-xpu', tp: 4, replicas: 2, prefillTp: 4, prefillReplicas: 1, slices: 1, placementPolicy: { type: 'ExclusiveSlice' }, maxModelLen: 4096 };
     assert.deepEqual(withSourceOwnedTopology(runtime, ['wide-ep']), { profileId: 'intel-xpu', maxModelLen: 4096 });
     assert.equal(withSourceOwnedTopology(runtime, ['pd-disaggregation']), runtime);
     assert.equal(withSourceOwnedTopology({ maxModelLen: 1 }, ['wide-ep']).maxModelLen, 1);
     assert.equal(withSourceOwnedTopology(undefined, ['wide-ep']), undefined);
     assert.equal(isDisaggregatedDraft({ runtimeConfiguration: withSourceOwnedTopology(runtime, ['wide-ep']) }), false);
+    assert.equal(isDisaggregatedDraft({ runtimeConfiguration: runtime, selectedGuides: ['wide-ep'] }), false);
+    assert.equal(isDisaggregatedDraft({ runtimeConfiguration: runtime, selectedGuides: [] }), true);
+
+    const wideEpDraft = { ...draft(), selectedGuides: ['wide-ep'], runtimeConfiguration: runtime };
+    assert.deepEqual(compositionRequest(wideEpDraft, 's1').runtimeConfiguration, { profileId: 'intel-xpu', maxModelLen: 4096 });
+    assert.equal(wideEpDraft.runtimeConfiguration.tp, 4);
+    assert.equal(wideEpDraft.runtimeConfiguration.replicas, 2);
+
+    const resetDraft = { ...wideEpDraft, selectedGuides: [], runtimeConfiguration: withRestoredTopology(wideEpDraft.runtimeConfiguration, []) };
+    assert.equal(compositionRequest(resetDraft, 's1').runtimeConfiguration.tp, 4);
+    assert.equal(compositionRequest(resetDraft, 's1').runtimeConfiguration.replicas, 2);
+
+    const initiallyFixed = withRestoredTopology({ profileId: 'nvidia' }, [], { replicas: 2, tp: 2 });
+    assert.deepEqual(initiallyFixed, { profileId: 'nvidia', replicas: 2, tp: 2 });
+    assert.deepEqual(withRestoredTopology({ profileId: 'nvidia' }, []), { profileId: 'nvidia', replicas: 1, tp: 1 });
+
+    const lwsContent = 'kind: LeaderWorkerSet\nmetadata:\n  name: wide-ep-xpu\nspec:\n  replicas: 1\n  leaderWorkerTemplate:\n    workerTemplate:\n      spec:\n        containers:\n          - name: vllm\n            args: ["exec vllm serve m --tensor-parallel-size ${TP_SIZE}"]\n            env:\n              - name: TP_SIZE\n                value: "8"\n';
+    const lwsDisplay = compositionDisplayDraft({}, { sourceComposition: true, files: [{ name: 'deployment.yaml', content: lwsContent }] });
+    assert.equal(lwsDisplay.replicas, '1');
+    assert.equal(lwsDisplay.tp, '8');
 });
 
 test('returning to automatic slices preserves total replicas and recommendation tracks both roles', () => {

@@ -97,3 +97,14 @@ test('sweep range and filter errors map to the editable source fields', async ()
     assert.deepEqual(invalid.map(error => error.field), ['sweep.prefillReplicaVariants', 'sweep.maxAccelerators']);
     assert.equal(validate({ guide: 'pd-disaggregation', sweep: { ...sweep, fixedAccelerators: '1' } })[0].field, 'topologies');
 });
+
+test('wide-ep skips free-form replica/TP validation and allows prefill overrides when dual roles exist', async () => {
+    const { expandConfigurationTopologies } = await import('./configuration.js');
+    assert.deepEqual(validate({ guide: 'wide-ep', replicaVariants: '', tensorParallelVariants: '' }), []);
+    assert.deepEqual(expandConfigurationTopologies({ guide: 'wide-ep', replicaVariants: '', tensorParallelVariants: '' }), [
+        { prefillReplicaCount: 0, replicaCount: 1, prefillTpCount: 0, tpCount: 1, gpuCount: 0 },
+    ]);
+    const prefillRow = [{ target: 'prefill', kind: 'environment', name: 'VLLM_LOGGING_LEVEL', value: 'DEBUG' }];
+    assert.equal(validate({ guide: 'wide-ep', supportsDualRoles: false, customRows: prefillRow })[0].field, 'custom.0.target');
+    assert.deepEqual(validate({ guide: 'wide-ep', supportsDualRoles: true, customRows: prefillRow }), []);
+});

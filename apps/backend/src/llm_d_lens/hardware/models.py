@@ -441,6 +441,8 @@ class PlanningContribution:
     node_memory: Mapping[str, str] = field(default_factory=dict)
     default_backend: str = "vllm"
     device_class_allow_pattern: str = ""
+    wide_ep_kernel_models: tuple[str, ...] = ()
+    wide_ep_environment: tuple[Mapping[str, Any], ...] = ()
 
     def aic_system_for_models(self, models: Iterable[str]) -> str | None:
         families = {name.lower() for name in self.model_family_names}
@@ -471,6 +473,8 @@ class PlanningContribution:
             node_memory=_str_map(data.get("node_memory")),
             default_backend=str(data.get("default_backend") or "vllm"),
             device_class_allow_pattern=str(data.get("device_class_allow_pattern") or ""),
+            wide_ep_kernel_models=_tuple_of_str(data.get("wide_ep_kernel_models")),
+            wide_ep_environment=tuple(data.get("wide_ep_environment") or ()),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -485,6 +489,8 @@ class PlanningContribution:
             "node_memory": dict(self.node_memory),
             "default_backend": self.default_backend,
             "device_class_allow_pattern": self.device_class_allow_pattern,
+            "wide_ep_kernel_models": list(self.wide_ep_kernel_models),
+            "wide_ep_environment": [dict(entry) for entry in self.wide_ep_environment],
         }
 
 

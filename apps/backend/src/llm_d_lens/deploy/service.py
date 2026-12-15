@@ -48,7 +48,7 @@ NamespaceFactory = Callable[[DeploymentCreateRequest], str | Awaitable[str]]
 #: Configuration manifests) or renders the llm-d router chart, so their EPP
 #: needs the pinned router CRDs before it starts.
 _ROUTER_PROVIDER_REFS = frozenset(
-    {"optimized-baseline", "pd-disaggregation", "precise-prefix-cache-routing", "tiered-prefix-cache"}
+    {"optimized-baseline", "pd-disaggregation", "precise-prefix-cache-routing", "tiered-prefix-cache", "wide-ep"}
 )
 
 # Workers build separate service instances for polling. Creation owns readiness

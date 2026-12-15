@@ -45,6 +45,12 @@ const ARTIFACT_KEY = 'prism_evaluate_configuration_artifact';
 const INTENT_KEY = 'prism_evaluate_pending_intent';
 const MODEL_MARKET_DRAFT_KEY = 'prism_model_market_draft';
 const DEFAULT_RUNTIME_IMAGE = '';
+const WIDE_EP_FIELDS = [
+    { key: 'ranks', suffix: 'DataParallelSize', label: 'DP/EP ranks', summary: 'recommendedRanks' },
+    { key: 'tp', suffix: 'WideEpTensorParallelSize', label: 'TP per rank', summary: 'tensorParallelSize' },
+    { key: 'perPod', suffix: 'WideEpRanksPerPod', label: 'ranks per pod', summary: 'ranksPerPod' },
+    { key: 'replicas', suffix: 'WideEpReplicas', label: 'replicas', summary: 'replicas' },
+];
 
 const inputClass =
     'mt-1 h-9 w-full border border-slate-700 bg-slate-950 px-2 text-xs text-slate-100 outline-none focus:border-cyan-500';
@@ -474,6 +480,7 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
         tpCount: sharedContext?.tensorParallelSize || 1,
     }));
     const isPd = selection.guide === 'pd-disaggregation';
+    const isFixedTopology = selection.guide === 'wide-ep';
     const pdSweepResult = useMemo(() => analyzeConfigurationSweep(pdSweep, singleConfiguration ? 1 : MAX_EVALUATION_CONFIGURATIONS), [pdSweep, singleConfiguration]);
     const firstPdTopology = pdSweepResult.variants[0] || {};
     const replicas = isPd ? (firstPdTopology.replicaCount || 1) : Number(replicaVariants.split(',')[0]);
@@ -495,6 +502,7 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
         };
     });
     const [disaggregatedSet, setDisaggregatedSet] = useState({});
+    const [wideEpInputs, setWideEpInputs] = useState({ objective: '', prefill: {}, decode: {} });
     const [sliceSweep, setSliceSweep] = useState({ enabled: false, counts: [] });
     const [preparedSourceCommit, setPreparedSourceCommit] = useState(null);
     const [placementReplicas, setPlacementReplicas] = useState(() => initialArtifact?.deployable_configuration?.provenance?.placement?.replicas || 'prefer-same-node');
@@ -1009,7 +1017,8 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
         replicaVariants: singleConfiguration ? String(replicas) : replicaVariants,
         tensorParallelVariants: singleConfiguration ? String(tensorParallelSize) : tensorParallelVariants,
     };
-    const supportsDisaggregatedSet = Boolean(sourceCapabilities?.disaggregatedSet || planResult?.workloadSummary?.disaggregatedSet || Object.keys(disaggregatedSet).length > 0);
+    const supportsDisaggregatedSet = !isFixedTopology && Boolean(sourceCapabilities?.disaggregatedSet || planResult?.workloadSummary?.disaggregatedSet || Object.keys(disaggregatedSet).length > 0);
+    const hasDualServingRoles = isPd || Boolean(sourceCapabilities?.disaggregatedSet || (planResult?.summary?.plannedReplicasByRole?.prefill && planResult?.summary?.plannedReplicasByRole?.decode));
     const canPrepareSource = guideSourceMode === 'official' && Boolean(selection.guide && selection.accelerator && selection.modelServer);
     // Accelerator totals in the topology fields are per Slice; a DisaggregatedSet multiplies them.
     const sweepAvailable = supportsDisaggregatedSet && !singleConfiguration && !deployOnPublish;
@@ -1076,7 +1085,7 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
         return 'These templates cannot be combined. Clear the selection to use this guide separately.';
     };
     const configurationInputErrors = validateConfigurationInputs({
-        ...topologyInputs, modelServer: selection.modelServer, guideVariant, guideVariants, guideSettings, customRows,
+        ...topologyInputs, supportsDualRoles: hasDualServingRoles, modelServer: selection.modelServer, guideVariant, guideVariants, guideSettings, customRows,
         runtime: { image, maxModelLen, maxNumSeqs, gpuMemoryUtilization, blockSize, maxNumBatchedTokens },
         availableAccelerators: clusterHardware?.usableGpuCount ?? clusterHardware?.availableGpuCount,
     });
@@ -1207,12 +1216,19 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
         // PVC -- see server/guidePlanning.ts.
         modelStorageKind: modelSource === 'auto-cache' ? (selectedModelCacheVolume?.kind || '') : '',
         modelPvcClaimName: modelSource === 'auto-cache' ? (selectedModelCacheVolume?.pvcName || '') : '',
-        replicas: replicaCount,
-        tensorParallelSize: tpCount,
-        prefillReplicas: guideSelection.guide === 'pd-disaggregation' ? prefillReplicaCount : 0,
-        prefillTensorParallelSize: guideSelection.guide === 'pd-disaggregation' ? prefillTpCount : 0,
-        decodeReplicas: replicaCount,
-        decodeTensorParallelSize: tpCount,
+        ...(guideSelection.guide === 'wide-ep' ? {
+            ...Object.fromEntries(['prefill', 'decode'].flatMap(role => WIDE_EP_FIELDS
+                .filter(field => (wideEpInputs[role][field.key] ?? '') !== '')
+                .map(field => [`${role}${field.suffix}`, Number(wideEpInputs[role][field.key])]))),
+            ...(wideEpInputs.objective ? { wideEpObjective: wideEpInputs.objective } : {}),
+        } : {
+            replicas: replicaCount,
+            tensorParallelSize: tpCount,
+            prefillReplicas: guideSelection.guide === 'pd-disaggregation' ? prefillReplicaCount : 0,
+            prefillTensorParallelSize: guideSelection.guide === 'pd-disaggregation' ? prefillTpCount : 0,
+            decodeReplicas: replicaCount,
+            decodeTensorParallelSize: tpCount,
+        }),
         maxModelLen: (selection.modelServer === 'vllm' && maxModelLen !== '' ? Number(maxModelLen) : undefined),
         maxNumSeqs: (selection.modelServer === 'vllm' && maxNumSeqs !== '' ? Number(maxNumSeqs) : undefined),
         blockSize: (selection.modelServer === 'vllm' && blockSize !== '' ? Number(blockSize) : undefined), maxNumBatchedTokens: (selection.modelServer === 'vllm' && maxNumBatchedTokens !== '' ? Number(maxNumBatchedTokens) : undefined),
@@ -1233,7 +1249,9 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
 
     const updateCustomRows = (rows) => setCustomRows(rows);
 
-    const requiredAccelerators = topologyPreviewVariants.length ? Math.max(...topologyPreviewVariants.map(row => row.gpuCount)) * sliceMultiplier : null;
+    const requiredAccelerators = isFixedTopology
+        ? (planResult?.summary?.requestedAccelerators ?? null)
+        : (topologyPreviewVariants.length ? Math.max(...topologyPreviewVariants.map(row => row.gpuCount)) * sliceMultiplier : null);
     const applyHistoryEntry = (entry) => {
         setDisaggregatedSet(current => ({
             ...current,
@@ -1248,7 +1266,7 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
         if (entry.decodeTensorParallelSize) setTensorParallelVariants(String(entry.decodeTensorParallelSize));
         setPlanResult(null);
     };
-    const previewInputs = JSON.stringify({ selection, model, modelSource, modelPath, image, guideSourceMode, localGuidePath, remoteGuideRepository, remoteGuideRef, remoteGuidePath, replicas, tensorParallelSize, prefillReplicas, prefillTensorParallelSize, replicaVariants, tensorParallelVariants, pdSweep, guideVariant, guideSettings, effectiveGuideComposition, disaggregatedSet, maxModelLen, maxNumSeqs, gpuMemoryUtilization, blockSize, maxNumBatchedTokens, customParametersText });
+    const previewInputs = JSON.stringify({ selection, model, modelSource, modelPath, image, guideSourceMode, localGuidePath, remoteGuideRepository, remoteGuideRef, remoteGuidePath, replicas, tensorParallelSize, prefillReplicas, prefillTensorParallelSize, replicaVariants, tensorParallelVariants, pdSweep, guideVariant, guideSettings, effectiveGuideComposition, disaggregatedSet, wideEpInputs, maxModelLen, maxNumSeqs, gpuMemoryUtilization, blockSize, maxNumBatchedTokens, customParametersText });
     useEffect(() => { setPlanResult(null); setEditedManifest(null); setServerFieldErrors([]); }, [previewInputs]);
 
     useEffect(() => {
@@ -1380,28 +1398,37 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
                 setPlanResult(variantPlan);
                 if (!variantPlan.plannedDeployment?.content) throw new Error('The Guide returned an empty configuration. Retry preparing it.');
                 if (variantPlan.validation?.status === 'invalid' || variantPlan.validation?.errors?.length) {
-                    throw new Error(`R${variant.replicaCount} × TP${variant.tpCount}: ${(variantPlan.validation.errors || []).join('; ')}`);
+                    const variantLabel = workload.guide === 'wide-ep' ? 'Wide-EP' : `R${variant.replicaCount} × TP${variant.tpCount}`;
+                    throw new Error(`${variantLabel}: ${(variantPlan.validation.errors || []).join('; ')}`);
                 }
+                const isFixed = workload.guide === 'wide-ep';
+                const summaryRoles = variantPlan.summary?.plannedReplicasByRole || {};
+                const summaryTpByRole = variantPlan.summary?.tensorParallelSizeByRole || {};
+                const planHasDualRoles = isPd || Boolean(summaryRoles.prefill && summaryRoles.decode);
+                const effectiveDecodeReplicas = isFixed ? (summaryRoles.decode ?? summaryRoles.serving ?? variantPlan.summary?.plannedReplicas ?? 1) : variant.replicaCount;
+                const effectiveDecodeTp = isFixed ? (summaryTpByRole.decode ?? summaryTpByRole.serving ?? variantPlan.summary?.tensorParallelSize ?? 1) : variant.tpCount;
+                const effectivePrefillReplicas = isFixed ? (summaryRoles.prefill ?? 1) : variant.prefillReplicaCount;
+                const effectivePrefillTp = isFixed ? (summaryTpByRole.prefill ?? 1) : variant.prefillTpCount;
                 const candidateConfig = {
                     schema_version: '1.0',
                     estimate_selection: estimateState.selection,
                     estimate_configuration: estimateState.configuration,
-                    type: isPd ? 'pd' : 'baseline',
+                    type: planHasDualRoles ? 'pd' : 'baseline',
                     guide_settings: normalizeGuideSettings(workload.guide, guideVariant, guideSettings),
                     ...(effectiveGuideComposition ? { guide_composition: effectiveGuideComposition } : {}),
                     disaggregated_set: variantPlan.disaggregatedSet,
                     candidate_source: { name: sourceName },
                     target: { model: workload.model, cluster_id: targetCluster.serverId, cluster_name: targetCluster.name },
-                    serving: { replicas: variant.replicaCount, tensor_parallel_size: variant.tpCount, max_model_len: (selection.modelServer === 'vllm' && maxModelLen !== '' ? Number(maxModelLen) : undefined) },
-                    prefill: isPd ? { replicas: variant.prefillReplicaCount, tensor_parallel_size: variant.prefillTpCount } : null,
-                    decode: { replicas: variant.replicaCount, tensor_parallel_size: variant.tpCount, max_model_len: (selection.modelServer === 'vllm' && maxModelLen !== '' ? Number(maxModelLen) : undefined), max_num_seqs: (selection.modelServer === 'vllm' && maxNumSeqs !== '' ? Number(maxNumSeqs) : undefined) },
+                    serving: { replicas: effectiveDecodeReplicas, tensor_parallel_size: effectiveDecodeTp, max_model_len: (selection.modelServer === 'vllm' && maxModelLen !== '' ? Number(maxModelLen) : undefined) },
+                    prefill: planHasDualRoles ? { replicas: effectivePrefillReplicas, tensor_parallel_size: effectivePrefillTp } : null,
+                    decode: { replicas: effectiveDecodeReplicas, tensor_parallel_size: effectiveDecodeTp, max_model_len: (selection.modelServer === 'vllm' && maxModelLen !== '' ? Number(maxModelLen) : undefined), max_num_seqs: (selection.modelServer === 'vllm' && maxNumSeqs !== '' ? Number(maxNumSeqs) : undefined) },
                     custom_parameters: [
                         ...runtimeControlOverrides({ maxModelLen, maxNumSeqs, gpuMemoryUtilization, blockSize, maxNumBatchedTokens }, selection.modelServer),
                         ...customParameters,
                     ],
                     guide_variant: guideVariant,
                     runtime: {
-                        image, ...(runtimeImageOverride ? { imageOverride: true } : {}), imageMode, buildSourceUrl, modelServer: selection.modelServer, resourceBasis,
+                        image: (!runtimeImageOverride && variantPlan.summary?.runtimeImage) || image, ...(runtimeImageOverride ? { imageOverride: true } : {}), imageMode, buildSourceUrl, modelServer: selection.modelServer, resourceBasis,
                         modelPvcClaimName: selectedModelCacheVolume?.pvcName || '',
                         modelSource,
                         mountPath: modelSource === 'huggingface' ? '' : modelPath.trim(),
@@ -1443,11 +1470,11 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
                             ? { requested_accelerators: variantPlan.summary.requestedAccelerators } : {}),
                         ...(sweepGroup ? { slice_sweep: { group: sweepGroup, slices: variant.slices } } : {}),
                     } },
-                    `${slug(workload.guide)}-${isPd ? `p${variant.prefillReplicaCount}d${variant.replicaCount}-ptp${variant.prefillTpCount}-dtp${variant.tpCount}` : `r${variant.replicaCount}-tp${variant.tpCount}`}${variant.slices ? `-s${variant.slices}` : ''}-${Date.now().toString(36)}.yaml`,
+                    `${slug(workload.guide)}-${planHasDualRoles ? `p${effectivePrefillReplicas}d${effectiveDecodeReplicas}-ptp${effectivePrefillTp}-dtp${effectiveDecodeTp}` : `r${effectiveDecodeReplicas}-tp${effectiveDecodeTp}`}${variant.slices ? `-s${variant.slices}` : ''}-${Date.now().toString(36)}.yaml`,
                 );
                 savedArtifacts.push(saved.artifact);
                 plans.push({
-                    id: `${slug(workload.guide)}-${isPd ? `p${variant.prefillReplicaCount}d${variant.replicaCount}-ptp${variant.prefillTpCount}-dtp${variant.tpCount}` : `r${variant.replicaCount}-tp${variant.tpCount}`}-${index + 1}`,
+                    id: `${slug(workload.guide)}-${planHasDualRoles ? `p${effectivePrefillReplicas}d${effectiveDecodeReplicas}-ptp${effectivePrefillTp}-dtp${effectiveDecodeTp}` : `r${effectiveDecodeReplicas}-tp${effectiveDecodeTp}`}-${index + 1}`,
                     configuration_artifact_id: saved.artifact.artifact_id,
                     include_baseline: launchBaselineTypes.length > 0,
                     baseline_type: launchBaselineTypes[0] || 'direct-vllm',
@@ -1492,11 +1519,19 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
             if (uploadPlan.validation?.status === 'invalid' || uploadPlan.validation?.errors?.length) {
                 throw new Error((uploadPlan.validation.errors || []).join('; '));
             }
+            const isFixed = selection.guide === 'wide-ep';
+            const uploadSummaryRoles = uploadPlan.summary?.plannedReplicasByRole || {};
+            const uploadSummaryTpByRole = uploadPlan.summary?.tensorParallelSizeByRole || {};
+            const uploadHasDualRoles = isPd || Boolean(uploadSummaryRoles.prefill && uploadSummaryRoles.decode);
+            const uploadDecodeReplicas = isFixed ? (uploadSummaryRoles.decode ?? uploadSummaryRoles.serving ?? uploadPlan.summary?.plannedReplicas ?? 1) : variant.replicaCount;
+            const uploadDecodeTp = isFixed ? (uploadSummaryTpByRole.decode ?? uploadSummaryTpByRole.serving ?? uploadPlan.summary?.tensorParallelSize ?? 1) : variant.tpCount;
+            const uploadPrefillReplicas = isFixed ? (uploadSummaryRoles.prefill ?? 1) : variant.prefillReplicaCount;
+            const uploadPrefillTp = isFixed ? (uploadSummaryTpByRole.prefill ?? 1) : variant.prefillTpCount;
             const candidateConfig = {
                 schema_version: '1.0',
                 estimate_selection: estimateState.selection,
                 estimate_configuration: estimateState.configuration,
-                type: isPd ? 'pd' : 'baseline',
+                type: uploadHasDualRoles ? 'pd' : 'baseline',
                 guide_settings: normalizeGuideSettings(selection.guide, guideVariant, guideSettings),
                 disaggregated_set: uploadPlan.disaggregatedSet,
                 candidate_source: { name: 'manual' },
@@ -1506,9 +1541,9 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
                     ...customRows,
                 ],
                 target: { model: model.trim(), cluster_id: targetCluster.serverId, cluster_name: targetCluster.name },
-                serving: { replicas: variant.replicaCount, tensor_parallel_size: variant.tpCount, max_model_len: (selection.modelServer === 'vllm' && maxModelLen !== '' ? Number(maxModelLen) : undefined) },
-                prefill: isPd ? { replicas: variant.prefillReplicaCount, tensor_parallel_size: variant.prefillTpCount } : null,
-                decode: { replicas: variant.replicaCount, tensor_parallel_size: variant.tpCount, max_model_len: (selection.modelServer === 'vllm' && maxModelLen !== '' ? Number(maxModelLen) : undefined), max_num_seqs: (selection.modelServer === 'vllm' && maxNumSeqs !== '' ? Number(maxNumSeqs) : undefined) },
+                serving: { replicas: uploadDecodeReplicas, tensor_parallel_size: uploadDecodeTp, max_model_len: (selection.modelServer === 'vllm' && maxModelLen !== '' ? Number(maxModelLen) : undefined) },
+                prefill: uploadHasDualRoles ? { replicas: uploadPrefillReplicas, tensor_parallel_size: uploadPrefillTp } : null,
+                decode: { replicas: uploadDecodeReplicas, tensor_parallel_size: uploadDecodeTp, max_model_len: (selection.modelServer === 'vllm' && maxModelLen !== '' ? Number(maxModelLen) : undefined), max_num_seqs: (selection.modelServer === 'vllm' && maxNumSeqs !== '' ? Number(maxNumSeqs) : undefined) },
                 runtime: {
                     image, ...(runtimeImageOverride ? { imageOverride: true } : {}), imageMode, buildSourceUrl, modelSource, modelServer: selection.modelServer,
                     modelPvcClaimName: selectedModelCacheVolume?.pvcName || '',
@@ -1531,6 +1566,8 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
                 ...rendered.deployable_configuration.provenance,
                 editor_source: { guideSourceMode, localGuidePath, remoteGuideRepository, remoteGuideRef, remoteGuidePath },
                 configuration_validation: uploadPlan.validation,
+                ...(Number.isFinite(uploadPlan.summary?.requestedAccelerators)
+                    ? { requested_accelerators: uploadPlan.summary.requestedAccelerators } : {}),
             } }, file.name);
             const plans = [{
                 id: `${slug(selection.guide)}-uploaded`,
@@ -1807,7 +1844,7 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
                                 </div>
                                 <div className="mt-3 grid gap-3 md:grid-cols-3">
                                     <ConfigurationField field="image"><span className={labelClass}>Runtime image</span><input className={inputClass} list="runtime-image-suggestions" value={image} onChange={(event) => { setImageTouched(true); setImage(event.target.value); }} /><datalist id="runtime-image-suggestions">{[...new Set([effectiveDefaultImage, ...(sharedContext?.cachedRuntimeImages || [])].filter(Boolean))].map((cachedImage) => <option key={cachedImage} value={cachedImage} />)}</datalist></ConfigurationField>
-                                    {!isPd && <><ConfigurationField field="replicaVariants"><span className={labelClass}>Replicas</span><input type="number" min="1" step="1" className={inputClass} value={replicas} onChange={(event) => setReplicas(event.target.value)} /></ConfigurationField>
+                                    {!isPd && !isFixedTopology && <><ConfigurationField field="replicaVariants"><span className={labelClass}>Replicas</span><input type="number" min="1" step="1" className={inputClass} value={replicas} onChange={(event) => setReplicas(event.target.value)} /></ConfigurationField>
                                     <ConfigurationField field="tensorParallelVariants"><span className={labelClass}>TP</span><input type="number" min="1" step="1" className={inputClass} value={tensorParallelSize} onChange={(event) => setTensorParallelSize(event.target.value)} /></ConfigurationField></>}
 
                                 </div>
@@ -1929,7 +1966,23 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
                             </div>}
                         </section>}
                         {isPd ? <TopologyPreview variants={pdSweepResult.variants} sweep={pdSweep} analysis={pdSweepResult} isPd onChange={setPdSweep} maxConfigurations={singleConfiguration ? 1 : MAX_EVALUATION_CONFIGURATIONS} perSlice={supportsDisaggregatedSet}
-                            suggestion={liveModelAdvice && topologyPreviewVariants.some(row => row.tpCount < liveModelAdvice.recommendedTp || row.prefillTpCount < liveModelAdvice.recommendedTp) && <Button type="button" variant="link" size="sm" onClick={() => setPdSweep(current => ({ ...current, prefillTensorParallelVariants: String(liveModelAdvice.recommendedTp), tensorParallelVariants: String(liveModelAdvice.recommendedTp) }))}>Apply suggested TP ({liveModelAdvice.recommendedTp}) to all configurations</Button>} /> : !singleConfiguration && <>
+                            suggestion={liveModelAdvice && topologyPreviewVariants.some(row => row.tpCount < liveModelAdvice.recommendedTp || row.prefillTpCount < liveModelAdvice.recommendedTp) && <Button type="button" variant="link" size="sm" onClick={() => setPdSweep(current => ({ ...current, prefillTensorParallelVariants: String(liveModelAdvice.recommendedTp), tensorParallelVariants: String(liveModelAdvice.recommendedTp) }))}>Apply suggested TP ({liveModelAdvice.recommendedTp}) to all configurations</Button>} /> : isFixedTopology ? <fieldset className="mt-3 min-w-0 rounded-lg border border-slate-800 bg-slate-950/40 p-4">
+                            <p className="text-xs text-slate-400">Expert-parallel topology per role is sized from the model weights, expert count, accelerator memory and free accelerators per node. Leave a field empty to use the recommendation.</p>
+                            <label className="mt-3 block max-w-xs"><span className={labelClass}>Objective</span><select className={inputClass} value={wideEpInputs.objective} onChange={event => { const value = event.target.value; setWideEpInputs(current => ({ ...current, objective: value })); }}>
+                                <option value="">Fewest accelerators (default)</option>
+                                <option value="kv-headroom">Most KV cache headroom</option>
+                            </select></label>
+                            {['prefill', 'decode'].map(role => <div key={role} className="mt-3 grid gap-3 md:grid-cols-4">
+                                {WIDE_EP_FIELDS.map(field => <label key={field.key} className="block"><span className={labelClass}>{role === 'prefill' ? 'Prefill' : 'Decode'} {field.label}</span><input type="number" min="1" step="1" className={inputClass} value={wideEpInputs[role][field.key] ?? ''} placeholder={String(planResult?.summary?.wideEp?.roles?.[role]?.[field.summary] ?? 'auto')} onChange={event => { const value = event.target.value; setWideEpInputs(current => ({ ...current, [role]: { ...current[role], [field.key]: value } })); }} /></label>)}
+                            </div>)}
+                            {planResult?.summary?.wideEp && <div className="mt-3 space-y-1 text-xs text-slate-400">
+                                {['prefill', 'decode'].filter(role => planResult.summary.wideEp.roles?.[role]).map(role => { const item = planResult.summary.wideEp.roles[role]; return <p key={role}>
+                                    {`${role === 'prefill' ? 'Prefill' : 'Decode'}: ${item.ranks} ranks = ${item.pods} pod × ${item.ranksPerPod}${item.tensorParallelSize > 1 ? ` × TP${item.tensorParallelSize}` : ''}${item.replicas > 1 ? ` · ${item.replicas} replicas` : ''} · ${item.accelerators} accelerators · ${item.weightGiBPerCard} GiB weights/card`}
+                                    {item.placement && ` · pods on ${item.placement.join(', ')}${item.crossNode ? ' (cross-node)' : ''}`}
+                                </p>; })}
+                                <p>{`${planResult.summary.wideEp.experts} experts · ${planResult.summary.wideEp.weightGiB} GiB weights · all2all ${planResult.summary.wideEp.all2allBackend}`}</p>
+                            </div>}
+                        </fieldset> : !singleConfiguration && <>
                             <fieldset className="configuration-comparison mt-3 min-w-0 rounded-lg border border-slate-800 p-4">
                                 <p className="text-xs text-slate-400">Enter one value, or comma-separated values to compare up to 16 configurations.</p>
                                 <div className="mt-3 grid gap-3 md:grid-cols-2">
@@ -1981,7 +2034,7 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
                                     {customRows.map((row, index) => (
                                         <div key={index} className="configuration-override flex items-start gap-2 rounded-lg border border-slate-800 bg-slate-950/40 p-3">
                                             <div className="grid min-w-0 flex-1 gap-2 sm:grid-cols-2 lg:grid-cols-[minmax(0,0.8fr)_minmax(0,0.9fr)_minmax(0,1.2fr)_minmax(0,1.5fr)]">
-                                                <ConfigurationField field={`custom.${index}.target`} className="min-w-0"><span className="text-[10px] text-slate-400">Target</span><select className={inputClass} value={row.target} onChange={(event) => updateCustomRows(customRows.map((item, i) => i === index ? { ...item, target: event.target.value } : item))}>{selection.guide === 'pd-disaggregation' ? <><option value="both">Both roles</option><option value="prefill">Prefill</option><option value="decode">Decode</option></> : <><option value="both">Model server</option>{row.target !== 'both' && <option value={row.target}>{row.target === 'decode' ? 'Model server' : 'Prefill (unsupported)'}</option>}</>}</select></ConfigurationField>
+                                                <ConfigurationField field={`custom.${index}.target`} className="min-w-0"><span className="text-[10px] text-slate-400">Target</span><select className={inputClass} value={row.target} onChange={(event) => updateCustomRows(customRows.map((item, i) => i === index ? { ...item, target: event.target.value } : item))}>{hasDualServingRoles ? <><option value="both">Both roles</option><option value="prefill">Prefill</option><option value="decode">Decode</option></> : <><option value="both">Model server</option>{row.target !== 'both' && <option value={row.target}>{row.target === 'decode' ? 'Model server' : 'Prefill (unsupported)'}</option>}</>}</select></ConfigurationField>
                                                 <ConfigurationField field={`custom.${index}.kind`} className="min-w-0"><span className="text-[10px] text-slate-400">Type</span><select className={inputClass} value={row.kind} onChange={(event) => updateCustomRows(customRows.map((item, i) => i === index ? { ...item, kind: event.target.value } : item))}><option value="environment">Environment</option><option value="argument">Argument</option></select></ConfigurationField>
                                                 <ConfigurationField field={`custom.${index}.name`} className="min-w-0"><span className="text-[10px] text-slate-400">Name</span><input className={inputClass} placeholder={row.kind === 'argument' ? 'max-model-len' : 'VLLM_LOGGING_LEVEL'} value={row.name} onChange={(event) => updateCustomRows(customRows.map((item, i) => i === index ? { ...item, name: event.target.value } : item))} /></ConfigurationField>
                                                 <ConfigurationField field={`custom.${index}.value`} className="min-w-0"><span className="text-[10px] text-slate-400">Value</span><input className={inputClass} placeholder={row.kind === 'argument' ? 'Value or empty for flag' : 'Environment value'} value={row.value} onChange={(event) => updateCustomRows(customRows.map((item, i) => i === index ? { ...item, value: event.target.value } : item))} /></ConfigurationField>
@@ -2020,9 +2073,19 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
                         clusterHardware={clusterHardware} hardwareProfiles={hardwareProfiles}
                         context={editorEstimateContext({
                             model, engine: selection.modelServer,
-                            roles: selection.guide === 'pd-disaggregation'
+                            roles: isPd
                                 ? [{ role: 'prefill', tp: prefillTensorParallelSize, replicas: prefillReplicas }, { role: 'decode', tp: tensorParallelSize, replicas }]
-                                : [{ role: 'colocated', tp: tensorParallelSize, replicas, ...(selection.guide === 'wide-ep' ? { expert_parallel: true } : {}) }],
+                                : isFixedTopology && summary.plannedReplicasByRole?.prefill && summary.plannedReplicasByRole?.decode
+                                    ? [
+                                        { role: 'prefill', tp: summary.tensorParallelSizeByRole?.prefill ?? 1, dp: summary.dataParallelSizeByRole?.prefill ?? 1, replicas: summary.plannedReplicasByRole.prefill, expert_parallel: true },
+                                        { role: 'decode', tp: summary.tensorParallelSizeByRole?.decode ?? 1, dp: summary.dataParallelSizeByRole?.decode ?? 1, replicas: summary.plannedReplicasByRole.decode, expert_parallel: true },
+                                    ]
+                                    : [{
+                                        role: 'colocated',
+                                        tp: isFixedTopology ? (summary.tensorParallelSizeByRole?.decode ?? summary.tensorParallelSize ?? 1) : tensorParallelSize,
+                                        replicas: isFixedTopology ? (summary.plannedReplicasByRole?.decode ?? summary.plannedReplicas ?? 1) : replicas,
+                                        ...(isFixedTopology ? { dp: summary.dataParallelSizeByRole?.decode ?? 1, expert_parallel: true } : {}),
+                                    }],
                             overrides: [...runtimeControlOverrides({ maxModelLen, maxNumSeqs, gpuMemoryUtilization, blockSize, maxNumBatchedTokens }, selection.modelServer), ...customRows],
                             routerValues: guideSettings.routerValues || '',
                         })}
@@ -2040,8 +2103,8 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
                             </div>
                             <div className="mb-3 grid grid-cols-2 gap-2 text-xs md:grid-cols-3 lg:grid-cols-6">
                                 <div><span className="block text-slate-600">Selected accelerator</span><span className="text-slate-300">{String(planResult.source?.accelerator || selection.accelerator).toUpperCase()} · {summary.availableAccelerators ?? planResult.machineProfile?.accelerator?.count ?? 0} available{planResult.machineProfile?.accelerator?.model ? ` · ${planResult.machineProfile.accelerator.model}` : ''}</span></div>
-                                <div><span className="block text-slate-600">Replicas</span><span className="text-slate-300">{selection.guide === 'pd-disaggregation' ? `P ${summary.plannedReplicasByRole?.prefill ?? prefillReplicas} · D ${summary.plannedReplicasByRole?.decode ?? replicas}` : `${summary.guideReplicas ?? '—'} → ${summary.plannedReplicas ?? '—'}${summary.maxRecommendedReplicas != null ? ` · max ${summary.maxRecommendedReplicas}` : ''}`}</span></div>
-                                <div><span className="block text-slate-600">Tensor parallel</span><span className="text-slate-300">{selection.guide === 'pd-disaggregation' ? `P TP ${summary.tensorParallelSizeByRole?.prefill ?? prefillTensorParallelSize} · D TP ${summary.tensorParallelSizeByRole?.decode ?? tensorParallelSize}` : `TP ${summary.tensorParallelSize ?? tensorParallelSize}`}</span></div>
+                                <div><span className="block text-slate-600">Replicas</span><span className="text-slate-300">{isPd || (summary.plannedReplicasByRole?.prefill && summary.plannedReplicasByRole?.decode) ? `P ${summary.plannedReplicasByRole?.prefill ?? prefillReplicas} · D ${summary.plannedReplicasByRole?.decode ?? replicas}` : `${summary.guideReplicas ?? '—'} → ${summary.plannedReplicas ?? '—'}${!isFixedTopology && summary.maxRecommendedReplicas != null ? ` · max ${summary.maxRecommendedReplicas}` : ''}`}</span></div>
+                                <div><span className="block text-slate-600">Tensor parallel</span><span className="text-slate-300">{isPd || (summary.tensorParallelSizeByRole?.prefill && summary.tensorParallelSizeByRole?.decode) ? `P TP ${summary.tensorParallelSizeByRole?.prefill ?? prefillTensorParallelSize} · D TP ${summary.tensorParallelSizeByRole?.decode ?? tensorParallelSize}` : `TP ${summary.tensorParallelSize ?? tensorParallelSize}`}</span></div>
                                 <div><span className="block text-slate-600">Recommended TP</span><span className={summary.recommendedTensorParallelSize > Number(tensorParallelSize) ? 'text-red-300' : 'text-emerald-300'}>{summary.recommendedTensorParallelSize ? `TP ≥ ${summary.recommendedTensorParallelSize}` : 'Unknown'}</span></div>
                                 <div><span className="block text-slate-600">Estimated model footprint</span><span className="text-slate-300">{summary.modelEstimate?.estimatedWeightMemoryGiB ? `${summary.modelEstimate.estimatedWeightMemoryGiB} GiB` : 'Unknown'}</span></div>
                                 <div><span className="block text-slate-600">Requested accelerators</span><span className={summary.requestedAccelerators > summary.availableAccelerators ? 'text-red-300' : 'text-slate-300'}>{summary.requestedAccelerators ?? '—'} / {summary.availableAccelerators ?? '—'}</span></div>

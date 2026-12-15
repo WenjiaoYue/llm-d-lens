@@ -1113,3 +1113,36 @@ async def test_subprocess_bundle_runner_and_install_append_helm_v4_post_renderer
         )
     assert str(custom_install_exc.value).count(expected_detail) == 1
     assert "strip-metrics-auth-rbac" in str(custom_install_exc.value)
+
+
+@pytest.mark.asyncio
+async def test_wide_ep_comment_only_gpu_accelerator_router_values_build_and_validate(tmp_path: Path):
+    from llm_d_lens.configuration.guide_settings import validate_guide_settings
+    from llm_d_lens.deploy.guide_bundle import build_guide_deployment_bundle
+
+    router_recipes = tmp_path / "guides/recipes/router"
+    router_wide_ep = tmp_path / "guides/wide-ep/router"
+    router_recipes.mkdir(parents=True)
+    router_wide_ep.mkdir(parents=True)
+    (router_recipes / "base.values.yaml").write_text("router:\n  epp:\n    replicas: 1\n", encoding="utf-8")
+    (router_wide_ep / "wide-ep.values.yaml").write_text(
+        "router:\n  modelServers:\n    targetPorts:\n      - number: 8000\n",
+        encoding="utf-8",
+    )
+    (router_wide_ep / "gpu.values.yaml").write_text(
+        "# NVIDIA GPU layer: wide-ep.values.yaml already targets the NVIDIA DisaggregatedSet.\n",
+        encoding="utf-8",
+    )
+    commit = "c" * 40
+    bundle = await build_guide_deployment_bundle(
+        "wide-ep",
+        {"source": {"repository": "llm-d/llm-d", "commit": commit}, "localRoot": str(tmp_path)},
+        "deepseek-ai/DeepSeek-R1-0528",
+        "gpu",
+    )
+    assert any(item["name"] == "router-accelerator.yaml" for item in bundle["helm"]["values"])
+    validate_guide_settings(
+        {"officialGuide": {"deploymentBundle": bundle}},
+        "apiVersion: v1\nkind: Service\nmetadata:\n  name: wide-ep-epp\n",
+        "wide-ep",
+    )

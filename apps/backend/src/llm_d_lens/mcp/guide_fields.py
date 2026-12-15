@@ -130,6 +130,48 @@ class GuidePlanFields(BaseModel):
     decode_tensor_parallel_size: int | None = Field(
         None, alias="decodeTensorParallelSize", ge=0, description="pd-disaggregation only."
     )
+    prefill_data_parallel_size: int | None = Field(
+        None,
+        alias="prefillDataParallelSize",
+        ge=1,
+        description="wide-ep only: prefill DP/EP ranks; omit to size from model, accelerator memory and capacity.",
+    )
+    decode_data_parallel_size: int | None = Field(
+        None,
+        alias="decodeDataParallelSize",
+        ge=1,
+        description="wide-ep only: decode DP/EP ranks; omit to size from model, accelerator memory and capacity.",
+    )
+    prefill_wide_ep_tensor_parallel_size: int | None = Field(
+        None,
+        alias="prefillWideEpTensorParallelSize",
+        ge=1,
+        description="wide-ep only: prefill TP per rank; only one-rank-per-pod layouts (Intel XPU) can change it.",
+    )
+    decode_wide_ep_tensor_parallel_size: int | None = Field(
+        None,
+        alias="decodeWideEpTensorParallelSize",
+        ge=1,
+        description="wide-ep only: decode TP per rank; only one-rank-per-pod layouts (Intel XPU) can change it.",
+    )
+    prefill_wide_ep_ranks_per_pod: int | None = Field(
+        None, alias="prefillWideEpRanksPerPod", ge=1, description="wide-ep only: prefill ranks per pod."
+    )
+    decode_wide_ep_ranks_per_pod: int | None = Field(
+        None, alias="decodeWideEpRanksPerPod", ge=1, description="wide-ep only: decode ranks per pod."
+    )
+    prefill_wide_ep_replicas: int | None = Field(
+        None, alias="prefillWideEpReplicas", ge=1, description="wide-ep only: prefill LeaderWorkerSet replicas."
+    )
+    decode_wide_ep_replicas: int | None = Field(
+        None, alias="decodeWideEpReplicas", ge=1, description="wide-ep only: decode LeaderWorkerSet replicas."
+    )
+    wide_ep_objective: Literal["min-accelerators", "kv-headroom"] | None = Field(
+        None,
+        alias="wideEpObjective",
+        description="wide-ep only: min-accelerators (default, fewest cards then pods) or kv-headroom "
+        "(most ranks whose pods still fit free accelerators).",
+    )
     max_model_len: int | None = Field(None, alias="maxModelLen", ge=1, description="vLLM max-model-len.")
     max_num_seqs: int | None = Field(None, alias="maxNumSeqs", ge=1, description="vLLM max-num-seqs.")
     gpu_memory_utilization: float | None = Field(
