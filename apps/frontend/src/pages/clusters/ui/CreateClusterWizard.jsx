@@ -3238,6 +3238,26 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                 prepull: reuseLabel(reuseInspection?.suggestions?.imagePrepullEnabled, 'images.prepull'),
                             }
                             : null;
+                        const bundleForRow = (row) => {
+                            if (!row.crd) return null;
+                            const components = reuseInspection?.components || [];
+                            const preferred = row.reuseKey
+                                ? components.find((component) => component?.key === row.reuseKey)
+                                : null;
+                            const ordered = [preferred, ...components.filter((component) => component !== preferred)];
+                            for (const component of ordered) {
+                                const bundle = component?.metadata?.bundles?.[row.crd];
+                                if (bundle) return bundle;
+                            }
+                            return null;
+                        };
+                        const normalizeVersion = (value) => String(value || '').trim().replace(/^[vV]/, '');
+                        const installedSuffix = (row) => {
+                            const installed = bundleForRow(row)?.version;
+                            if (!installed) return '';
+                            if (normalizeVersion(installed) === normalizeVersion(row.value)) return '';
+                            return ` · installed ${installed}`;
+                        };
                         const groups = [
                             {
                                 title: 'llm-d ecosystem',
@@ -3302,10 +3322,13 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                                     versionsDownloadStatus,
                                                     crdStatus,
                                                     lwsStatus,
+                                                    inspection: reuseInspection,
                                                 });
                                                 const reusedLabel = row.reuseKey
-                                                    ? reuseComponentLabel(reuseInspection, row.reuseKey)
+                                                    ? reuseComponentLabel(reuseInspection, row.reuseKey, { bundle: row.crd })
                                                     : null;
+                                                const rowStatusWins = rowStatus
+                                                    && ['failed', 'unverified', 'to_be_upgraded'].includes(rowStatus.state);
                                                 return (
                                                     <div key={row.label} className="flex gap-3">
                                                         <dt className="flex w-72 shrink-0 items-center gap-1.5 text-theme-muted">
@@ -3322,7 +3345,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                                             )}
                                                         </dt>
                                                         <dd className="flex min-w-0 flex-1 items-center gap-2 text-theme-text">
-                                                            <span className="min-w-0 flex-1 break-words">{row.value || '—'}</span>
+                                                            <span className="min-w-0 flex-1 break-words">{row.value || '—'}{row.crd ? installedSuffix(row) : ''}</span>
                                                             {rowStatus?.errorMessage && (
                                                                 <span
                                                                     className="max-w-[40ch] truncate text-[10px] text-red-700 dark:text-red-300"
@@ -3331,7 +3354,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                                                     {rowStatus.errorMessage}
                                                                 </span>
                                                             )}
-                                                            {reusedLabel ? (
+                                                            {reusedLabel && !rowStatusWins ? (
                                                                 <Badge tone="success" size="xs" className="shrink-0">
                                                                     {reusedLabel}
                                                                 </Badge>
@@ -4143,22 +4166,31 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                             <div className="space-y-3">
                                 <ul className="divide-y divide-theme-border">
                                     {(componentReport.components || []).map((component) => {
+                                        const unverified = component.metadata?.versionVerified === false;
                                         const tone = component.action === 'error'
                                             ? 'danger'
-                                            : component.action === 'install'
+                                            : component.action === 'upgrade'
                                                 ? 'info'
-                                                : component.action === 'skip'
-                                                    ? 'success'
-                                                    : 'warning';
+                                                : component.action === 'install'
+                                                    ? 'info'
+                                                    : component.action === 'skip'
+                                                        ? unverified
+                                                            ? 'neutral'
+                                                            : 'success'
+                                                        : 'warning';
                                         const actionLabel = component.action === 'error'
                                             ? 'Error'
-                                            : component.action === 'install'
-                                                ? 'Will install'
-                                                : component.action === 'skip'
-                                                    ? component.metadata?.source === 'admin-record'
-                                                        ? 'Reused admin verification'
-                                                        : 'Skip (existing)'
-                                                    : 'Needs admin';
+                                            : component.action === 'upgrade'
+                                                ? 'Will upgrade'
+                                                : component.action === 'install'
+                                                    ? 'Will install'
+                                                    : component.action === 'skip'
+                                                        ? unverified
+                                                            ? 'Version unverified'
+                                                            : component.metadata?.source === 'admin-record'
+                                                                ? 'Reused admin verification'
+                                                                : 'Skip (existing)'
+                                                        : 'Needs admin';
                                         return (
                                             <li key={component.key} className="flex flex-wrap items-start justify-between gap-2 py-2 first:pt-0 last:pb-0">
                                                 <div className="min-w-0">

@@ -4790,6 +4790,114 @@ def test_component_detection_uses_authoritative_marker_results_for_unknown_live_
     assert lws["version"] == "v1.0.0"
 
 
+def test_component_detection_reports_outdated_upgrade_and_unverified_skip(monkeypatch):
+    from llm_d_lens.cluster import component_detection
+    from llm_d_lens.deploy import namespace_pool
+    from llm_d_lens.infrastructure import kubernetes as kubernetes_module
+
+    cluster = _cluster("detection-outdated")
+    pinned = {
+        "gateways.gateway.networking.k8s.io": "v1.7.0",
+        "httproutes.gateway.networking.k8s.io": "v1.7.0",
+        "inferencepools.inference.networking.k8s.io": "v1.6.2",
+        "inferencemodelrewrites.llm-d.ai": "v1.1.0",
+    }
+    bundles = {
+        "gateway_api": {"version": "v1.6.2", "requiredVersion": "v1.7.0", "status": "older"},
+        "gateway_api_inference_extension": {
+            "version": "v1.6.2",
+            "requiredVersion": "v1.6.2",
+            "status": "match",
+        },
+        "llm_d_router": {"version": "v1.1.0", "requiredVersion": "v1.1.0", "status": "match"},
+    }
+
+    async def fake_detect(_runner, _plan, **_kwargs):
+        return {
+            "gateway.crds": component_detection.ComponentDetection(
+                key="gateway.crds",
+                title="Pinned Gateway API CRDs",
+                state=component_detection.COMPONENT_STATE_OUTDATED,
+                namespace="lens-gateway",
+                version="v1.6.2",
+                metadata={
+                    "versionVerified": False,
+                    "versionSource": "crd-annotation",
+                    "crdVersions": {"gateways.gateway.networking.k8s.io": "v1.6.2"},
+                    "requiredCrdVersions": pinned,
+                    "bundles": bundles,
+                },
+            ),
+            "stack.crds": component_detection.ComponentDetection(
+                key="stack.crds",
+                title="Pinned llm-d stack CRDs",
+                state=component_detection.COMPONENT_STATE_SKIPPED,
+                namespace="lens-gateway",
+                metadata={
+                    "versionVerified": False,
+                    "versionSource": "api-discovery",
+                    "requiredCrdVersions": pinned,
+                    "bundles": {name: {**info, "status": "unverified"} for name, info in bundles.items()},
+                },
+            ),
+        }
+
+    async def no_pool(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(component_detection, "detect_components_with_admin_record", fake_detect)
+    monkeypatch.setattr(kubernetes_module, "scoped_runner", lambda _cluster_id: object())
+    monkeypatch.setattr(namespace_pool, "pool_status", no_pool)
+    with TestClient(app) as client:
+        _store_plan(
+            client,
+            cluster,
+            gateway={"provider": "istio", "namespace": "lens-gateway", "name": "lens-gateway"},
+            stack={"lwsEnabled": False, "crdsEnabled": True, "imagePrepullEnabled": False},
+        )
+        response = client.get(f"/api/cluster/clusters/{cluster.id}/component-detection")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    components = {component["key"]: component for component in body["components"]}
+    outdated = components["gateway.crds"]
+    assert outdated["state"] == "outdated"
+    assert outdated["action"] == "upgrade"
+    assert outdated["metadata"]["versionVerified"] is False
+    assert outdated["metadata"]["requiredCrdVersions"] == pinned
+    assert outdated["metadata"]["bundles"]["gateway_api"]["status"] == "older"
+    assert "gateway.crds" in body["install"]
+    unverified = components["stack.crds"]
+    assert unverified["state"] == "skipped-existing"
+    assert unverified["action"] == "skip"
+    assert unverified["metadata"]["versionVerified"] is False
+    assert unverified["metadata"]["versionSource"] == "api-discovery"
+    assert "stack.crds" in body["skipped"]
+    assert body["errors"] == []
+    assert body["adminRequired"] == []
+
+
+def test_cluster_crds_endpoint_is_unchanged(monkeypatch):
+    from llm_d_lens.cluster import gateway_crds
+
+    expected = {
+        "gateway_api": "ready",
+        "gateway_api_inference_extension": "unknown",
+        "llm_d_router": "missing",
+    }
+
+    async def fake_status(_cluster_id):
+        return dict(expected)
+
+    monkeypatch.setattr(gateway_crds, "gateway_crds_status", fake_status)
+    cluster = _cluster("crds-endpoint")
+    with TestClient(app) as client:
+        response = client.get(f"/api/cluster/clusters/{cluster.id}/crds")
+
+    assert response.status_code == 200, response.text
+    assert response.json() == expected
+
+
 def test_inspect_lens_namespace_suggests_reuse_defaults(monkeypatch):
     from llm_d_lens.cluster import component_detection
     from llm_d_lens.infrastructure.process import CommandResult
@@ -4932,7 +5040,20 @@ def test_inspect_lens_namespace_suggests_reuse_defaults(monkeypatch):
                     title="Pinned Gateway API CRDs",
                     state=component_detection.COMPONENT_STATE_SKIPPED,
                     namespace=namespace,
-                    metadata={"source": "legacy-marker", "verifiedAt": "2026-02-01T00:00:00Z"},
+                    metadata={
+                        "source": "legacy-marker",
+                        "verifiedAt": "2026-02-01T00:00:00Z",
+                        "versionVerified": False,
+                        "versionSource": "api-discovery",
+                        "requiredCrdVersions": {"gateways.gateway.networking.k8s.io": "v1.7.0"},
+                        "bundles": {
+                            "gateway_api": {
+                                "version": None,
+                                "requiredVersion": "v1.7.0",
+                                "status": "unverified",
+                            }
+                        },
+                    },
                 ),
                 "monitoring": component_detection.ComponentDetection(
                     key="monitoring",
@@ -4979,6 +5100,13 @@ def test_inspect_lens_namespace_suggests_reuse_defaults(monkeypatch):
     assert "authzHost" not in body["suggestions"]["gateway"]
     assert body["suggestions"]["imagePrepullEnabled"] is False
     assert body["components"][0]["source"] == "legacy-marker"
+    gateway_crds_component = next(component for component in body["components"] if component["key"] == "gateway.crds")
+    assert gateway_crds_component["action"] == "skip"
+    assert gateway_crds_component["source"] == "legacy-marker"
+    assert gateway_crds_component["metadata"]["source"] == "legacy-marker"
+    assert gateway_crds_component["metadata"]["versionVerified"] is False
+    assert gateway_crds_component["metadata"]["versionSource"] == "api-discovery"
+    assert gateway_crds_component["metadata"]["bundles"]["gateway_api"]["status"] == "unverified"
 
 
 def test_inspect_without_monitoring_evidence_suggests_no_existing_stack(monkeypatch):
@@ -5526,6 +5654,54 @@ def test_record_satisfaction_allows_exporter_install_but_not_the_monitor():
     assert not cluster_router._record_may_satisfy(_op("monitoring.accelerator.intel_gpu.monitor", "monitor:intel_gpu"))
 
 
+def test_outdated_component_is_not_satisfied_by_an_old_admin_record():
+    import importlib
+
+    from llm_d_lens.cluster.operations import Operation, OperationApply, OperationRequirement
+
+    cluster_router = importlib.import_module("llm_d_lens.cluster.router")
+    operation = Operation(
+        id="gateway.crds",
+        step="gateway",
+        title="gateway.crds",
+        scope="cluster",
+        namespace=None,
+        apply=OperationApply(kind="command", argv=("kubectl", "apply")),
+        requirement=OperationRequirement(checks=()),
+        component_key="gateway.crds",
+    )
+    record_states = {"gateway.crds": "done"}
+    outdated = {"gateway.crds": {"state": "outdated", "action": "upgrade"}}
+    skipped = {"gateway.crds": {"state": "skipped-existing"}}
+
+    assert [
+        item.id for item in cluster_router._filter_record_satisfied_operations([operation], record_states, outdated)
+    ] == ["gateway.crds"]
+    assert cluster_router._filter_record_satisfied_operations([operation], record_states, skipped) == []
+    assert (
+        cluster_router._operation_satisfaction(
+            [operation],
+            states=outdated,
+            ledger={},
+            marker=None,
+            report=None,
+            record_states=record_states,
+        )["gateway.crds"]
+        != "satisfied-record"
+    )
+    assert (
+        cluster_router._operation_satisfaction(
+            [operation],
+            states=skipped,
+            ledger={},
+            marker=None,
+            report=None,
+            record_states=record_states,
+        )["gateway.crds"]
+        == "satisfied-record"
+    )
+
+
 def test_reused_namespace_monitor_is_the_only_admin_operation_when_unverifiable(monkeypatch):
     """The exporter install is record-provable; the Lens-owned ServiceMonitor
     stays live-detected, so an unreadable/absent monitor is genuine admin work."""
@@ -5687,6 +5863,51 @@ def test_permission_check_allows_admin_downstream_of_a_version_mismatched_compon
     assert "gateway.crds" in blocked
     assert blocked["gateway.crds"]["missing"][0]["reason"] == "Pinned Gateway API CRD version differs"
     assert "gateway.manifests" in {entry["id"] for entry in body["adminOperations"]}
+
+
+def test_permission_check_allows_outdated_crds_upgrade_instead_of_blocking(monkeypatch):
+    from llm_d_lens.cluster import component_detection
+
+    def states(spec):
+        if spec.key == "gateway.crds":
+            return {
+                "state": component_detection.COMPONENT_STATE_OUTDATED,
+                "detail": "CRD bundle is older; Lens will apply the pinned bundle",
+                "action": "upgrade",
+                "metadata": {
+                    "versionVerified": False,
+                    "requiredCrdVersions": {"gateways.gateway.networking.k8s.io": "v1.7.0"},
+                },
+            }
+        return {"state": component_detection.COMPONENT_STATE_ABSENT}
+
+    _mock_denied_permission_evaluation(monkeypatch, states)
+    cluster = _cluster("outdated-upstream-crds")
+    with TestClient(app) as client:
+        _store_plan(
+            client,
+            cluster,
+            gateway={
+                "provider": "istio",
+                "namespace": "lens-gateway",
+                "namespaceMode": "existing",
+                "name": "lens-gateway",
+            },
+            hfTokenSecret={
+                "tokenSource": "existing-secret:hf-token",
+                "secretName": "hf-token",
+                "secretNamespace": "lens-gateway",
+                "secretNamespaceMode": "existing",
+            },
+        )
+        response = client.post(f"/api/cluster/clusters/{cluster.id}/permission-check")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    blocked_ids = {entry["id"] for entry in body["blockedOperations"]}
+    assert "gateway.crds" not in blocked_ids
+    assert "gateway.crds" in {entry["id"] for entry in body["adminOperations"]}
+    assert body["status"] != "blocked", body["blockedOperations"]
 
 
 def test_permission_check_allows_admin_downstream_of_unhealthy_monitoring(monkeypatch):

@@ -55,6 +55,7 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "COMPONENT_STATE_ABSENT",
     "COMPONENT_STATE_INSTALLED",
+    "COMPONENT_STATE_OUTDATED",
     "COMPONENT_STATE_RUNNING",
     "COMPONENT_STATE_SKIPPED",
     "COMPONENT_STATE_UNHEALTHY",
@@ -92,6 +93,7 @@ __all__ = [
 COMPONENT_STATE_RUNNING = "running"
 COMPONENT_STATE_SKIPPED = "skipped-existing"
 COMPONENT_STATE_INSTALLED = "installed"
+COMPONENT_STATE_OUTDATED = "outdated"
 COMPONENT_STATE_VERSION_MISMATCH = "version-mismatch"
 COMPONENT_STATE_VERSION_UNKNOWN = "version-unknown"
 COMPONENT_STATE_UNHEALTHY = "unhealthy"
@@ -122,9 +124,15 @@ _SAFE_MARKER_KEY_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 #: CRD annotations that carry the installed bundle/chart version, in priority order.
 _CRD_VERSION_ANNOTATIONS = (
     "gateway.networking.k8s.io/bundle-version",
+    "inference.networking.k8s.io/bundle-version",
+    "llm-d.ai/bundle-version",
     "operatorframework.io/bundle-version",
     "olm.operatorframework.io/bundle-version",
     "bundle-version",
+)
+#: Rich CRD verification metadata keys serialized as flat record fields, not JSON blobs.
+_CRD_RECORD_METADATA_KEYS = frozenset(
+    {"crdVersions", "requiredCrdVersions", "bundles", "versionVerified", "versionSource"}
 )
 #: Shown when a component can only be detected through cluster-wide reads the
 #: edit kubeconfig does not have. The administrator script checks first, so an
@@ -202,6 +210,10 @@ class DetectionSpec:
     crd_versions: tuple[tuple[str, str | None], ...] = ()
     #: Required served API versions keyed by CRD name.
     crd_served_versions: tuple[tuple[str, str], ...] = ()
+    #: Bundle key mapped to the CRD names in that upstream bundle, for versioned CRD checks.
+    crd_bundles: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    #: Whether every CRD's bundle-version annotation must match its pinned version.
+    crd_version_required: bool = False
     #: Exact object name for a ``gateway`` component (the shared Gateway).
     object_name: str | None = None
     #: Legacy ``cluster/<id>`` authorize-path ids a reused ext_authz policy may
@@ -249,10 +261,16 @@ class ComponentDetection:
         return self.state == COMPONENT_STATE_ABSENT
 
     @property
+    def needs_upgrade(self) -> bool:
+        return self.state == COMPONENT_STATE_OUTDATED
+
+    @property
     def unknown(self) -> bool:
         return self.state == COMPONENT_STATE_UNKNOWN
 
     def action(self) -> str:
+        if self.needs_upgrade:
+            return "upgrade"
         if self.is_skipped:
             return "skip"
         if self.is_error:
@@ -282,6 +300,169 @@ def _normalize_version(value: str | None) -> str | None:
         return None
     text = str(value).strip()
     return _VERSION_PREFIX_RE.sub("", text) or None
+
+
+def _crd_annotation_keys(name: str | None) -> tuple[str, ...]:
+    """CRD version annotation keys in lookup order for one CRD name.
+
+    The CRD group's own ``<group>/bundle-version`` annotation comes first, then
+    the shared upstream fallback keys, deduplicated.
+    """
+    keys: list[str] = []
+    text = str(name or "").strip()
+    if "." in text:
+        group = text.split(".", 1)[1]
+        if group:
+            keys.append(f"{group}/bundle-version")
+    for key in _CRD_VERSION_ANNOTATIONS:
+        if key not in keys:
+            keys.append(key)
+    return tuple(keys)
+
+
+def _version_parts(value: str | None) -> tuple[int, ...] | None:
+    text = _normalize_version(value)
+    if not text:
+        return None
+    parts: list[int] = []
+    for item in text.split("."):
+        if not item.isdigit():
+            return None
+        parts.append(int(item))
+    return tuple(parts)
+
+
+def _compare_versions(detected: str | None, required: str | None) -> int | None:
+    """Compare dotted numeric versions: -1 older, 0 equal, 1 newer, None unparseable."""
+    detected_parts = _version_parts(detected)
+    required_parts = _version_parts(required)
+    if detected_parts is None or required_parts is None:
+        return None
+    width = max(len(detected_parts), len(required_parts))
+    detected_padded = detected_parts + (0,) * (width - len(detected_parts))
+    required_padded = required_parts + (0,) * (width - len(required_parts))
+    if detected_padded < required_padded:
+        return -1
+    if detected_padded > required_padded:
+        return 1
+    return 0
+
+
+def _encode_crd_version_map(value: Mapping[str, Any] | None) -> str:
+    """Encode a CRD name -> version map as stable ``name=version,...`` record text."""
+    if not isinstance(value, Mapping):
+        return ""
+    pairs = sorted((str(name), str(version)) for name, version in value.items() if str(name) and str(version))
+    return ",".join(f"{name}={version}" for name, version in pairs)
+
+
+def _decode_crd_version_map(value: Any) -> dict[str, str]:
+    """Decode stable ``name=version,...`` record text or accept an already-parsed mapping."""
+    if isinstance(value, Mapping):
+        return {str(name): str(version) for name, version in value.items() if str(name) and str(version)}
+    text = str(value or "").strip()
+    if not text:
+        return {}
+    decoded: dict[str, str] = {}
+    for pair in text.split(","):
+        pair = pair.strip()
+        if not pair or "=" not in pair:
+            continue
+        name, _, version = pair.partition("=")
+        name = name.strip()
+        version = version.strip()
+        if name and version:
+            decoded[name] = version
+    return decoded
+
+
+def _spec_required_crd_versions(spec: DetectionSpec) -> dict[str, str]:
+    return {name: str(pinned) for name, pinned in spec.crd_versions if pinned is not None}
+
+
+def _normalized_crd_version_map(values: Mapping[str, Any]) -> dict[str, str]:
+    normalized: dict[str, str] = {}
+    for name, version in values.items():
+        normalized_version = _normalize_version(str(version))
+        if normalized_version:
+            normalized[str(name)] = normalized_version
+    return normalized
+
+
+def _bundle_definition(spec: DetectionSpec, name: str) -> str | None:
+    for bundle, names in spec.crd_bundles:
+        if name in names:
+            return bundle
+    return None
+
+
+_BUNDLE_STATUS_PRIORITY = ("match", "unverified", "older", "newer", "mismatch", "missing")
+
+
+def _bundle_status_and_version(
+    names: Sequence[str],
+    statuses: Mapping[str, str],
+    detected: Mapping[str, str],
+) -> tuple[str, str | None]:
+    if not names:
+        return "missing", None
+    rank = {status: index for index, status in enumerate(_BUNDLE_STATUS_PRIORITY)}
+    status: str | None = None
+    for name in names:
+        candidate = statuses.get(name, "missing")
+        if status is None or rank.get(candidate, len(rank)) > rank.get(status, len(rank)):
+            status = candidate
+    if status is None or status == "missing":
+        return "missing", None
+    matched = [name for name in names if statuses.get(name, "missing") == status]
+    version = next((detected.get(name) for name in matched if detected.get(name)), None)
+    if version is None:
+        version = next((detected.get(name) for name in names if detected.get(name)), None)
+    return status, version
+
+
+def _crd_metadata(
+    spec: DetectionSpec,
+    *,
+    crd_versions: Mapping[str, str] | None = None,
+    statuses: Mapping[str, str] | None = None,
+    default_status: str | None = None,
+    version_verified: bool,
+    version_source: str,
+) -> dict[str, Any]:
+    required = _spec_required_crd_versions(spec)
+    detected = {str(name): str(version) for name, version in (crd_versions or {}).items() if str(version)}
+    crd_statuses = statuses or {}
+    bundles: dict[str, dict[str, Any]] = {}
+    for bundle, names in spec.crd_bundles:
+        required_version = next((required.get(name) for name in names if required.get(name)), None)
+        if default_status is not None:
+            status = default_status
+            version = None
+        else:
+            status, version = _bundle_status_and_version(names, crd_statuses, detected)
+        bundles[bundle] = {
+            "version": version,
+            "requiredVersion": required_version,
+            "status": status,
+        }
+    return {
+        "versionVerified": bool(version_verified),
+        "versionSource": version_source,
+        "crdVersions": detected,
+        "requiredCrdVersions": required,
+        "bundles": bundles,
+    }
+
+
+def _is_crd_version_metadata(metadata: Mapping[str, Any] | None) -> bool:
+    return isinstance(metadata, Mapping) and any(
+        key in metadata for key in ("versionVerified", "crdVersions", "requiredCrdVersions")
+    )
+
+
+def _crd_metadata_unverified(metadata: Mapping[str, Any] | None) -> bool:
+    return _is_crd_version_metadata(metadata) and metadata.get("versionVerified") is not True
 
 
 def _unknown_detail(spec: DetectionSpec, resource_label: str) -> str:
@@ -480,9 +661,11 @@ def _condition_accepted(item: Mapping[str, Any]) -> bool:
     return False
 
 
-def _crd_version(item: Mapping[str, Any]) -> str | None:
+def _crd_version(item: Mapping[str, Any], name: str | None = None) -> str | None:
     annotations = {str(k): str(v) for k, v in ((item.get("metadata") or {}).get("annotations") or {}).items()}
-    for key in _CRD_VERSION_ANNOTATIONS:
+    crd_name = name or str((item.get("metadata") or {}).get("name") or "") or None
+    keys = _crd_annotation_keys(crd_name) if crd_name else _CRD_VERSION_ANNOTATIONS
+    for key in keys:
         value = annotations.get(key)
         if value:
             return value
@@ -1264,6 +1447,8 @@ def _gateway_crd_specs(plan: Any) -> list[DetectionSpec]:
             kind="crds",
             crd_versions=_crd_pairs(REQUIRED_CRDS, versions),
             crd_served_versions=_crd_served_versions([name for names in REQUIRED_CRDS.values() for name in names]),
+            crd_bundles=tuple((bundle, tuple(names)) for bundle, names in REQUIRED_CRDS.items()),
+            crd_version_required=True,
         )
     ]
 
@@ -1293,6 +1478,8 @@ def _stack_crd_specs(plan: Any) -> list[DetectionSpec]:
             kind="crds",
             crd_versions=_crd_pairs(selected, versions),
             crd_served_versions=_crd_served_versions([name for names in selected.values() for name in names]),
+            crd_bundles=tuple((bundle, tuple(names)) for bundle, names in selected.items()),
+            crd_version_required=True,
         )
     ]
 
@@ -1747,8 +1934,9 @@ async def _detect_workload(inventory: _Inventory, spec: DetectionSpec, *, daemon
     if version is None:
         crds = await inventory.load_crds()
         for crd in crds or ():
-            if spec.api_group and spec.api_group in str((crd.get("metadata") or {}).get("name") or ""):
-                version = _crd_version(crd)
+            crd_name = str((crd.get("metadata") or {}).get("name") or "")
+            if spec.api_group and spec.api_group in crd_name:
+                version = _crd_version(crd, crd_name or None)
                 if version:
                     break
     if ready:
@@ -2640,7 +2828,7 @@ async def _detect_gpu(inventory: _Inventory, spec: DetectionSpec) -> ComponentDe
     return None
 
 
-async def _detect_crds(inventory: _Inventory, spec: DetectionSpec) -> ComponentDetection:
+async def _detect_crds_legacy(inventory: _Inventory, spec: DetectionSpec) -> ComponentDetection:
     crds = await inventory.load_crds()
     if crds is None:
         # The edit identity usually cannot list cluster-wide CRDs. API
@@ -2723,7 +2911,7 @@ async def _detect_crds(inventory: _Inventory, spec: DetectionSpec) -> ComponentD
             )
     detected_version: str | None = None
     for name, pinned in spec.crd_versions:
-        marker = _crd_version(by_name[name])
+        marker = _crd_version(by_name[name], name)
         if marker and detected_version is None:
             detected_version = marker
         if marker and pinned and not _versions_match(marker, pinned):
@@ -2747,6 +2935,244 @@ async def _detect_crds(inventory: _Inventory, spec: DetectionSpec) -> ComponentD
         version=detected_version,
         required_version=spec.required_version,
     )
+
+
+async def _detect_crds_versioned(inventory: _Inventory, spec: DetectionSpec) -> ComponentDetection:
+    crds = await inventory.load_crds()
+    if crds is None:
+        checked = 0
+        statuses: dict[str, str] = {}
+        first_failure: str | None = None
+        missing_name: str | None = None
+        missing_endpoint: tuple[str, str, str] | None = None
+        for name, served_version in spec.crd_served_versions:
+            plural, _, group = name.partition(".")
+            if not plural or not group:
+                continue
+            served = await inventory.api_version_serves(group, served_version, plural)
+            if served is True:
+                checked += 1
+                statuses[name] = "unverified"
+                continue
+            if served is False:
+                statuses[name] = "missing"
+                if first_failure is None:
+                    first_failure = "missing"
+                if missing_name is None:
+                    missing_name = name
+                    missing_endpoint = (group, served_version, plural)
+                continue
+            statuses[name] = "unverified"
+            if first_failure is None:
+                first_failure = "unknown"
+        if first_failure == "unknown" or (first_failure is None and not checked):
+            return ComponentDetection(
+                key=spec.key,
+                title=spec.title,
+                state=COMPONENT_STATE_UNKNOWN,
+                namespace=spec.namespace,
+                required_version=spec.required_version,
+                detail=_unknown_detail(spec, "CustomResourceDefinitions"),
+            )
+        if first_failure == "missing" and missing_name is not None and missing_endpoint is not None:
+            group, served_version, plural = missing_endpoint
+            return ComponentDetection(
+                key=spec.key,
+                title=spec.title,
+                state=COMPONENT_STATE_ABSENT,
+                namespace=spec.namespace,
+                required_version=spec.required_version,
+                detail=(
+                    f"API discovery does not serve {group}/{served_version} ({plural}); "
+                    f"the required CRD {missing_name} is missing."
+                ),
+                metadata=_crd_metadata(
+                    spec,
+                    statuses=statuses,
+                    version_verified=False,
+                    version_source="api-discovery",
+                ),
+            )
+        if checked:
+            return ComponentDetection(
+                key=spec.key,
+                title=spec.title,
+                state=COMPONENT_STATE_SKIPPED,
+                namespace=spec.namespace,
+                required_version=spec.required_version,
+                detail=(
+                    "API discovery proves the required CRDs are served; the pinned bundle version "
+                    "is unverifiable without reading the CRD objects."
+                ),
+                metadata=_crd_metadata(
+                    spec,
+                    statuses=statuses,
+                    version_verified=False,
+                    version_source="api-discovery",
+                ),
+            )
+        return ComponentDetection(
+            key=spec.key,
+            title=spec.title,
+            state=COMPONENT_STATE_UNKNOWN,
+            namespace=spec.namespace,
+            required_version=spec.required_version,
+            detail=_unknown_detail(spec, "CustomResourceDefinitions"),
+        )
+
+    by_name = {str((item.get("metadata") or {}).get("name") or ""): item for item in (crds or ())}
+    detected: dict[str, str] = {}
+    statuses: dict[str, str] = {}
+    markers: dict[str, str | None] = {}
+    missing_name: str | None = None
+    for name, pinned in spec.crd_versions:
+        item = by_name.get(name)
+        if item is None or not _crd_established(item):
+            statuses[name] = "missing"
+            markers[name] = None
+            if missing_name is None:
+                missing_name = name
+            continue
+        marker = _crd_version(item, name)
+        markers[name] = marker
+        if marker:
+            detected[name] = marker
+        if pinned is None:
+            statuses[name] = "match"
+        elif not marker:
+            statuses[name] = "unverified"
+        else:
+            comparison = _compare_versions(marker, pinned)
+            if comparison is None:
+                statuses[name] = "mismatch"
+            elif comparison > 0:
+                statuses[name] = "newer"
+            elif comparison < 0:
+                statuses[name] = "older"
+            else:
+                statuses[name] = "match"
+
+    def metadata_for(version_verified: bool) -> dict[str, Any]:
+        return _crd_metadata(
+            spec,
+            crd_versions=detected,
+            statuses=statuses,
+            version_verified=version_verified,
+            version_source="crd-annotation",
+        )
+
+    if missing_name is not None:
+        return ComponentDetection(
+            key=spec.key,
+            title=spec.title,
+            state=COMPONENT_STATE_ABSENT,
+            namespace=spec.namespace,
+            required_version=spec.required_version,
+            detail=f"The required CRD {missing_name} is missing or not Established.",
+            metadata=metadata_for(False),
+        )
+
+    for name, served_version in spec.crd_served_versions:
+        item = by_name.get(name)
+        if item is None:
+            continue
+        versions = (item.get("spec") or {}).get("versions") or ()
+        if not any(
+            str((version or {}).get("name") or "") == served_version and bool((version or {}).get("served"))
+            for version in versions
+        ):
+            return ComponentDetection(
+                key=spec.key,
+                title=spec.title,
+                state=COMPONENT_STATE_VERSION_MISMATCH,
+                namespace=spec.namespace,
+                required_version=spec.required_version,
+                detail=f"The CRD {name} does not serve {served_version}, which Lens requires.",
+                metadata=metadata_for(False),
+            )
+
+    for name, pinned in spec.crd_versions:
+        status = statuses.get(name)
+        if status not in {"newer", "mismatch"}:
+            continue
+        marker = markers.get(name) or ""
+        if status == "newer":
+            detail = (
+                f"The CRD {name} declares bundle version {marker}, which is newer than Lens requires ({pinned}); "
+                "Lens never downgrades an existing CRD bundle."
+            )
+        else:
+            detail = (
+                f"The CRD {name} declares bundle version {marker}, which Lens cannot compare with required "
+                f"{pinned}; Lens never downgrades an existing CRD bundle."
+            )
+        return ComponentDetection(
+            key=spec.key,
+            title=spec.title,
+            state=COMPONENT_STATE_VERSION_MISMATCH,
+            namespace=spec.namespace,
+            version=marker or None,
+            required_version=spec.required_version,
+            detail=detail,
+            metadata=metadata_for(False),
+        )
+
+    for name, pinned in spec.crd_versions:
+        if statuses.get(name) != "older":
+            continue
+        marker = markers.get(name) or ""
+        detail = (
+            f"CRD {name} has installed bundle version {marker}; Lens requires {pinned} "
+            f"and will apply the pinned {pinned} bundle."
+        )
+        return ComponentDetection(
+            key=spec.key,
+            title=spec.title,
+            state=COMPONENT_STATE_OUTDATED,
+            namespace=spec.namespace,
+            version=marker or None,
+            required_version=spec.required_version,
+            detail=detail,
+            metadata=metadata_for(False),
+        )
+
+    for name, pinned in spec.crd_versions:
+        if statuses.get(name) != "unverified":
+            continue
+        expected_key = _crd_annotation_keys(name)[0]
+        detail = (
+            f"CRD {name} is present, but its bundle-version annotation ({expected_key}) is missing; "
+            f"Lens cannot verify it matches the pinned {pinned} version."
+        )
+        first_marker = next(
+            (detected.get(crd_name) for crd_name, _ in spec.crd_versions if detected.get(crd_name)), None
+        )
+        return ComponentDetection(
+            key=spec.key,
+            title=spec.title,
+            state=COMPONENT_STATE_SKIPPED,
+            namespace=spec.namespace,
+            version=first_marker,
+            required_version=spec.required_version,
+            detail=detail,
+            metadata=metadata_for(False),
+        )
+
+    return ComponentDetection(
+        key=spec.key,
+        title=spec.title,
+        state=COMPONENT_STATE_SKIPPED,
+        namespace=spec.namespace,
+        version=next((detected.get(name) for name, _ in spec.crd_versions if detected.get(name)), None),
+        required_version=spec.required_version,
+        metadata=metadata_for(True),
+    )
+
+
+async def _detect_crds(inventory: _Inventory, spec: DetectionSpec) -> ComponentDetection:
+    if spec.crd_version_required:
+        return await _detect_crds_versioned(inventory, spec)
+    return await _detect_crds_legacy(inventory, spec)
 
 
 async def _detect_namespace(inventory: _Inventory, spec: DetectionSpec) -> ComponentDetection:
@@ -3557,6 +3983,170 @@ def persist_detected_legacy_authz_ids(
             logger.debug("Could not record legacy authz id %s for %s: %s", legacy_id, cluster_id, error)
 
 
+def _entry_crd_info(
+    entry: Mapping[str, Any],
+) -> tuple[dict[str, str], dict[str, str], bool, str]:
+    metadata = entry.get("metadata") if isinstance(entry.get("metadata"), Mapping) else {}
+    raw_versions = metadata.get("crdVersions")
+    if raw_versions is None:
+        raw_versions = entry.get("crdVersions")
+    raw_required = metadata.get("requiredCrdVersions")
+    if raw_required is None:
+        raw_required = entry.get("requiredCrdVersions")
+    raw_verified = metadata.get("versionVerified")
+    if raw_verified is None:
+        raw_verified = entry.get("versionVerified")
+    verified = raw_verified if isinstance(raw_verified, bool) else str(raw_verified or "").strip().lower() == "true"
+    version_source = str(metadata.get("versionSource") or entry.get("versionSource") or "").strip()
+    return (
+        _decode_crd_version_map(raw_versions),
+        _decode_crd_version_map(raw_required),
+        verified,
+        version_source,
+    )
+
+
+def _crd_entry_proof_valid(
+    spec: DetectionSpec,
+    entry: Mapping[str, Any],
+) -> tuple[bool, dict[str, str], dict[str, str], str]:
+    detected, required, verified, version_source = _entry_crd_info(entry)
+    pinned = _normalized_crd_version_map(_spec_required_crd_versions(spec))
+    proof = (
+        verified and _normalized_crd_version_map(required) == pinned and _normalized_crd_version_map(detected) == pinned
+    )
+    return proof, detected, required, version_source
+
+
+def _crd_current_versions(spec: DetectionSpec, detected: Mapping[str, str]) -> dict[str, str]:
+    pinned = _spec_required_crd_versions(spec)
+    result: dict[str, str] = {}
+    for name, _ in spec.crd_versions:
+        value = detected.get(name) or pinned.get(name)
+        if value:
+            result[name] = value
+    return result
+
+
+def _verified_crd_metadata(
+    spec: DetectionSpec,
+    detected: Mapping[str, str],
+    *,
+    version_source: str,
+    source: str,
+    verified_at: str = "",
+) -> dict[str, Any]:
+    pinned = _spec_required_crd_versions(spec)
+    statuses = {name: "match" for name, _ in spec.crd_versions}
+    metadata = _crd_metadata(
+        spec,
+        crd_versions=_crd_current_versions(spec, detected) or pinned,
+        statuses=statuses,
+        version_verified=True,
+        version_source=version_source,
+    )
+    metadata["source"] = source
+    if verified_at:
+        metadata["verifiedAt"] = verified_at
+    return metadata
+
+
+def _unverified_crd_metadata(
+    spec: DetectionSpec,
+    detected: Mapping[str, str],
+    *,
+    version_source: str,
+    source: str,
+    verified_at: str = "",
+) -> dict[str, Any]:
+    statuses = {name: "unverified" for name, _ in spec.crd_versions}
+    metadata = _crd_metadata(
+        spec,
+        crd_versions=detected,
+        statuses=statuses,
+        version_verified=False,
+        version_source=version_source,
+    )
+    metadata["source"] = source
+    if verified_at:
+        metadata["verifiedAt"] = verified_at
+    return metadata
+
+
+def _merge_versioned_crd_record_entry(
+    spec: DetectionSpec,
+    entry: Mapping[str, Any],
+    current: ComponentDetection | None,
+    *,
+    source: str,
+    verified_at: str,
+    when: str,
+) -> ComponentDetection | None:
+    proof_valid, detected, _required, version_source = _crd_entry_proof_valid(spec, entry)
+    live_unknown = current is None or current.state == COMPONENT_STATE_UNKNOWN
+    live_unverified_skip = (
+        current is not None
+        and current.state == COMPONENT_STATE_SKIPPED
+        and current.metadata.get("versionVerified") is not True
+    )
+    entry_namespace = str(entry.get("namespace") or "").strip()
+    raw_version = str(entry.get("version") or "").strip() or None
+    controller_namespace = str(entry.get("controllerNamespace") or "").strip() or None
+    if proof_valid:
+        if not (live_unknown or live_unverified_skip):
+            return None
+        metadata = _verified_crd_metadata(
+            spec,
+            detected,
+            version_source=source,
+            source=source,
+            verified_at=verified_at,
+        )
+        version = next(
+            (str(metadata["crdVersions"][name]) for name, _ in spec.crd_versions if name in metadata["crdVersions"]),
+            raw_version,
+        )
+        detail = (
+            f"Reused from the {'earlier admin handoff' if source == LEGACY_MARKER_SOURCE else 'administrator verification'}"
+            f"{when}; your kubeconfig can't re-check it."
+        )
+        return ComponentDetection(
+            key=spec.key,
+            title=spec.title,
+            state=COMPONENT_STATE_SKIPPED,
+            namespace=entry_namespace or spec.namespace,
+            version=version,
+            required_version=spec.required_version,
+            detail=detail,
+            controller_namespace=controller_namespace,
+            metadata=metadata,
+        )
+    if not live_unknown:
+        return None
+    metadata = _unverified_crd_metadata(
+        spec,
+        detected,
+        version_source=version_source or source,
+        source=source,
+        verified_at=verified_at,
+    )
+    detail = (
+        f"Administrator record for {spec.title} does not verify the currently pinned CRD bundle versions; "
+        f"live version re-verification is needed{when}."
+    )
+    return ComponentDetection(
+        key=spec.key,
+        title=spec.title,
+        state=COMPONENT_STATE_SKIPPED,
+        namespace=entry_namespace or spec.namespace,
+        version=raw_version,
+        required_version=spec.required_version,
+        detail=detail,
+        controller_namespace=controller_namespace,
+        metadata=metadata,
+    )
+
+
 def merge_admin_record_results(
     results: Mapping[str, ComponentDetection],
     data: Mapping[str, Any] | None,
@@ -3573,13 +4163,17 @@ def merge_admin_record_results(
     only for components Lens owns in its plan/lens namespace
     (``managed_namespace``); for cluster-wide or externally installed
     components the record's actual namespace is authoritative. Versions use the
-    same normalized comparison as live detection. A CRD/NodeFeatureRule record
-    without a version is accepted on state alone (the spec proves presence by
-    its pinned CRD/version markers); other components without a version require
-    the record's own ``requiredVersion`` to match the plan. Entries that embed
-    the Lens cluster id (``gateway.authz``) are accepted only for the same
-    cluster id or a matching live Gateway UID; cluster-wide entries stay valid
-    across cluster records.
+    same normalized comparison as live detection. Versioned CRD entries are
+    accepted as verified proof only when ``versionVerified`` is true and both
+    the detected and required CRD version maps match the current pinned bundle
+    versions; versionless or old-pin CRD records are downgraded to an
+    unverified skip that requires live re-verification. A NodeFeatureRule
+    record without a version is still accepted on state alone (the spec proves
+    presence by its pinned markers); other components without a version
+    require the record's own ``requiredVersion`` to match the plan. Entries
+    that embed the Lens cluster id (``gateway.authz``) are accepted only for
+    the same cluster id or a matching live Gateway UID; cluster-wide entries
+    stay valid across cluster records.
     """
     merged = dict(results)
     if not isinstance(data, Mapping):
@@ -3616,6 +4210,20 @@ def merge_admin_record_results(
             if not same_gateway and (not cluster_id or entry_cluster != cluster_id):
                 continue
         current = merged.get(key)
+        if spec.kind == "crds" and spec.crd_version_required:
+            if str(entry.get("state") or "") not in healthy:
+                continue
+            replacement = _merge_versioned_crd_record_entry(
+                spec,
+                entry,
+                current,
+                source=source,
+                verified_at=verified_at,
+                when=when,
+            )
+            if replacement is not None:
+                merged[key] = replacement
+            continue
         if current is not None and current.state != COMPONENT_STATE_UNKNOWN:
             continue
         if str(entry.get("state") or "") not in healthy:
@@ -3677,6 +4285,36 @@ def merge_admin_record_results(
     return merged
 
 
+def _crd_recordable_result(result: ComponentDetection) -> bool:
+    healthy = {COMPONENT_STATE_RUNNING, COMPONENT_STATE_SKIPPED, COMPONENT_STATE_INSTALLED}
+    if not _is_crd_version_metadata(result.metadata):
+        return str(result.state) in healthy
+    return str(result.state) in healthy and result.metadata.get("versionVerified") is True
+
+
+def _append_crd_record_fields(data: dict[str, str], safe: str, metadata: Mapping[str, Any]) -> None:
+    """Write CRD verification metadata as flat ConfigMap fields.
+
+    ``crdVersions`` and ``requiredCrdVersions`` use stable ``name=version,...``
+    text sorted by CRD name, matching ``_encode_crd_version_map``.
+    """
+    version_verified = metadata.get("versionVerified") is True
+    data[f"component.{safe}.versionVerified"] = "true" if version_verified else "false"
+    version_source = str(metadata.get("versionSource") or "").strip()
+    if version_source:
+        data[f"component.{safe}.versionSource"] = version_source
+    crd_versions = _encode_crd_version_map(
+        metadata.get("crdVersions") if isinstance(metadata.get("crdVersions"), Mapping) else None
+    )
+    if crd_versions:
+        data[f"component.{safe}.crdVersions"] = crd_versions
+    required_versions = _encode_crd_version_map(
+        metadata.get("requiredCrdVersions") if isinstance(metadata.get("requiredCrdVersions"), Mapping) else None
+    )
+    if required_versions:
+        data[f"component.{safe}.requiredCrdVersions"] = required_versions
+
+
 def admin_verification_data(
     results: Mapping[str, ComponentDetection],
     *,
@@ -3690,9 +4328,8 @@ def admin_verification_data(
         "completedAt": datetime.now(UTC).isoformat(),
         "status": "complete",
     }
-    healthy = {COMPONENT_STATE_RUNNING, COMPONENT_STATE_SKIPPED, COMPONENT_STATE_INSTALLED}
     for key, result in results.items():
-        if str(result.state) not in healthy:
+        if not _crd_recordable_result(result):
             continue
         safe = _marker_key(key)
         data[f"component.{safe}.key"] = key
@@ -3709,7 +4346,12 @@ def admin_verification_data(
             data[f"component.{safe}.controllerNamespace"] = str(result.controller_namespace)
         if record_component_cluster_scoped(key):
             data[f"component.{safe}.clusterId"] = str(cluster_id or "")
-        for meta_key, meta_value in (result.metadata or {}).items():
+        metadata = result.metadata or {}
+        if _is_crd_version_metadata(metadata):
+            _append_crd_record_fields(data, safe, metadata)
+        for meta_key, meta_value in metadata.items():
+            if meta_key in _CRD_RECORD_METADATA_KEYS:
+                continue
             if isinstance(meta_value, Mapping):
                 rendered = ",".join(f"{k}={v}" for k, v in sorted(meta_value.items()))
             elif isinstance(meta_value, (list, tuple)):
@@ -3720,23 +4362,73 @@ def admin_verification_data(
     return data
 
 
-async def persist_admin_verification_record(
-    runner: Any,
-    plan: Any,
-    *,
-    plan_hash: str,
-    cluster_id: str | None,
-    results: Mapping[str, ComponentDetection],
-) -> bool:
-    """Best-effort write of the lens-namespace verification record.
+def _component_safe_key(record_key: str) -> str | None:
+    """Extract the sanitized component key from a ``component.<safe>.<field>`` record key."""
+    if not record_key.startswith("component."):
+        return None
+    remainder = record_key[len("component.") :]
+    safe, _, field = remainder.rpartition(".")
+    if not safe or not field:
+        return None
+    return safe
 
-    Only successful live verifications are recorded. A restricted identity
-    whose namespace Role grants only ``get`` fails this write; that is expected
-    and never blocks detection. Returns whether the ConfigMap was written.
+
+def _should_prune_admin_record_entry(result: ComponentDetection) -> bool:
+    """Whether a live result definitively invalidates a stored component entry.
+
+    Unknown or unverifiable reads (including a versioned CRD unverified skip)
+    must not erase an existing verified entry; the record may still prove the
+    component when the restricted kubeconfig cannot re-check it. Only
+    definitive non-matching/unhealthy results prune the stored entry.
     """
-    namespace = str(getattr(plan, "lens_namespace", "") or "").strip()
-    if not namespace or not callable(getattr(runner, "run", None)):
+    if result.state in {COMPONENT_STATE_UNKNOWN, COMPONENT_STATE_VERSION_UNKNOWN}:
         return False
+    if result.state == COMPONENT_STATE_SKIPPED and _crd_metadata_unverified(result.metadata):
+        return False
+    return not _crd_recordable_result(result)
+
+
+def _pruned_admin_verification_data(
+    existing: Mapping[str, Any],
+    results: Mapping[str, ComponentDetection],
+) -> dict[str, str]:
+    """Preserve shared-record data while removing stale current-plan entries.
+
+    Only component safe keys belonging to components present in ``results``
+    are candidates for pruning; entries for components outside this plan stay
+    untouched because the verification ConfigMap is shared across cluster
+    records.
+    """
+    safe_to_result = {_marker_key(key): result for key, result in results.items()}
+    pruned: dict[str, str] = {}
+    for raw_key, raw_value in existing.items():
+        key = str(raw_key)
+        if key.startswith("component."):
+            safe = _component_safe_key(key)
+            result = safe_to_result.get(safe) if safe is not None else None
+            if result is not None and _should_prune_admin_record_entry(result):
+                continue
+        pruned[key] = str(raw_value)
+    return pruned
+
+
+async def _write_admin_verification_record(
+    runner: Any,
+    namespace: str,
+    data: Mapping[str, str],
+    *,
+    cluster_id: str | None,
+    removed_keys: Sequence[str] = (),
+) -> bool:
+    """Write the record and explicitly delete keys that disappeared.
+
+    ``kubectl apply`` keeps live keys that exist neither in the new manifest
+    nor in ``last-applied-configuration``. The administrator script adds
+    component entries with ``kubectl patch --type merge``, so such keys can be
+    present live without ever being applied. Removing them from the manifest is
+    therefore not enough; a merge patch with explicit ``null`` values deletes
+    them.
+    """
     manifest = {
         "apiVersion": "v1",
         "kind": "ConfigMap",
@@ -3745,7 +4437,7 @@ async def persist_admin_verification_record(
             "namespace": namespace,
             "labels": {"app.kubernetes.io/managed-by": "lens"},
         },
-        "data": admin_verification_data(results, plan_hash=plan_hash, cluster_id=cluster_id),
+        "data": dict(data),
     }
     try:
         result = await runner.run(
@@ -3762,7 +4454,103 @@ async def persist_admin_verification_record(
             getattr(result, "stderr", "") or getattr(result, "stdout", ""),
         )
         return False
+    if not removed_keys:
+        return True
+    patch = {"data": {str(key): None for key in sorted(removed_keys)}}
+    try:
+        result = await runner.run(
+            [
+                "kubectl",
+                "patch",
+                "configmap",
+                ADMIN_VERIFICATION_CONFIGMAP,
+                "-n",
+                namespace,
+                "--type",
+                "merge",
+                "-p",
+                json.dumps(patch),
+            ],
+            timeout=_KUBECTL_TIMEOUT,
+        )
+    except (FileNotFoundError, TimeoutError, OSError):
+        return False
+    if not isinstance(result, CommandResult) or result.returncode != 0:
+        logger.debug(
+            "Could not prune the administrator verification record for cluster %s: %s",
+            cluster_id,
+            getattr(result, "stderr", "") or getattr(result, "stdout", ""),
+        )
+        return False
     return True
+
+
+async def persist_admin_verification_record(
+    runner: Any,
+    plan: Any,
+    *,
+    plan_hash: str,
+    cluster_id: str | None,
+    results: Mapping[str, ComponentDetection],
+) -> bool:
+    """Best-effort write of the lens-namespace verification record.
+
+    Only successful live verifications are recorded. Definitive non-matching
+    or unhealthy current-plan component entries (for example an outdated or
+    version-mismatched CRD bundle) are removed so a later restricted read
+    cannot reuse an old verified record, while unverifiable reads and entries
+    for components outside this plan are preserved. A restricted identity
+    whose namespace Role grants only ``get`` fails this write; that is expected
+    and never blocks detection. Returns whether the ConfigMap was written.
+    """
+    namespace = str(getattr(plan, "lens_namespace", "") or "").strip()
+    if not namespace or not callable(getattr(runner, "run", None)):
+        return False
+    new_data = admin_verification_data(results, plan_hash=plan_hash, cluster_id=cluster_id)
+    existing = await read_admin_verification_record(runner, plan)
+    removed_keys: list[str] = []
+    if isinstance(existing, Mapping):
+        existing_data = {str(key): str(value) for key, value in existing.items()}
+        merged_data = _pruned_admin_verification_data(existing_data, results)
+        merged_data.update(new_data)
+        removed_keys = sorted(key for key in existing_data if key not in merged_data)
+    else:
+        merged_data = new_data
+    return await _write_admin_verification_record(
+        runner,
+        namespace,
+        merged_data,
+        cluster_id=cluster_id,
+        removed_keys=removed_keys,
+    )
+
+
+async def _prune_admin_verification_record(
+    runner: Any,
+    plan: Any,
+    *,
+    cluster_id: str | None,
+    results: Mapping[str, ComponentDetection],
+) -> bool:
+    """Prune definitive stale entries without writing an incomplete completion record."""
+    namespace = str(getattr(plan, "lens_namespace", "") or "").strip()
+    if not namespace or not callable(getattr(runner, "run", None)):
+        return False
+    existing = await read_admin_verification_record(runner, plan)
+    if not isinstance(existing, Mapping):
+        return False
+    existing_data = {str(key): str(value) for key, value in existing.items()}
+    pruned_data = _pruned_admin_verification_data(existing_data, results)
+    if pruned_data == existing_data:
+        return False
+    removed_keys = sorted(key for key in existing_data if key not in pruned_data)
+    return await _write_admin_verification_record(
+        runner,
+        namespace,
+        pruned_data,
+        cluster_id=cluster_id,
+        removed_keys=removed_keys,
+    )
 
 
 async def detect_components_with_admin_record_and_record(
@@ -3780,14 +4568,22 @@ async def detect_components_with_admin_record_and_record(
     newest matching completed legacy handoff marker.
     """
     results = await detect_components(runner, plan, cluster_id=cluster_id)
-    if persist_record and all(result.state != COMPONENT_STATE_UNKNOWN for result in results.values()):
-        await persist_admin_verification_record(
-            runner,
-            plan,
-            plan_hash=plan_hash,
-            cluster_id=cluster_id,
-            results=results,
-        )
+    if persist_record:
+        if all(result.state != COMPONENT_STATE_UNKNOWN for result in results.values()):
+            await persist_admin_verification_record(
+                runner,
+                plan,
+                plan_hash=plan_hash,
+                cluster_id=cluster_id,
+                results=results,
+            )
+        else:
+            await _prune_admin_verification_record(
+                runner,
+                plan,
+                cluster_id=cluster_id,
+                results=results,
+            )
     evidence, source = await read_admin_evidence(runner, plan, handoff_namespaces=handoff_namespaces)
     # Only the administrator verification record (or Lens's own DB) may prove
     # namespace creation. A legacy handoff marker is writable by the edit
@@ -3842,7 +4638,7 @@ def detection_summary(results: Mapping[str, ComponentDetection]) -> dict[str, An
     return {
         "components": components,
         "skipped": [item["key"] for item in components if item["action"] == "skip"],
-        "install": [item["key"] for item in components if item["action"] == "install"],
+        "install": [item["key"] for item in components if item["action"] in {"install", "upgrade"}],
         "errors": [item["key"] for item in components if item["action"] == "error"],
         "adminRequired": [item["key"] for item in components if item["action"] == "admin"],
     }
@@ -3852,7 +4648,9 @@ def _marker_key(key: str) -> str:
     return _SAFE_MARKER_KEY_RE.sub("-", key)[:200]
 
 
-def _authoritative_entry(result: ComponentDetection, *, source: str) -> dict[str, Any]:
+def _authoritative_entry(result: ComponentDetection, *, source: str) -> dict[str, Any] | None:
+    if _crd_metadata_unverified(result.metadata):
+        return None
     entry = {
         "namespace": result.namespace,
         "version": result.version,
@@ -3867,6 +4665,24 @@ def _authoritative_entry(result: ComponentDetection, *, source: str) -> dict[str
     return entry
 
 
+def _cleared_crd_authoritative_entry(entry: Mapping[str, Any]) -> dict[str, Any]:
+    """Strip stale verified CRD proof from an authoritative location.
+
+    The location and installed ownership state are retained, but all CRD
+    verification metadata is removed so a later restricted read treats the
+    entry as unverified instead of revalidating a stale match.
+    """
+    cleaned = {key: value for key, value in entry.items() if key != "metadata"}
+    metadata = dict(entry.get("metadata")) if isinstance(entry.get("metadata"), Mapping) else {}
+    for key in _CRD_RECORD_METADATA_KEYS:
+        metadata.pop(key, None)
+    metadata.pop("source", None)
+    metadata.pop("verifiedAt", None)
+    if metadata:
+        cleaned["metadata"] = metadata
+    return cleaned
+
+
 def detection_payload(
     results: Mapping[str, ComponentDetection],
     plan_hash: str,
@@ -3879,12 +4695,24 @@ def detection_payload(
     an operation is blocked so a user who fixed the cluster is not stuck for a
     TTL. Authoritative locations do not expire and are kept separately. When
     detection cannot determine a component, a previously recorded location
-    (for example from an administrator marker) is preserved.
+    (for example from an administrator marker) is preserved. A definitive CRD
+    non-match clears any previously verified CRD proof from authoritative state
+    so a later restricted read cannot revalidate a stale match.
     """
     cache_components = {key: result.to_dict() for key, result in results.items() if not result.is_error}
     error_keys = [key for key, result in results.items() if result.is_error]
     authoritative = authoritative_locations(existing)
+    definitive_crd_non_matches = {
+        COMPONENT_STATE_ABSENT,
+        COMPONENT_STATE_OUTDATED,
+        COMPONENT_STATE_VERSION_MISMATCH,
+    }
     for key, result in results.items():
+        if result.state in definitive_crd_non_matches and _is_crd_version_metadata(result.metadata):
+            previous = authoritative.get(key)
+            if previous is not None:
+                authoritative[key] = _cleared_crd_authoritative_entry(previous)
+            continue
         if not (result.is_skipped or result.state == COMPONENT_STATE_RUNNING):
             continue
         previous = authoritative.get(key)
@@ -3896,6 +4724,16 @@ def detection_payload(
             # pre-existing and keep them.
             continue
         entry = _authoritative_entry(result, source="lens")
+        if entry is None:
+            continue
+        if previous is not None:
+            previous_metadata = previous.get("metadata") if isinstance(previous.get("metadata"), Mapping) else {}
+            if (
+                _is_crd_version_metadata(previous_metadata)
+                and previous_metadata.get("versionVerified") is True
+                and not _is_crd_version_metadata(entry.get("metadata"))
+            ):
+                continue
         if entry.get("controllerNamespace") is None and previous is not None:
             entry["controllerNamespace"] = previous.get("controllerNamespace")
         authoritative[key] = entry
@@ -3917,7 +4755,12 @@ def detection_payload(
 def authoritative_components(
     results: Mapping[str, ComponentDetection],
 ) -> dict[str, dict[str, Any]]:
-    return {key: _authoritative_entry(result, source="lens") for key, result in results.items()}
+    components: dict[str, dict[str, Any]] = {}
+    for key, result in results.items():
+        entry = _authoritative_entry(result, source="lens")
+        if entry is not None:
+            components[key] = entry
+    return components
 
 
 def authoritative_locations(stored: Mapping[str, Any] | None) -> dict[str, dict[str, Any]]:
@@ -3935,6 +4778,82 @@ def authoritative_locations(stored: Mapping[str, Any] | None) -> dict[str, dict[
     }
 
 
+def _stored_crd_detail(source: str) -> str:
+    return (
+        "Using the previously recorded Lens component state."
+        if source == "lens"
+        else "Using the administrator handoff marker result."
+    )
+
+
+def _merge_stored_crd_result(
+    spec: DetectionSpec,
+    entry: Mapping[str, Any],
+    current: ComponentDetection | None,
+    *,
+    source: str,
+) -> ComponentDetection | None:
+    proof_valid, detected, _required, version_source = _crd_entry_proof_valid(spec, entry)
+    live_unknown = current is None or current.state == COMPONENT_STATE_UNKNOWN
+    live_unverified_skip = (
+        current is not None
+        and current.state == COMPONENT_STATE_SKIPPED
+        and current.metadata.get("versionVerified") is not True
+    )
+    entry_metadata = entry.get("metadata") if isinstance(entry.get("metadata"), Mapping) else {}
+    provenance_source = str(entry_metadata.get("source") or source or "").strip()
+    provenance_timestamp = str(entry_metadata.get("verifiedAt") or "").strip()
+    entry_namespace = str(entry.get("namespace") or "") or None
+    raw_version = str(entry.get("version") or "") or None
+    controller_namespace = str(entry.get("controllerNamespace") or "") or None
+    if proof_valid:
+        if not (live_unknown or live_unverified_skip):
+            return None
+        detail = _stored_crd_detail(provenance_source or source)
+        metadata = _verified_crd_metadata(
+            spec,
+            detected,
+            version_source=version_source or provenance_source or source or ADMIN_VERIFICATION_SOURCE,
+            source=provenance_source or source or ADMIN_VERIFICATION_SOURCE,
+            verified_at=provenance_timestamp,
+        )
+        version = next(
+            (str(metadata["crdVersions"][name]) for name, _ in spec.crd_versions if name in metadata["crdVersions"]),
+            raw_version,
+        )
+        return ComponentDetection(
+            key=spec.key,
+            title=spec.title,
+            state=COMPONENT_STATE_SKIPPED,
+            namespace=entry_namespace or spec.namespace,
+            version=version,
+            required_version=spec.required_version,
+            detail=detail,
+            controller_namespace=controller_namespace,
+            metadata=metadata,
+        )
+    if not live_unknown:
+        return None
+    metadata = _unverified_crd_metadata(
+        spec,
+        detected,
+        version_source=version_source or provenance_source or source or ADMIN_VERIFICATION_SOURCE,
+        source=provenance_source or source or ADMIN_VERIFICATION_SOURCE,
+        verified_at=provenance_timestamp,
+    )
+    return ComponentDetection(
+        key=spec.key,
+        title=spec.title,
+        state=COMPONENT_STATE_SKIPPED,
+        namespace=entry_namespace or spec.namespace,
+        version=raw_version,
+        required_version=spec.required_version,
+        detail="Administrator record for this component does not verify the currently pinned CRD bundle versions; live version re-verification is needed.",
+        controller_namespace=controller_namespace,
+        metadata=metadata,
+    )
+
+
 def merge_authoritative_results(
     results: Mapping[str, ComponentDetection],
     stored: Mapping[str, Any] | None,
@@ -3944,21 +4863,28 @@ def merge_authoritative_results(
     locations = authoritative_locations(stored)
     if not locations:
         return dict(results)
+    by_key = {spec.key: spec for spec in specs}
     titles = {spec.key: spec.title for spec in specs}
     merged = dict(results)
     for key, entry in locations.items():
         current = merged.get(key)
+        spec = by_key.get(key)
+        if spec is not None and spec.kind == "crds" and spec.crd_version_required:
+            replacement = _merge_stored_crd_result(
+                spec,
+                entry,
+                current,
+                source=str(entry.get("source") or ""),
+            )
+            if replacement is not None:
+                merged[key] = replacement
+            continue
         if current is not None and current.state != COMPONENT_STATE_UNKNOWN:
             continue
         title = current.title if current is not None else titles.get(key)
         if title is None:
             continue
         source = str(entry.get("source") or "")
-        detail = (
-            "Using the previously recorded Lens component state."
-            if source == "lens"
-            else "Using the administrator handoff marker result."
-        )
         merged[key] = ComponentDetection(
             key=key,
             title=title,
@@ -3966,7 +4892,7 @@ def merge_authoritative_results(
             namespace=str(entry.get("namespace") or "") or None,
             version=str(entry.get("version") or "") or None,
             required_version=str(entry.get("requiredVersion") or "") or None,
-            detail=detail,
+            detail=_stored_crd_detail(source),
             controller_namespace=str(entry.get("controllerNamespace") or "") or None,
             metadata=dict(entry.get("metadata") or {}) if isinstance(entry.get("metadata"), Mapping) else {},
         )
@@ -4003,7 +4929,11 @@ def with_run_component_decision(
 
 
 def fresh_components(
-    stored: Mapping[str, Any] | None, plan_hash: str, *, ttl_seconds: int = 300
+    stored: Mapping[str, Any] | None,
+    plan_hash: str,
+    *,
+    ttl_seconds: int = 300,
+    specs: Sequence[DetectionSpec] | None = None,
 ) -> dict[str, dict[str, Any]] | None:
     """Return fresh cache entries merged over authoritative locations for this plan.
 
@@ -4030,8 +4960,30 @@ def fresh_components(
     if (datetime.now(UTC) - moment).total_seconds() > ttl_seconds:
         return None
     fresh = {str(key): dict(value) for key, value in components.items() if isinstance(value, Mapping)}
+    by_key = {spec.key: spec for spec in specs or ()}
     for key, entry in authoritative_locations(stored).items():
         current = fresh.get(key)
+        spec = by_key.get(key)
+        if spec is not None and spec.kind == "crds" and spec.crd_version_required:
+            current_detection = None
+            if current is not None:
+                raw_metadata = current.get("metadata")
+                current_detection = ComponentDetection(
+                    key=key,
+                    title=spec.title,
+                    state=str(current.get("state") or ""),
+                    namespace=str(current.get("namespace") or "") or None,
+                    metadata=dict(raw_metadata) if isinstance(raw_metadata, Mapping) else {},
+                )
+            replacement = _merge_stored_crd_result(
+                spec,
+                entry,
+                current_detection,
+                source=str(entry.get("source") or ""),
+            )
+            if replacement is not None:
+                fresh[key] = replacement.to_dict()
+            continue
         if current is None or current.get("state") in {"absent", "unknown"}:
             fresh[key] = dict(entry)
     return fresh
@@ -4041,6 +4993,8 @@ def marker_component_data(results: Mapping[str, ComponentDetection]) -> dict[str
     """Per-component marker ConfigMap entries an administrator script writes back."""
     data: dict[str, str] = {}
     for key, result in results.items():
+        if _is_crd_version_metadata(result.metadata) and not _crd_recordable_result(result):
+            continue
         safe = _marker_key(key)
         data[f"component.{safe}.key"] = key
         data[f"component.{safe}.state"] = result.state
@@ -4054,7 +5008,10 @@ def marker_component_data(results: Mapping[str, ComponentDetection]) -> dict[str
             data[f"component.{safe}.detail"] = result.detail[:1024]
         if result.controller_namespace:
             data[f"component.{safe}.controllerNamespace"] = result.controller_namespace
-        monitor_labels = result.metadata.get("monitorLabels") if isinstance(result.metadata, Mapping) else None
+        metadata = result.metadata if isinstance(result.metadata, Mapping) else {}
+        if _is_crd_version_metadata(metadata):
+            _append_crd_record_fields(data, safe, metadata)
+        monitor_labels = metadata.get("monitorLabels")
         if isinstance(monitor_labels, Mapping) and monitor_labels:
             data[f"component.{safe}.monitorLabels"] = ",".join(
                 f"{label_key}={label_value}" for label_key, label_value in sorted(monitor_labels.items())
@@ -4066,7 +5023,7 @@ def marker_component_data(results: Mapping[str, ComponentDetection]) -> dict[str
             "dashboardFolder",
             "dashboardFolderAnnotation",
         ):
-            value = result.metadata.get(field_name) if isinstance(result.metadata, Mapping) else None
+            value = metadata.get(field_name)
             if value:
                 data[f"component.{safe}.{field_name}"] = str(value)
     return data
@@ -4115,6 +5072,21 @@ def read_marker_components(data: Mapping[str, Any]) -> dict[str, dict[str, Any]]
         }
         if dashboard_metadata:
             parsed["metadata"] = {**(parsed.get("metadata") or {}), **dashboard_metadata}
+        crd_metadata: dict[str, Any] = {}
+        raw_crd_versions = str(parsed.get("crdVersions") or "").strip()
+        if raw_crd_versions:
+            crd_metadata["crdVersions"] = _decode_crd_version_map(raw_crd_versions)
+        raw_required_versions = str(parsed.get("requiredCrdVersions") or "").strip()
+        if raw_required_versions:
+            crd_metadata["requiredCrdVersions"] = _decode_crd_version_map(raw_required_versions)
+        raw_verified = str(parsed.get("versionVerified") or "").strip().lower()
+        if raw_verified:
+            crd_metadata["versionVerified"] = raw_verified == "true"
+        raw_source = str(parsed.get("versionSource") or "").strip()
+        if raw_source:
+            crd_metadata["versionSource"] = raw_source
+        if crd_metadata:
+            parsed["metadata"] = {**(parsed.get("metadata") or {}), **crd_metadata}
         components[original] = parsed
     return components
 
@@ -4342,6 +5314,190 @@ def _bash_matcher_expression(matcher: Mapping[str, str], label_vars: Mapping[tup
 def _matches_any_name_line(name_line: str, candidates: Sequence[str]) -> bool:
     lowered = name_line.lower()
     return any(token.lower() in lowered for token in candidates if token)
+
+
+def _render_versioned_crd_detection(spec: DetectionSpec) -> list[str]:
+    """Bash CRD detection mirroring version-aware per-bundle evaluation."""
+    lines = [
+        "  local missing=0 mismatch=0 older=0 unverified=0 forbidden=0 unanswered=0",
+        "  local marker='' version='' required='' crd_required='' crd_err='' crd_raw='' crd_raw_rc=0",
+        "  local crd_forbidden='' crd_name='' crd_rel='' crd_first_version='' crd_version_source='crd-annotation'",
+        "  local crd_mismatch_detail='' crd_older_detail='' crd_missing_detail='' crd_unverified_detail=''",
+        "  local crd_mismatch_version='' crd_older_version='' crd_verified='false' crd_versions_map=''",
+        f"  local crd_required_map={_bash_quote(_encode_crd_version_map(_spec_required_crd_versions(spec)))}",
+        "  local crd_version_pairs=()",
+    ]
+    status_vars: list[str] = []
+    marker_vars: list[str] = []
+    for index, (name, pinned) in enumerate(spec.crd_versions):
+        quoted_name = _bash_quote(name)
+        quoted_pinned = _bash_quote(pinned or "")
+        status_var = f"crd_status_{index}"
+        marker_var = f"crd_marker_{index}"
+        status_vars.append(status_var)
+        marker_vars.append(marker_var)
+        expected_key = _crd_annotation_keys(name)[0]
+        lines.extend(
+            [
+                f"  crd_name={quoted_name}",
+                f"  crd_required={quoted_pinned}",
+                f"  {status_var}=''",
+                f"  {marker_var}=''",
+                f'  crd_err="$(kubectl get crd {quoted_name} -o name 2>&1 >/dev/null || true)"',
+                '  if [[ -n "$crd_err" ]]; then',
+                '    if grep -qi forbidden <<<"$crd_err"; then',
+                '      crd_forbidden="$crd_forbidden $crd_name"; forbidden=1; unverified=1',
+                f"      {status_var}='unverified'",
+                "    else",
+                f"      missing=1; {status_var}='missing'",
+                '      if [[ -z "$crd_missing_detail" ]]; then crd_missing_detail="The required CRD $crd_name is missing or not Established."; fi',
+                "    fi",
+                "  fi",
+                '  if [[ " $crd_forbidden " != *" $crd_name "* ]]; then',
+                (
+                    f'    if [[ "$(kubectl get crd {quoted_name} -o jsonpath=\'{{.status.conditions[?(@.type=="Established")].status}}\' 2>/dev/null || true)" != "True" ]]; then'
+                ),
+                f"      missing=1; {status_var}='missing'",
+                '      if [[ -z "$crd_missing_detail" ]]; then crd_missing_detail="The required CRD $crd_name is missing or not Established."; fi',
+                "    else",
+                "      marker=''",
+            ]
+        )
+        for annotation in _crd_annotation_keys(name):
+            escaped = annotation.replace(".", "\\.")
+            lines.append(
+                f'      if [[ -z "$marker" ]]; then marker="$(kubectl get crd {quoted_name} -o jsonpath=\'{{.metadata.annotations.{escaped}}}\' 2>/dev/null || true)"; fi'
+            )
+        lines.extend(
+            [
+                f'      {marker_var}="$marker"',
+                '      if [[ -n "$marker" ]]; then',
+                '        crd_version_pairs+=("${crd_name}=${marker}")',
+                '        if [[ -z "$crd_first_version" ]]; then crd_first_version="$marker"; fi',
+                "      fi",
+                '      if [[ -n "$crd_required" ]]; then',
+                '        if [[ -z "$marker" ]]; then',
+                f"          unverified=1; {status_var}='unverified'",
+                f'          if [[ -z "$crd_unverified_detail" ]]; then crd_unverified_detail="CRD $crd_name is present, but its bundle-version annotation ({expected_key}) is missing; Lens cannot verify it matches the pinned $crd_required version."; fi',
+                "        else",
+                '          crd_rel="$(lens_crd_version_relation "$marker" "$crd_required")"',
+                f'          {status_var}="$crd_rel"',
+                '          if [[ "$crd_rel" == "newer" ]]; then',
+                "            mismatch=1",
+                '            if [[ -z "$crd_mismatch_version" ]]; then crd_mismatch_version="$marker"; fi',
+                '            if [[ -z "$crd_mismatch_detail" ]]; then crd_mismatch_detail="The CRD $crd_name declares bundle version $marker, which is newer than Lens requires ($crd_required); Lens never downgrades an existing CRD bundle."; fi',
+                '          elif [[ "$crd_rel" == "mismatch" ]]; then',
+                "            mismatch=1",
+                '            if [[ -z "$crd_mismatch_version" ]]; then crd_mismatch_version="$marker"; fi',
+                '            if [[ -z "$crd_mismatch_detail" ]]; then crd_mismatch_detail="The CRD $crd_name declares bundle version $marker, which Lens cannot compare with required $crd_required; Lens never downgrades an existing CRD bundle."; fi',
+                '          elif [[ "$crd_rel" == "older" ]]; then',
+                "            older=1",
+                '            if [[ -z "$crd_older_version" ]]; then crd_older_version="$marker"; fi',
+                '            if [[ -z "$crd_older_detail" ]]; then crd_older_detail="CRD $crd_name has installed bundle version $marker; Lens requires $crd_required and will apply the pinned $crd_required bundle."; fi',
+                "          fi",
+                "        fi",
+                "      else",
+                f"        {status_var}='match'",
+                "      fi",
+                "    fi",
+                "  fi",
+            ]
+        )
+    for name, served_version in spec.crd_served_versions:
+        quoted_name = _bash_quote(name)
+        plural, _, group = name.partition(".")
+        # Locate the status variable for this CRD name, when present.
+        status_var = next(
+            (f"crd_status_{index}" for index, (crd_name, _) in enumerate(spec.crd_versions) if crd_name == name),
+            "",
+        )
+        if not plural or not group:
+            continue
+        lines.extend(
+            [
+                f"  crd_name={quoted_name}",
+                '  if [[ " $crd_forbidden " == *" $crd_name "* ]]; then',
+                "    crd_raw_rc=0",
+                f'    crd_raw="$(kubectl get --raw "/apis/{group}/{served_version}" 2>&1)" || crd_raw_rc=$?',
+                '    if [[ "$crd_raw_rc" == "0" ]]; then',
+                (
+                    f'      if ! grep -Eq \'"name"[[:space:]]*:[[:space:]]*"{plural}"\' <<<"$crd_raw"; then missing=1; '
+                    + (f"{status_var}='missing'; " if status_var else "")
+                    + f'if [[ -z "$crd_missing_detail" ]]; then crd_missing_detail="API discovery does not serve {group}/{served_version} ({plural})"; fi; fi'
+                ),
+                "    elif grep -qiE 'forbidden|unauthorized|unable to connect|connection refused|timeout|no such host' <<<\"$crd_raw\"; then",
+                (
+                    "      unanswered=1; "
+                    f'if [[ -z "$crd_missing_detail" ]]; then crd_missing_detail="API discovery for {group}/{served_version} is unverifiable with this kubeconfig"; fi'
+                ),
+                "    else",
+                (
+                    "      missing=1; "
+                    + (f"{status_var}='missing'; " if status_var else "")
+                    + f'if [[ -z "$crd_missing_detail" ]]; then crd_missing_detail="API discovery does not serve {group}/{served_version} ({plural})"; fi'
+                ),
+                "    fi",
+                "  else",
+                (
+                    f'    if [[ "$(kubectl get crd {quoted_name} -o jsonpath=\'{{.spec.versions[?(@.name=="{served_version}")].served}}\' 2>/dev/null || true)" != "true" ]]; then mismatch=1; '
+                    f'if [[ -z "$crd_mismatch_detail" ]]; then crd_mismatch_detail="The CRD {name} does not serve {served_version}, which Lens requires."; fi; fi'
+                ),
+                "  fi",
+            ]
+        )
+    for bundle_index, (_bundle, names) in enumerate(spec.crd_bundles):
+        status_var = f"crd_bundle_status_{bundle_index}"
+        version_var = f"crd_bundle_version_{bundle_index}"
+        lines.append(f"  {status_var}='match'")
+        lines.append(f"  {version_var}=''")
+        name_indexes = [index for index, (crd_name, _) in enumerate(spec.crd_versions) if crd_name in names]
+        for candidate in ("match", "unverified", "older", "newer", "mismatch"):
+            for index in name_indexes:
+                status = status_vars[index]
+                marker = marker_vars[index]
+                lines.append(
+                    f'  if [[ "${{{status}:-match}}" == "{candidate}" ]]; then {status_var}="{candidate}"; {version_var}="${{{marker}:-}}"; fi'
+                )
+        for index in name_indexes:
+            status = status_vars[index]
+            lines.append(
+                f'  if [[ "${{{status}:-missing}}" == "missing" ]]; then {status_var}="missing"; {version_var}=""; fi'
+            )
+    lines.extend(
+        [
+            '  crd_versions_map="$(printf \'%s\\n\' ${crd_version_pairs[@]+"${crd_version_pairs[@]}"} | LC_ALL=C sort | awk \'NF { printf "%s%s", (n++ ? "," : ""), $0 }\')"',
+            '  if [[ "$missing" == "1" ]]; then',
+            '    LENS_DETECT_STATE="absent"',
+            '    LENS_DETECT_DETAIL="${crd_missing_detail:-The required CRD bundle is missing or not Established.}"',
+            '  elif [[ "$mismatch" == "1" ]]; then',
+            '    LENS_DETECT_STATE="version-mismatch"',
+            '    version="$crd_mismatch_version"',
+            '    LENS_DETECT_DETAIL="${crd_mismatch_detail:-CRD bundle version mismatch; Lens never downgrades an existing CRD bundle.}"',
+            '  elif [[ "$older" == "1" ]]; then',
+            '    LENS_DETECT_STATE="outdated"',
+            '    version="$crd_older_version"',
+            '    LENS_DETECT_DETAIL="${crd_older_detail:-Installed CRD bundle is older; Lens will apply the pinned bundle.}"',
+            '  elif [[ "$unanswered" == "1" ]]; then',
+            '    LENS_DETECT_STATE="unknown"',
+            '    LENS_DETECT_DETAIL="${crd_missing_detail:-API discovery for the required CRDs is unverifiable with this kubeconfig}"',
+            '  elif [[ "$unverified" == "1" ]]; then',
+            '    LENS_DETECT_STATE="skipped-existing"',
+            '    version="$crd_first_version"',
+            '    LENS_DETECT_DETAIL="${crd_unverified_detail:-The required CRDs are present, but their bundle-version annotations are missing; Lens cannot verify the pinned versions.}"',
+            "  else",
+            '    LENS_DETECT_STATE="skipped-existing"',
+            '    version="$crd_first_version"',
+            "  fi",
+            '  if [[ "$LENS_DETECT_STATE" == "skipped-existing" && "$unverified" != "1" && "$unanswered" != "1" ]]; then crd_verified="true"; fi',
+            '  if [[ "$forbidden" == "1" && -z "$crd_versions_map" && "$LENS_DETECT_STATE" != "version-mismatch" && "$LENS_DETECT_STATE" != "outdated" ]]; then crd_version_source="api-discovery"; fi',
+            "  LENS_DETECT_META=''",
+            '  if [[ -n "$crd_versions_map" ]]; then LENS_DETECT_META="${LENS_DETECT_META}crdVersions=${crd_versions_map};"; fi',
+            '  if [[ -n "$crd_required_map" ]]; then LENS_DETECT_META="${LENS_DETECT_META}requiredCrdVersions=${crd_required_map};"; fi',
+            '  LENS_DETECT_META="${LENS_DETECT_META}versionVerified=${crd_verified};versionSource=${crd_version_source};"',
+            '  lens_detect_record "$key" "$LENS_DETECT_STATE" "$ns" "$version" "$required"; return 0',
+        ]
+    )
+    return lines
 
 
 def _render_detection_function(spec: DetectionSpec, *, cluster_id: str | None = None) -> list[str]:
@@ -4710,85 +5866,88 @@ def _render_detection_function(spec: DetectionSpec, *, cluster_id: str | None = 
             ]
         )
     elif spec.kind == "crds":
-        lines.append(
-            "  local missing=0 mismatch=0 marker='' version='' crd_required='' crd_err='' crd_raw='' crd_raw_rc=0"
-        )
-        lines.append("  local crd_forbidden='' crd_name=''")
-        for name, pinned in spec.crd_versions:
-            quoted_name = _bash_quote(name)
-            quoted_pinned = _bash_quote(pinned or "")
-            lines.append(f"  crd_name={quoted_name}")
-            lines.append(f"  crd_required={quoted_pinned}")
-            lines.append(f'  crd_err="$(kubectl get crd {quoted_name} -o name 2>&1 >/dev/null || true)"')
-            lines.append('  if [[ -n "$crd_err" ]]; then')
+        if spec.crd_version_required:
+            lines.extend(_render_versioned_crd_detection(spec))
+        else:
             lines.append(
-                '    if grep -qi forbidden <<<"$crd_err"; then crd_forbidden="$crd_forbidden $crd_name"; else missing=1; fi'
+                "  local missing=0 mismatch=0 marker='' version='' crd_required='' crd_err='' crd_raw='' crd_raw_rc=0"
             )
-            lines.append("  fi")
-            lines.append('  if [[ " $crd_forbidden " != *" $crd_name "* ]]; then')
-            lines.append(
-                f'    if [[ "$(kubectl get crd {quoted_name} -o jsonpath=\'{{.status.conditions[?(@.type=="Established")].status}}\' 2>/dev/null || true)" != "True" ]]; then missing=1; fi'
-            )
-            lines.append("    marker=''")
-            for annotation in _CRD_VERSION_ANNOTATIONS:
-                escaped = annotation.replace(".", "\\.")
+            lines.append("  local crd_forbidden='' crd_name=''")
+            for name, pinned in spec.crd_versions:
+                quoted_name = _bash_quote(name)
+                quoted_pinned = _bash_quote(pinned or "")
+                lines.append(f"  crd_name={quoted_name}")
+                lines.append(f"  crd_required={quoted_pinned}")
+                lines.append(f'  crd_err="$(kubectl get crd {quoted_name} -o name 2>&1 >/dev/null || true)"')
+                lines.append('  if [[ -n "$crd_err" ]]; then')
                 lines.append(
-                    f'    if [[ -z "$marker" ]]; then marker="$(kubectl get crd {quoted_name} -o jsonpath=\'{{.metadata.annotations.{escaped}}}\' 2>/dev/null || true)"; fi'
-                )
-            lines.append(
-                '    if [[ -z "$version" && -n "$marker" ]]; then version="$marker"; required="$crd_required"; fi'
-            )
-            lines.append(
-                f'    if [[ -n "$marker" && -n "$crd_required" && "${{marker#[vV]}}" != "${{crd_required#[vV]}}" ]]; then mismatch=1; version="$marker"; required="$crd_required"; LENS_DETECT_DETAIL="CRD {name} declares $marker, Lens requires $crd_required"; fi'
-            )
-            lines.append("  else")
-            lines.append(
-                '    LENS_DETECT_DETAIL="CRD access is forbidden; API discovery proves the API is served, the pinned version is unverifiable"'
-            )
-            lines.append("  fi")
-        for name, served_version in spec.crd_served_versions:
-            quoted_name = _bash_quote(name)
-            lines.append(f"  crd_name={quoted_name}")
-            plural, _, group = name.partition(".")
-            if plural and group:
-                lines.append('  if [[ " $crd_forbidden " == *" $crd_name "* ]]; then')
-                lines.append("    crd_raw_rc=0")
-                lines.append(
-                    f'    crd_raw="$(kubectl get --raw "/apis/{group}/{served_version}" 2>&1)" || crd_raw_rc=$?'
-                )
-                lines.append('    if [[ "$crd_raw_rc" == "0" ]]; then')
-                lines.append(
-                    f'      if ! grep -Eq \'"name"[[:space:]]*:[[:space:]]*"{plural}"\' <<<"$crd_raw"; then missing=1; '
-                    f'LENS_DETECT_DETAIL="API discovery does not serve {group}/{served_version} ({plural})"; fi'
-                )
-                lines.append(
-                    "    elif grep -qiE 'forbidden|unauthorized|unable to connect|connection refused|timeout|no such host' <<<\"$crd_raw\"; then"
-                )
-                lines.append(
-                    f'      LENS_DETECT_DETAIL="API discovery for {group}/{served_version} is unverifiable with this kubeconfig"'
-                )
-                lines.append("    else")
-                lines.append(
-                    f'      missing=1; LENS_DETECT_DETAIL="API discovery does not serve {group}/{served_version} ({plural})"'
-                )
-                lines.append("    fi")
-                lines.append("  else")
-                lines.append(
-                    f'    if [[ "$(kubectl get crd {quoted_name} -o jsonpath=\'{{.spec.versions[?(@.name=="{served_version}")].served}}\' 2>/dev/null || true)" != "true" ]]; then mismatch=1; LENS_DETECT_DETAIL="CRD {name} does not serve {served_version}, which Lens requires"; fi'
+                    '    if grep -qi forbidden <<<"$crd_err"; then crd_forbidden="$crd_forbidden $crd_name"; else missing=1; fi'
                 )
                 lines.append("  fi")
-            else:
+                lines.append('  if [[ " $crd_forbidden " != *" $crd_name "* ]]; then')
                 lines.append(
-                    f'  if [[ " $crd_forbidden " != *" $crd_name "* && "$(kubectl get crd {quoted_name} -o jsonpath=\'{{.spec.versions[?(@.name=="{served_version}")].served}}\' 2>/dev/null || true)" != "true" ]]; then mismatch=1; LENS_DETECT_DETAIL="CRD {name} does not serve {served_version}, which Lens requires"; fi'
+                    f'    if [[ "$(kubectl get crd {quoted_name} -o jsonpath=\'{{.status.conditions[?(@.type=="Established")].status}}\' 2>/dev/null || true)" != "True" ]]; then missing=1; fi'
                 )
-        lines.extend(
-            [
-                '  if [[ "$missing" == "1" ]]; then LENS_DETECT_STATE="absent"; lens_detect_record "$key" "$LENS_DETECT_STATE" "$ns" "$version" "$required"; return 0; fi',
-                '  if [[ "$mismatch" == "1" ]]; then LENS_DETECT_STATE="version-mismatch"; lens_detect_record "$key" "$LENS_DETECT_STATE" "$ns" "$version" "$required"; return 0; fi',
-                '  LENS_DETECT_STATE="skipped-existing"',
-                '  lens_detect_record "$key" "$LENS_DETECT_STATE" "$ns" "$version" "$required"; return 0',
-            ]
-        )
+                lines.append("    marker=''")
+                for annotation in _crd_annotation_keys(name):
+                    escaped = annotation.replace(".", "\\.")
+                    lines.append(
+                        f'    if [[ -z "$marker" ]]; then marker="$(kubectl get crd {quoted_name} -o jsonpath=\'{{.metadata.annotations.{escaped}}}\' 2>/dev/null || true)"; fi'
+                    )
+                lines.append(
+                    '    if [[ -z "$version" && -n "$marker" ]]; then version="$marker"; required="$crd_required"; fi'
+                )
+                lines.append(
+                    f'    if [[ -n "$marker" && -n "$crd_required" && "${{marker#[vV]}}" != "${{crd_required#[vV]}}" ]]; then mismatch=1; version="$marker"; required="$crd_required"; LENS_DETECT_DETAIL="CRD {name} declares $marker, Lens requires $crd_required"; fi'
+                )
+                lines.append("  else")
+                lines.append(
+                    '    LENS_DETECT_DETAIL="CRD access is forbidden; API discovery proves the API is served, the pinned version is unverifiable"'
+                )
+                lines.append("  fi")
+            for name, served_version in spec.crd_served_versions:
+                quoted_name = _bash_quote(name)
+                lines.append(f"  crd_name={quoted_name}")
+                plural, _, group = name.partition(".")
+                if plural and group:
+                    lines.append('  if [[ " $crd_forbidden " == *" $crd_name "* ]]; then')
+                    lines.append("    crd_raw_rc=0")
+                    lines.append(
+                        f'    crd_raw="$(kubectl get --raw "/apis/{group}/{served_version}" 2>&1)" || crd_raw_rc=$?'
+                    )
+                    lines.append('    if [[ "$crd_raw_rc" == "0" ]]; then')
+                    lines.append(
+                        f'      if ! grep -Eq \'"name"[[:space:]]*:[[:space:]]*"{plural}"\' <<<"$crd_raw"; then missing=1; '
+                        f'LENS_DETECT_DETAIL="API discovery does not serve {group}/{served_version} ({plural})"; fi'
+                    )
+                    lines.append(
+                        "    elif grep -qiE 'forbidden|unauthorized|unable to connect|connection refused|timeout|no such host' <<<\"$crd_raw\"; then"
+                    )
+                    lines.append(
+                        f'      LENS_DETECT_DETAIL="API discovery for {group}/{served_version} is unverifiable with this kubeconfig"'
+                    )
+                    lines.append("    else")
+                    lines.append(
+                        f'      missing=1; LENS_DETECT_DETAIL="API discovery does not serve {group}/{served_version} ({plural})"'
+                    )
+                    lines.append("    fi")
+                    lines.append("  else")
+                    lines.append(
+                        f'    if [[ "$(kubectl get crd {quoted_name} -o jsonpath=\'{{.spec.versions[?(@.name=="{served_version}")].served}}\' 2>/dev/null || true)" != "true" ]]; then mismatch=1; LENS_DETECT_DETAIL="CRD {name} does not serve {served_version}, which Lens requires"; fi'
+                    )
+                    lines.append("  fi")
+                else:
+                    lines.append(
+                        f'  if [[ " $crd_forbidden " != *" $crd_name "* && "$(kubectl get crd {quoted_name} -o jsonpath=\'{{.spec.versions[?(@.name=="{served_version}")].served}}\' 2>/dev/null || true)" != "true" ]]; then mismatch=1; LENS_DETECT_DETAIL="CRD {name} does not serve {served_version}, which Lens requires"; fi'
+                    )
+            lines.extend(
+                [
+                    '  if [[ "$missing" == "1" ]]; then LENS_DETECT_STATE="absent"; lens_detect_record "$key" "$LENS_DETECT_STATE" "$ns" "$version" "$required"; return 0; fi',
+                    '  if [[ "$mismatch" == "1" ]]; then LENS_DETECT_STATE="version-mismatch"; lens_detect_record "$key" "$LENS_DETECT_STATE" "$ns" "$version" "$required"; return 0; fi',
+                    '  LENS_DETECT_STATE="skipped-existing"',
+                    '  lens_detect_record "$key" "$LENS_DETECT_STATE" "$ns" "$version" "$required"; return 0',
+                ]
+            )
     elif spec.kind == "namespace":
         lines.extend(
             [
@@ -5151,15 +6310,16 @@ def render_admin_detection_lines(
         "",
         "# Update the marker entry after a successful install with its target location/version.",
         "lens_component_installed() {",
-        '  local key="$1" required="$2" ns="${3:-${LENS_DETECT_NS:-}}" line out=()',
-        "  local s_key s_required s_ns",
+        '  local key="$1" required="$2" ns="${3:-${LENS_DETECT_NS:-}}" metadata="${4:-}" line out=()',
+        "  local s_key s_required s_ns s_meta=''",
         '  lens_detect_sanitize s_key "$key"',
         '  lens_detect_sanitize s_required "$required"',
         '  lens_detect_sanitize s_ns "$ns"',
+        '  lens_detect_sanitize s_meta "$metadata"',
         '  for line in ${MARKER_COMPONENT_LINES[@]+"${MARKER_COMPONENT_LINES[@]}"}; do',
         '    [[ "${line%%|*}" == "$s_key" ]] || out+=("$line")',
         "  done",
-        '  out+=("$s_key|installed|$s_ns|$s_required|$s_required||||")',
+        '  out+=("$s_key|installed|$s_ns|$s_required|$s_required||||$s_meta")',
         '  MARKER_COMPONENT_LINES=(${out[@]+"${out[@]}"})',
         "  local var=\"LENS_COMPONENT_$(printf '%s' \"$s_key\" | sed -E 's/[^A-Za-z0-9]+/_/g' | tr '[:lower:]' '[:upper:]')\"",
         '  printf -v "$var" "%s" "installed"',
@@ -5180,6 +6340,29 @@ def render_admin_detection_lines(
         "",
         "lens_state_is_skip() { [[ \"$1\" == 'running' || \"$1\" == 'skipped-existing' ]]; }",
         "lens_state_is_error() { [[ \"$1\" == 'version-mismatch' || \"$1\" == 'version-unknown' || \"$1\" == 'unhealthy' ]]; }",
+        "",
+        "lens_crd_version_relation() {",
+        '  local detected="${1#[vV]}" required="${2#[vV]}"',
+        '  if [[ "$detected" == "$required" ]]; then printf "match"; return 0; fi',
+        '  if [[ -z "$detected" || -z "$required" ]]; then printf "mismatch"; return 0; fi',
+        '  case "$detected" in \'\'|*[!0-9.]*|.*|*.|*..*) printf "mismatch"; return 0 ;; esac',
+        '  case "$required" in \'\'|*[!0-9.]*|.*|*.|*..*) printf "mismatch"; return 0 ;; esac',
+        '  local IFS="." i=0 max=0 a=0 b=0',
+        "  local -a dparts=() rparts=()",
+        '  IFS="." read -r -a dparts <<< "$detected"',
+        '  IFS="." read -r -a rparts <<< "$required"',
+        '  max="${#dparts[@]}"',
+        '  if (( ${#rparts[@]} > max )); then max="${#rparts[@]}"; fi',
+        "  while (( i < max )); do",
+        "    a=0; b=0",
+        "    if (( i < ${#dparts[@]} )); then a=$((10#${dparts[$i]})); fi",
+        "    if (( i < ${#rparts[@]} )); then b=$((10#${rparts[$i]})); fi",
+        '    if (( a < b )); then printf "older"; return 0; fi',
+        '    if (( a > b )); then printf "newer"; return 0; fi',
+        "    i=$((i + 1))",
+        "  done",
+        '  printf "match"',
+        "}",
         "",
         "lens_workload_version() {",
         '  local kind="$1" ns="$2" name="$3" image ref last version',

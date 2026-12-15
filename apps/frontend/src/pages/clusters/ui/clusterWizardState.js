@@ -895,9 +895,15 @@ export function storageSpecValid(state = {}) {
 /** Component states that prove an existing component can be reused as-is. */
 export const REUSED_COMPONENT_STATES = new Set(['skipped-existing', 'running', 'installed']);
 
-/** True when the inspection proves the named component already exists and can be reused. */
+/**
+ * True when the inspection proves the named component already exists and can be
+ * reused. This is a component-wide check with no bundle context, so a versioned
+ * CRD component whose overall verification is incomplete stays non-reusable here;
+ * per-bundle reuse uses `reuseComponentLabel(..., { bundle })` instead.
+ */
 export function componentReused(inspection, componentKey) {
     const component = (inspection?.components || []).find((entry) => entry?.key === componentKey);
+    if (component?.metadata?.versionVerified === false) return false;
     return Boolean(component && REUSED_COMPONENT_STATES.has(component.state));
 }
 
@@ -1005,15 +1011,46 @@ export function preferredStorageCandidate(inspection = {}) {
     return candidates.find((candidate) => candidate.modelCacheSuitable && candidate.bound) || null;
 }
 
+// A matching CRD bundle is reusable even when the component as a whole also has
+// outdated bundles; error, absent and unknown component states are not reusable.
+const CRD_BUNDLE_REUSABLE_COMPONENT_STATES = new Set([
+    'skipped-existing',
+    'running',
+    'installed',
+    'outdated',
+]);
+
+/** Find the component carrying metadata for a CRD bundle, preferring the row's key. */
+function crdBundleComponent(components, componentKey, bundle) {
+    const preferred = components.find((entry) => entry?.key === componentKey) || null;
+    if (!bundle) return { component: preferred, bundle: null };
+    const ordered = [preferred, ...components.filter((entry) => entry !== preferred)];
+    for (const entry of ordered) {
+        if (!entry) continue;
+        const info = entry.metadata?.bundles?.[bundle];
+        if (info) return { component: entry, bundle: info };
+    }
+    return { component: preferred, bundle: null };
+}
+
 /** A short Stack-step label for a component the inspection proved already exists. */
-export function reuseComponentLabel(inspection, componentKey) {
-    const component = (inspection?.components || []).find((entry) => entry?.key === componentKey);
-    if (!component || !REUSED_COMPONENT_STATES.has(component.state)) return null;
-    const verified = text(component.verifiedAt).slice(0, 10);
-    if (component.source === 'legacy-marker') {
+export function reuseComponentLabel(inspection, componentKey, { bundle } = {}) {
+    const components = inspection?.components || [];
+    const { component, bundle: bundleInfo } = crdBundleComponent(components, componentKey, bundle);
+    if (!component) return null;
+    const metadata = component.metadata || {};
+    if (bundleInfo) {
+        if (bundleInfo.status !== 'match') return null;
+        if (!CRD_BUNDLE_REUSABLE_COMPONENT_STATES.has(component.state)) return null;
+    } else if (metadata.versionVerified === false || !REUSED_COMPONENT_STATES.has(component.state)) {
+        return null;
+    }
+    const source = component.source || metadata.source;
+    const verified = text(component.verifiedAt || metadata.verifiedAt).slice(0, 10);
+    if (source === 'legacy-marker') {
         return verified ? `Reused (earlier admin handoff on ${verified})` : 'Reused (earlier admin handoff)';
     }
-    if (component.source === 'admin-record') {
+    if (source === 'admin-record') {
         return verified ? `Reused (verified by administrator on ${verified})` : 'Reused (verified by administrator)';
     }
     return 'Reused';
@@ -1854,6 +1891,75 @@ function stackRowStatus(state, label, tone, { spinning = false, errorMessage = n
     return { state, label, tone, spinning, errorMessage, tooltip };
 }
 
+function unverifiedRowStatus(tooltip = 'Presence is proven, but the installed version could not be verified') {
+    return stackRowStatus('unverified', 'Version unverified', 'neutral', { tooltip });
+}
+
+function crdComponentStateRowStatus(component, row, { required = '' } = {}) {
+    const detail = text(component.detail);
+    switch (component.state) {
+        case 'version-mismatch':
+            return stackRowStatus('failed', 'Version mismatch', 'danger', {
+                tooltip: detail || `Installed version does not match pinned ${required || 'version'}`,
+            });
+        case 'version-unknown':
+        case 'unhealthy':
+            return stackRowStatus('failed', 'Failed', 'danger', {
+                tooltip: detail || 'Existing component is unhealthy or its version could not be verified',
+            });
+        case 'absent':
+            return stackRowStatus('to_be_installed', 'To be installed', 'info', {
+                tooltip: 'Will be installed during Execute',
+            });
+        case 'unknown':
+            return unverifiedRowStatus(detail || 'Presence and installed version could not be verified');
+        default:
+            return null;
+    }
+}
+
+function crdBundleRowStatus(row, inspection) {
+    const components = inspection?.components || [];
+    const { component, bundle } = crdBundleComponent(components, row.reuseKey, row.crd);
+    if (!component) return null;
+    const metadata = component.metadata || {};
+    const installed = text(bundle?.version);
+    const required = text(bundle?.requiredVersion) || text(row.value);
+    // Specific blocking bundle errors keep their dedicated labels.
+    if (bundle?.status === 'newer') {
+        return stackRowStatus('failed', 'Newer version installed', 'danger', {
+            tooltip: `Installed ${installed || 'a newer version'} is newer than pinned ${required || 'version'}; Lens never downgrades`,
+        });
+    }
+    if (bundle?.status === 'mismatch') {
+        return stackRowStatus('failed', 'Version mismatch', 'danger', {
+            tooltip: `Installed ${installed || 'version'} does not match pinned ${required || 'version'}`,
+        });
+    }
+    // A component-level error (for example a served-API version mismatch) wins
+    // over non-blocking bundle statuses such as older/unverified/missing/match.
+    const componentStatus = crdComponentStateRowStatus(component, row, { required });
+    if (componentStatus) return componentStatus;
+    if (bundle) {
+        if (bundle.status === 'older') {
+            return stackRowStatus('to_be_upgraded', 'Will upgrade', 'info', {
+                tooltip: `Update required: installed ${installed || 'an older version'}; Lens will apply pinned ${required || 'version'} during Execute`,
+            });
+        }
+        if (bundle.status === 'unverified') return unverifiedRowStatus();
+        if (bundle.status === 'missing') {
+            return stackRowStatus('to_be_installed', 'To be installed', 'info', {
+                tooltip: 'Will be installed during Execute',
+            });
+        }
+        if (bundle.status === 'match') return stackRowStatus('ready', 'Installed', 'success');
+    }
+    // Without a definitive per-bundle status, a component-wide unverified
+    // version marker keeps the row neutral instead of claiming Installed.
+    if (metadata.versionVerified === false) return unverifiedRowStatus();
+    return null;
+}
+
 /**
  * Resolve the status badge and optional error/tooltip metadata for a row in the
  * Create Cluster wizard Step 4 (`llm-d stack`) table.
@@ -1865,6 +1971,7 @@ export function resolveStackRowStatus(
         versionsDownloadStatus = null,
         crdStatus = null,
         lwsStatus = null,
+        inspection = null,
     } = {},
 ) {
     if (!row || typeof row !== 'object') return null;
@@ -1898,6 +2005,8 @@ export function resolveStackRowStatus(
     }
 
     if (row.crd) {
+        const inspected = crdBundleRowStatus(row, inspection);
+        if (inspected) return inspected;
         const value = crdStatus?.[row.crd];
         if (!value) return null;
         if (value === 'ready') return stackRowStatus('ready', 'Installed', 'success');

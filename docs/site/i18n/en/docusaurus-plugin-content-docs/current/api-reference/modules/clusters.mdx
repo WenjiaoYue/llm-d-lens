@@ -129,14 +129,14 @@ Return the llm-d component versions this Lens release supports (llm-d, llm-d-rou
 
     ```json
     {
-      "llm_d": "v1.0.0",
+      "llm_d": "v1.1.0",
       "min_k8s_version": "v1.32.0",
-      "llm_d_router": "v1.0.0",
+      "llm_d_router": "v1.1.0",
       "llm_d_lensmark": "v1.0.0",
       "llm_d_inference_payload_processor": "v1.0.0",
-      "k8s_gateway_api": "v1.6.2",
+      "k8s_gateway_api": "v1.7.0",
       "k8s_gateway_api_inference_extension": "v1.6.2",
-      "k8s_lws": "v1.0.0",
+      "k8s_lws": "1.1.0",
       "gateway_providers": {
         "istio": "1.29.10",
         "envoy_gateway": "v1.8.1",
@@ -691,6 +691,29 @@ returned, only names and namespaces.
     `null` unverifiable so the client keeps its choice). Evidence precedence is live detection, then
     `lens-admin-verification`, then the newest completed legacy handoff marker; a
     legacy marker is a read-only fallback and never proves namespace creation.
+
+    CRD prerequisite components (Gateway API, Gateway API Inference Extension, and
+    llm-d Router bundles) also return `metadata`: `versionVerified` (`boolean`),
+    `versionSource` (`crd-annotation` | `api-discovery` | `admin-record` |
+    `legacy-marker` | `lens-apply`), `crdVersions` (CRD name → installed
+    version), `requiredCrdVersions` (CRD name → pinned version), and `bundles`
+    keyed by `gateway_api`, `gateway_api_inference_extension`, and
+    `llm_d_router`, each `{version, requiredVersion, status}` with `status` one
+    of `match`, `older`, `newer`, `mismatch`, `unverified`, or `missing`. A
+    matching installed version is reusable (`state: "skipped-existing"`,
+    `versionVerified: true`, bundle status `match`). An installed bundle older
+    than the pinned version yields `state: "outdated"`, `action: "upgrade"`, and
+    **Will upgrade** in the cluster prerequisites row and the existing component
+    detection panel; Lens applies the pinned manifests during Execute
+    (non-downgrade). An installed bundle newer than the pinned version is a
+    blocking `state: "version-mismatch"` error; Lens never downgrades.
+    Unverifiable presence — the kubeconfig cannot list CRDs and API discovery
+    only proves presence, a readable CRD lacks its bundle-version annotation, or
+    an old/versionless administrator or authoritative record predates current pin
+    verification — remains `state: "skipped-existing"` with `action: "skip"`,
+    `versionVerified: false`, and bundle status `unverified`. It is shown as a
+    normal neutral **Version unverified** state (not a warning color), does not
+    block, does not auto-apply CRDs, and never shows **Reused**.
   </TabItem>
   <TabItem value="python-api" label="Python API">
     The route composes `component_detection.detect_components_with_admin_record_and_record`
@@ -733,10 +756,21 @@ component key and versions match the current plan with the same version
 normalization as live detection; namespace equality is enforced only for
 components Lens owns in its plan/Lens namespace, while the record's actual
 namespace is authoritative for cluster-wide or externally installed components.
-A versionless CRD/NodeFeatureRule record is accepted on state alone; other
-versionless components need the record's `requiredVersion` to match. Components
-shown from it carry `metadata.source: "admin-record"` and the UI labels them
-**Reused admin verification**. Lens writes the record when a fully visible
+Admin verification ConfigMap entries include `component.<key>.crdVersions`,
+`component.<key>.requiredCrdVersions`, `component.<key>.versionVerified`, and
+`component.<key>.versionSource`. A CRD entry without `requiredCrdVersions` no
+longer proves current-pin CRD bundles; it yields unverified presence
+(`versionVerified: false`, bundle status `unverified`) until the administrator
+script re-verifies it. The administrator script reads Gateway API
+`gateway.networking.k8s.io/bundle-version`, Gateway API Inference Extension
+`inference.networking.k8s.io/bundle-version`, and llm-d Router
+`llm-d.ai/bundle-version`; an older bundle is upgraded by the operation (not
+treated as an error), while a newer bundle fails closed. A versionless
+NodeFeatureRule record is still accepted on state alone; other versionless
+components need the record's `requiredVersion` to match. Components shown from a
+verified record carry `metadata.source: "admin-record"` and the UI labels them
+**Reused admin verification**; unverified CRD presence is shown as neutral
+**Version unverified**, never **Reused**. Lens writes the record when a fully visible
 identity verifies every component, and the administrator script merges its
 results into the existing record rather than replacing it. Entries that embed a
 cluster id (`gateway.authz`) carry `clusterId` and are accepted only for the same
@@ -783,9 +817,25 @@ script. In that script the embedded pool block runs before the satellite block.
     }
     ```
 
-    A version mismatch or unhealthy component appears in `errors`; a component
-    Lens cannot inspect appears in `adminRequired` and is detected again by the
-    administrator script.
+    Component responses include `metadata` for CRD prerequisite components:
+    `versionVerified` (`boolean`), `versionSource` (`crd-annotation` |
+    `api-discovery` | `admin-record` | `legacy-marker` | `lens-apply`),
+    `crdVersions` (CRD name → installed version), `requiredCrdVersions` (CRD name
+    → pinned version), and `bundles` keyed by `gateway_api`,
+    `gateway_api_inference_extension`, and `llm_d_router`, each
+    `{version, requiredVersion, status}` with `status` one of `match`, `older`,
+    `newer`, `mismatch`, `unverified`, or `missing`. An installed bundle older
+    than the pinned version is `state: "outdated"` with `action: "upgrade"`
+    (shown as **Will upgrade**; Lens applies the pinned manifests during
+    Execute), and `detection_summary` includes `action: "upgrade"` under the
+    install list (existing schema). Unverifiable presence remains
+    `state: "skipped-existing"` with `action: "skip"`, `versionVerified: false`,
+    bundle status `unverified`, and a neutral **Version unverified** UI state
+    (not a warning), never **Reused**; it does not block and does not auto-apply
+    CRDs. A newer bundle is a blocking `version-mismatch` error; Lens never
+    downgrades. A version mismatch or unhealthy component appears in `errors`; a
+    component Lens cannot inspect appears in `adminRequired` and is detected
+    again by the administrator script.
   </TabItem>
   <TabItem value="python-api" label="Python API">
     ```python
@@ -1171,7 +1221,7 @@ Report whether the pinned LeaderWorkerSet CRD and controller are present on the 
       "ready": true,
       "crd": "ready",
       "controller": "ready",
-      "version": "v1.0.0",
+      "version": "1.1.0",
       "namespace": "lens-system-1234abcd",
       "message": ""
     }

@@ -2699,6 +2699,539 @@ test('reuseComponentLabel distinguishes administrator and legacy evidence', () =
     assert.equal(reuseComponentLabel(REUSE_INSPECTION, 'ipp'), null);
 });
 
+test('resolveStackRowStatus maps version-aware CRD bundles from inspection metadata', () => {
+    const crdRow = {
+        label: 'Kubernetes Gateway API',
+        value: 'v1.7.0',
+        crd: 'gateway_api',
+        reuseKey: 'gateway.crds',
+    };
+    const inspectionWith = (componentMetadata, component = {}) => ({
+        components: [{ key: 'gateway.crds', state: 'outdated', ...component, metadata: componentMetadata }],
+    });
+
+    const older = resolveStackRowStatus(crdRow, {
+        inspection: inspectionWith({
+            versionVerified: false,
+            bundles: {
+                gateway_api: { version: 'v1.6.2', requiredVersion: 'v1.7.0', status: 'older' },
+            },
+        }),
+    });
+    assert.deepEqual(older, {
+        state: 'to_be_upgraded',
+        label: 'Will upgrade',
+        tone: 'info',
+        spinning: false,
+        errorMessage: null,
+        tooltip: 'Update required: installed v1.6.2; Lens will apply pinned v1.7.0 during Execute',
+    });
+
+    const newer = resolveStackRowStatus(crdRow, {
+        inspection: inspectionWith({
+            versionVerified: false,
+            bundles: {
+                gateway_api: { version: 'v1.8.0', requiredVersion: 'v1.7.0', status: 'newer' },
+            },
+        }, { state: 'version-mismatch' }),
+    });
+    assert.equal(newer.state, 'failed');
+    assert.equal(newer.label, 'Newer version installed');
+    assert.equal(newer.tone, 'danger');
+    assert.match(newer.tooltip, /v1\.8\.0/);
+    assert.match(newer.tooltip, /v1\.7\.0/);
+    assert.match(newer.tooltip, /never downgrades/i);
+
+    const mismatch = resolveStackRowStatus(crdRow, {
+        inspection: inspectionWith({
+            versionVerified: false,
+            bundles: {
+                gateway_api: { version: 'v1.5.0', requiredVersion: 'v1.7.0', status: 'mismatch' },
+            },
+        }, { state: 'version-mismatch' }),
+    });
+    assert.equal(mismatch.state, 'failed');
+    assert.equal(mismatch.label, 'Version mismatch');
+    assert.equal(mismatch.tone, 'danger');
+
+    const unverified = resolveStackRowStatus(crdRow, {
+        inspection: inspectionWith({
+            versionVerified: false,
+            bundles: {
+                gateway_api: { version: 'v1.6.2', requiredVersion: 'v1.7.0', status: 'unverified' },
+            },
+        }, { state: 'skipped-existing' }),
+    });
+    assert.deepEqual(unverified, {
+        state: 'unverified',
+        label: 'Version unverified',
+        tone: 'neutral',
+        spinning: false,
+        errorMessage: null,
+        tooltip: 'Presence is proven, but the installed version could not be verified',
+    });
+    assert.notEqual(unverified.tone, 'warning');
+    assert.notEqual(unverified.tone, 'danger');
+
+    // A matching bundle inside a mixed outdated component stays Installed even
+    // though the component-wide versionVerified flag is false.
+    const mixedMatch = resolveStackRowStatus(crdRow, {
+        inspection: inspectionWith({
+            versionVerified: false,
+            bundles: {
+                gateway_api: { version: 'v1.7.0', requiredVersion: 'v1.7.0', status: 'match' },
+            },
+        }),
+    });
+    assert.deepEqual(mixedMatch, {
+        state: 'ready',
+        label: 'Installed',
+        tone: 'success',
+        spinning: false,
+        errorMessage: null,
+        tooltip: null,
+    });
+
+    // Component-wide unverified metadata without per-bundle status stays neutral.
+    const globalUnverified = resolveStackRowStatus(crdRow, {
+        inspection: {
+            components: [{
+                key: 'gateway.crds',
+                state: 'skipped-existing',
+                metadata: { versionVerified: false },
+            }],
+        },
+    });
+    assert.equal(globalUnverified.state, 'unverified');
+    assert.equal(globalUnverified.label, 'Version unverified');
+    assert.equal(globalUnverified.tone, 'neutral');
+
+    const match = resolveStackRowStatus(crdRow, {
+        inspection: inspectionWith({
+            versionVerified: true,
+            bundles: {
+                gateway_api: { version: 'v1.7.0', requiredVersion: 'v1.7.0', status: 'match' },
+            },
+        }, { state: 'skipped-existing' }),
+    });
+    assert.deepEqual(match, {
+        state: 'ready',
+        label: 'Installed',
+        tone: 'success',
+        spinning: false,
+        errorMessage: null,
+        tooltip: null,
+    });
+
+    const missing = resolveStackRowStatus(crdRow, {
+        inspection: inspectionWith({
+            versionVerified: false,
+            bundles: {
+                gateway_api: { requiredVersion: 'v1.7.0', status: 'missing' },
+            },
+        }, { state: 'absent' }),
+    });
+    assert.deepEqual(missing, {
+        state: 'to_be_installed',
+        label: 'To be installed',
+        tone: 'info',
+        spinning: false,
+        errorMessage: null,
+        tooltip: 'Will be installed during Execute',
+    });
+
+    // Served-API version mismatch keeps bundle statuses at match; the component
+    // error must win over Installed.
+    const servedMismatch = resolveStackRowStatus(crdRow, {
+        inspection: inspectionWith({
+            versionVerified: false,
+            bundles: {
+                gateway_api: { version: 'v1.7.0', requiredVersion: 'v1.7.0', status: 'match' },
+            },
+        }, {
+            state: 'version-mismatch',
+            detail: 'The CRD gateways.gateway.networking.k8s.io does not serve v1, which Lens requires.',
+        }),
+    });
+    assert.equal(servedMismatch.state, 'failed');
+    assert.equal(servedMismatch.label, 'Version mismatch');
+    assert.equal(servedMismatch.tone, 'danger');
+    assert.match(servedMismatch.tooltip, /does not serve v1/);
+
+    // Served-API mismatch also wins when annotations yield older/unverified/missing bundles.
+    for (const bundleStatus of ['older', 'unverified', 'missing']) {
+        const servedMismatchInspection = inspectionWith({
+            versionVerified: false,
+            bundles: {
+                gateway_api: {
+                    version: bundleStatus === 'older' ? 'v1.6.2' : undefined,
+                    requiredVersion: 'v1.7.0',
+                    status: bundleStatus,
+                },
+            },
+        }, {
+            state: 'version-mismatch',
+            detail: 'The CRD gateways.gateway.networking.k8s.io does not serve v1, which Lens requires.',
+        });
+        const status = resolveStackRowStatus(crdRow, { inspection: servedMismatchInspection });
+        assert.equal(status.state, 'failed');
+        assert.equal(status.label, 'Version mismatch');
+        assert.equal(status.tone, 'danger');
+        assert.match(status.tooltip, /does not serve v1/);
+        assert.equal(
+            reuseComponentLabel(servedMismatchInspection, 'gateway.crds', { bundle: 'gateway_api' }),
+            null,
+        );
+    }
+
+    const unhealthyMatch = resolveStackRowStatus(crdRow, {
+        inspection: inspectionWith({
+            versionVerified: false,
+            bundles: {
+                gateway_api: { version: 'v1.7.0', requiredVersion: 'v1.7.0', status: 'match' },
+            },
+        }, { state: 'unhealthy', detail: 'controller crashes' }),
+    });
+    assert.equal(unhealthyMatch.state, 'failed');
+    assert.equal(unhealthyMatch.tone, 'danger');
+    assert.equal(unhealthyMatch.tooltip, 'controller crashes');
+
+    const unknownMatch = resolveStackRowStatus(crdRow, {
+        inspection: inspectionWith({
+            versionVerified: false,
+            bundles: {
+                gateway_api: { version: 'v1.7.0', requiredVersion: 'v1.7.0', status: 'match' },
+            },
+        }, { state: 'unknown' }),
+    });
+    assert.equal(unknownMatch.state, 'unverified');
+    assert.equal(unknownMatch.tone, 'neutral');
+
+    const absentMatch = resolveStackRowStatus(crdRow, {
+        inspection: inspectionWith({
+            versionVerified: false,
+            bundles: {
+                gateway_api: { version: 'v1.7.0', requiredVersion: 'v1.7.0', status: 'match' },
+            },
+        }, { state: 'absent' }),
+    });
+    assert.equal(absentMatch.state, 'to_be_installed');
+    assert.equal(absentMatch.tone, 'info');
+
+    // Without inspection metadata the existing crdStatus fallback is unchanged.
+    assert.deepEqual(
+        resolveStackRowStatus(crdRow, {
+            inspection: { components: [{ key: 'gateway.crds', state: 'skipped-existing' }] },
+            crdStatus: { gateway_api: 'ready' },
+        }),
+        { state: 'ready', label: 'Installed', tone: 'success', spinning: false, errorMessage: null, tooltip: null },
+    );
+    assert.deepEqual(
+        resolveStackRowStatus(crdRow, { inspection: { components: [] }, crdStatus: { gateway_api: 'unknown' } }),
+        {
+            state: 'to_be_installed',
+            label: 'To be installed',
+            tone: 'info',
+            spinning: false,
+            errorMessage: null,
+            tooltip: 'Will be checked and installed during Execute if needed',
+        },
+    );
+});
+
+test('resolveStackRowStatus finds a bundle under any inspection component, preferring the row key', () => {
+    const row = {
+        label: 'llm-d Router CRDs',
+        value: 'v1.1.0',
+        crd: 'llm_d_router',
+        reuseKey: 'stack.crds',
+    };
+    // crdsEnabled=false plans carry all bundles on gateway.crds.
+    const gatewayOnly = {
+        components: [{
+            key: 'gateway.crds',
+            state: 'outdated',
+            metadata: {
+                versionVerified: false,
+                bundles: {
+                    llm_d_router: { version: 'v1.0.0', requiredVersion: 'v1.1.0', status: 'older' },
+                },
+            },
+        }],
+    };
+    const resolved = resolveStackRowStatus(row, { inspection: gatewayOnly });
+    assert.equal(resolved.state, 'to_be_upgraded');
+    assert.equal(resolved.label, 'Will upgrade');
+    assert.equal(resolved.tone, 'info');
+
+    const preferred = {
+        components: [
+            {
+                key: 'stack.crds',
+                metadata: {
+                    versionVerified: true,
+                    bundles: {
+                        llm_d_router: { version: 'v1.1.0', requiredVersion: 'v1.1.0', status: 'match' },
+                    },
+                },
+            },
+            {
+                key: 'gateway.crds',
+                metadata: {
+                    versionVerified: true,
+                    bundles: {
+                        llm_d_router: { version: 'v1.0.0', requiredVersion: 'v1.1.0', status: 'older' },
+                    },
+                },
+            },
+        ],
+    };
+    assert.equal(resolveStackRowStatus(row, { inspection: preferred }).state, 'ready');
+});
+
+test('reuseComponentLabel honors version-verified bundle metadata', () => {
+    const adminVerified = {
+        components: [{
+            key: 'gateway.crds',
+            state: 'skipped-existing',
+            metadata: {
+                versionVerified: true,
+                source: 'admin-record',
+                verifiedAt: '2026-02-03T12:00:00Z',
+                bundles: {
+                    gateway_api: { version: 'v1.7.0', requiredVersion: 'v1.7.0', status: 'match' },
+                    gateway_api_inference_extension: { version: 'v1.0.0', requiredVersion: 'v1.0.0', status: 'match' },
+                },
+            },
+        }],
+    };
+    assert.equal(
+        reuseComponentLabel(adminVerified, 'gateway.crds', { bundle: 'gateway_api' }),
+        'Reused (verified by administrator on 2026-02-03)',
+    );
+
+    const legacyVerified = {
+        components: [{
+            key: 'stack.crds',
+            state: 'skipped-existing',
+            metadata: {
+                versionVerified: true,
+                source: 'legacy-marker',
+                verifiedAt: '2026-02-01T00:00:00Z',
+                bundles: {
+                    llm_d_router: { version: 'v1.1.0', requiredVersion: 'v1.1.0', status: 'match' },
+                },
+            },
+        }],
+    };
+    assert.equal(
+        reuseComponentLabel(legacyVerified, 'stack.crds', { bundle: 'llm_d_router' }),
+        'Reused (earlier admin handoff on 2026-02-01)',
+    );
+
+    // A matching bundle on an otherwise outdated component is reusable for that row.
+    const partlyOutdated = {
+        components: [{
+            key: 'gateway.crds',
+            state: 'outdated',
+            metadata: {
+                versionVerified: false,
+                bundles: {
+                    gateway_api: { version: 'v1.6.2', requiredVersion: 'v1.7.0', status: 'older' },
+                    gateway_api_inference_extension: { version: 'v1.0.0', requiredVersion: 'v1.0.0', status: 'match' },
+                },
+            },
+        }],
+    };
+    assert.equal(reuseComponentLabel(partlyOutdated, 'gateway.crds', { bundle: 'gateway_api' }), null);
+    assert.equal(
+        reuseComponentLabel(partlyOutdated, 'gateway.crds', { bundle: 'gateway_api_inference_extension' }),
+        'Reused',
+    );
+    assert.equal(reuseComponentLabel(partlyOutdated, 'gateway.crds'), null);
+
+    const unverified = {
+        components: [{
+            key: 'gateway.crds',
+            state: 'skipped-existing',
+            metadata: {
+                versionVerified: false,
+                bundles: {
+                    gateway_api: { version: 'v1.6.2', requiredVersion: 'v1.7.0', status: 'unverified' },
+                },
+            },
+        }],
+    };
+    assert.equal(reuseComponentLabel(unverified, 'gateway.crds', { bundle: 'gateway_api' }), null);
+    assert.equal(reuseComponentLabel(unverified, 'gateway.crds'), null);
+    assert.equal(componentReused(unverified, 'gateway.crds'), false);
+
+    // A component-wide unverified marker still allows a per-bundle match.
+    const mixedUnverified = {
+        components: [{
+            key: 'stack.crds',
+            state: 'skipped-existing',
+            metadata: {
+                versionVerified: false,
+                bundles: {
+                    llm_d_router: { version: 'v1.1.0', requiredVersion: 'v1.1.0', status: 'match' },
+                    gateway_api_inference_extension: { version: 'v1.0.0', requiredVersion: 'v1.1.0', status: 'unverified' },
+                },
+            },
+        }],
+    };
+    assert.equal(
+        reuseComponentLabel(mixedUnverified, 'stack.crds', { bundle: 'llm_d_router' }),
+        'Reused',
+    );
+    assert.equal(
+        reuseComponentLabel(mixedUnverified, 'stack.crds', { bundle: 'gateway_api_inference_extension' }),
+        null,
+    );
+
+    // Served-API version mismatch suppresses reuse even when bundles report match.
+    const servedMismatch = {
+        components: [{
+            key: 'gateway.crds',
+            state: 'version-mismatch',
+            detail: 'The CRD gateways.gateway.networking.k8s.io does not serve v1, which Lens requires.',
+            metadata: {
+                versionVerified: false,
+                bundles: {
+                    gateway_api: { version: 'v1.7.0', requiredVersion: 'v1.7.0', status: 'match' },
+                },
+            },
+        }],
+    };
+    assert.equal(reuseComponentLabel(servedMismatch, 'gateway.crds', { bundle: 'gateway_api' }), null);
+    assert.equal(
+        resolveStackRowStatus(
+            { label: 'Kubernetes Gateway API', value: 'v1.7.0', crd: 'gateway_api', reuseKey: 'gateway.crds' },
+            { inspection: servedMismatch },
+        ).label,
+        'Version mismatch',
+    );
+
+    const stateByStatus = {
+        older: 'outdated',
+        newer: 'version-mismatch',
+        mismatch: 'version-mismatch',
+        unverified: 'skipped-existing',
+    };
+    for (const status of Object.keys(stateByStatus)) {
+        const inspection = {
+            components: [{
+                key: 'gateway.crds',
+                state: stateByStatus[status],
+                metadata: {
+                    versionVerified: false,
+                    bundles: {
+                        gateway_api: { version: 'v1.6.2', requiredVersion: 'v1.7.0', status },
+                    },
+                },
+            }],
+        };
+        assert.equal(reuseComponentLabel(inspection, 'gateway.crds', { bundle: 'gateway_api' }), null);
+    }
+
+    // A component stored under gateway.crds still resolves the llm_d_router bundle.
+    const gatewayOnly = {
+        components: [{
+            key: 'gateway.crds',
+            state: 'outdated',
+            metadata: {
+                versionVerified: false,
+                bundles: {
+                    llm_d_router: { version: 'v1.1.0', requiredVersion: 'v1.1.0', status: 'match' },
+                },
+            },
+        }],
+    };
+    assert.equal(reuseComponentLabel(gatewayOnly, 'stack.crds', { bundle: 'llm_d_router' }), 'Reused');
+    assert.equal(resolveStackRowStatus(
+        { label: 'llm-d Router CRDs', value: 'v1.1.0', crd: 'llm_d_router', reuseKey: 'stack.crds' },
+        { inspection: gatewayOnly },
+    ).state, 'ready');
+});
+
+test('an outdated v1.0 cluster upgrades changed bundles while keeping a matching bundle reused', () => {
+    // Real backend shape: outdated -> versionVerified false globally, per-bundle
+    // statuses still distinguish older bundles from a matching one.
+    const inspection = {
+        components: [
+            {
+                key: 'gateway.crds',
+                state: 'outdated',
+                metadata: {
+                    versionVerified: false,
+                    bundles: {
+                        gateway_api: { version: 'v1.6.2', requiredVersion: 'v1.7.0', status: 'older' },
+                        gateway_api_inference_extension: {
+                            version: 'v1.0.0',
+                            requiredVersion: 'v1.0.0',
+                            status: 'match',
+                        },
+                    },
+                },
+            },
+            {
+                key: 'stack.crds',
+                state: 'outdated',
+                metadata: {
+                    versionVerified: false,
+                    bundles: {
+                        llm_d_router: { version: 'v1.0.0', requiredVersion: 'v1.1.0', status: 'older' },
+                    },
+                },
+            },
+        ],
+    };
+    const gatewayRow = {
+        label: 'Kubernetes Gateway API',
+        value: 'v1.7.0',
+        crd: 'gateway_api',
+        reuseKey: 'gateway.crds',
+    };
+    const gieRow = {
+        label: 'Gateway API Inference Extension',
+        value: 'v1.0.0',
+        crd: 'gateway_api_inference_extension',
+        reuseKey: 'stack.crds',
+    };
+    const routerRow = {
+        label: 'llm-d Router CRDs',
+        value: 'v1.1.0',
+        crd: 'llm_d_router',
+        reuseKey: 'stack.crds',
+    };
+
+    const gatewayStatus = resolveStackRowStatus(gatewayRow, { inspection });
+    assert.equal(gatewayStatus.state, 'to_be_upgraded');
+    assert.equal(gatewayStatus.label, 'Will upgrade');
+    assert.equal(gatewayStatus.tone, 'info');
+    assert.equal(gatewayStatus.tooltip, 'Update required: installed v1.6.2; Lens will apply pinned v1.7.0 during Execute');
+
+    const routerStatus = resolveStackRowStatus(routerRow, { inspection });
+    assert.equal(routerStatus.state, 'to_be_upgraded');
+    assert.equal(routerStatus.label, 'Will upgrade');
+    assert.equal(routerStatus.tone, 'info');
+    assert.equal(routerStatus.tooltip, 'Update required: installed v1.0.0; Lens will apply pinned v1.1.0 during Execute');
+
+    const gieStatus = resolveStackRowStatus(gieRow, { inspection });
+    assert.equal(gieStatus.state, 'ready');
+    assert.equal(gieStatus.label, 'Installed');
+    assert.equal(gieStatus.tone, 'success');
+
+    assert.equal(reuseComponentLabel(inspection, 'gateway.crds', { bundle: 'gateway_api' }), null);
+    assert.equal(reuseComponentLabel(inspection, 'stack.crds', { bundle: 'llm_d_router' }), null);
+    // The GIE row's preferred key is stack.crds, which has no GIE bundle; the
+    // lookup still finds it on gateway.crds.
+    assert.equal(
+        reuseComponentLabel(inspection, 'stack.crds', { bundle: 'gateway_api_inference_extension' }),
+        'Reused',
+    );
+});
+
 test('applyReuseDefaults never disables the accelerator exporter', () => {
     const fields = applyReuseDefaults(
         { lensNamespace: 'lens-system-josh-1' },

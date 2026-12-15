@@ -1615,6 +1615,174 @@ def test_crd_recording_does_not_mark_a_non_final_component_installed():
     assert "lws" not in stored.get("authoritative", {})
 
 
+@pytest.mark.asyncio
+async def test_execute_user_operation_applies_outdated_crds_and_records_verified_metadata():
+    from llm_d_lens.cluster import component_detection
+
+    cluster = _cluster("executor-outdated-crds")
+    state = _store_plan_state(
+        cluster,
+        gateway={"provider": "istio", "namespace": LENS_NAMESPACE, "name": "lens-inference-gateway"},
+    )
+    operation = next(
+        op for op in cluster_router.build_operations(state.plan, cluster_id=cluster.id) if op.id == "gateway.crds"
+    )
+    spec = next(
+        spec
+        for spec in component_detection.component_specs(state.plan, cluster_id=cluster.id)
+        if spec.key == "gateway.crds"
+    )
+    pinned = {name: str(version) for name, version in spec.crd_versions if version is not None}
+    first_pinned = next(str(version) for _, version in spec.crd_versions if version is not None)
+    bundles = {
+        bundle: {
+            "version": "v1.0.0",
+            "requiredVersion": pinned[next(name for name in names if name in pinned)],
+            "status": "older",
+        }
+        for bundle, names in spec.crd_bundles
+    }
+    outdated = {
+        "state": component_detection.COMPONENT_STATE_OUTDATED,
+        "action": "upgrade",
+        "version": "v1.0.0",
+        "namespace": LENS_NAMESPACE,
+        "metadata": {
+            "versionVerified": False,
+            "versionSource": "crd-annotation",
+            "crdVersions": dict.fromkeys(pinned, "v1.0.0"),
+            "requiredCrdVersions": pinned,
+            "bundles": bundles,
+        },
+    }
+    ClusterDao().mutate_component_detections(
+        cluster.id,
+        lambda _stored: {
+            "cache": {
+                "planHash": state.plan_hash,
+                "components": {"gateway.crds": outdated},
+            }
+        },
+    )
+
+    class _Runner:
+        def __init__(self):
+            self.calls: list[tuple[str, ...]] = []
+
+        async def run(self, argv, *, input=None, timeout=None, **_kwargs):  # noqa: A002
+            command = tuple(str(item) for item in argv)
+            self.calls.append(command)
+            return CommandResult(command, 0, "", "")
+
+    runner = _Runner()
+    await execution.execute_user_operation(cluster.id, operation, runner=runner, detections={"gateway.crds": outdated})
+
+    apply_call = next(call for call in runner.calls if call[:2] == ("kubectl", "apply"))
+    assert list(apply_call) == list(operation.apply.argv)
+    wait_calls = [call for call in runner.calls if call[:2] == ("kubectl", "wait")]
+    assert [call[3] for call in wait_calls] == [wait.target for wait in operation.apply.wait]
+    stored = ClusterDao().get_component_detections(cluster.id) or {}
+    assert "cache" not in stored
+    authoritative = stored["authoritative"]["gateway.crds"]
+    assert authoritative["state"] == "installed"
+    assert authoritative["version"] == first_pinned
+    metadata = authoritative["metadata"]
+    assert metadata["versionVerified"] is True
+    assert metadata["versionSource"] == "lens-apply"
+    assert metadata["crdVersions"] == pinned
+    assert metadata["requiredCrdVersions"] == pinned
+    assert metadata["bundles"]
+    assert all(bundle["status"] == "match" for bundle in metadata["bundles"].values())
+    assert all(bundle["version"] == bundle["requiredVersion"] for bundle in metadata["bundles"].values())
+
+
+@pytest.mark.asyncio
+async def test_execute_user_operation_skips_unverified_existing_crds_and_rejects_version_mismatch():
+    from llm_d_lens.cluster import component_detection
+
+    cluster = _cluster("executor-crds-states")
+    state = _store_plan_state(
+        cluster,
+        gateway={"provider": "istio", "namespace": LENS_NAMESPACE, "name": "lens-inference-gateway"},
+    )
+    operation = next(
+        op for op in cluster_router.build_operations(state.plan, cluster_id=cluster.id) if op.id == "gateway.crds"
+    )
+
+    class _Runner:
+        def __init__(self):
+            self.calls: list[tuple[str, ...]] = []
+
+        async def run(self, argv, *, input=None, timeout=None, **_kwargs):  # noqa: A002
+            command = tuple(str(item) for item in argv)
+            self.calls.append(command)
+            return CommandResult(command, 0, "", "")
+
+    skipped = {
+        "state": component_detection.COMPONENT_STATE_SKIPPED,
+        "action": "skip",
+        "metadata": {"versionVerified": False, "versionSource": "api-discovery"},
+    }
+    runner = _Runner()
+    await execution.execute_user_operation(cluster.id, operation, runner=runner, detections={"gateway.crds": skipped})
+    assert runner.calls == []
+
+    mismatch = {
+        "state": component_detection.COMPONENT_STATE_VERSION_MISMATCH,
+        "action": "error",
+        "detail": "The CRD declares bundle version newer than Lens requires",
+    }
+    with pytest.raises(execution.OperationExecutionError) as error:
+        await execution.execute_user_operation(
+            cluster.id, operation, runner=_Runner(), detections={"gateway.crds": mismatch}
+        )
+    assert error.value.code == "component_detection_failed"
+    assert "newer than Lens requires" in error.value.message
+
+
+def test_record_component_installed_derives_crd_metadata_from_the_plan():
+    from types import SimpleNamespace
+
+    from llm_d_lens.cluster import component_detection
+
+    cluster = _cluster("executor-crd-record-derived")
+    state = _store_plan_state(
+        cluster,
+        gateway={"provider": "istio", "namespace": LENS_NAMESPACE, "name": "lens-inference-gateway"},
+    )
+    operation = SimpleNamespace(id="gateway.crds", component_key="gateway.crds", namespace=None)
+    spec = next(
+        spec
+        for spec in component_detection.component_specs(state.plan, cluster_id=cluster.id)
+        if spec.key == "gateway.crds"
+    )
+    pinned = {name: str(version) for name, version in spec.crd_versions if version is not None}
+    first_pinned = next(str(version) for _, version in spec.crd_versions if version is not None)
+
+    execution._record_component_installed(cluster.id, operation, {})
+
+    stored = ClusterDao().get_component_detections(cluster.id) or {}
+    entry = stored["authoritative"]["gateway.crds"]
+    assert entry["version"] == first_pinned
+    assert entry["metadata"]["versionVerified"] is True
+    assert entry["metadata"]["versionSource"] == "lens-apply"
+    assert entry["metadata"]["crdVersions"] == pinned
+    assert entry["metadata"]["requiredCrdVersions"] == pinned
+    assert all(bundle["status"] == "match" for bundle in entry["metadata"]["bundles"].values())
+
+
+def test_record_component_installed_does_not_verify_crds_without_required_versions():
+    from types import SimpleNamespace
+
+    cluster = _cluster("executor-crd-record-missing")
+    operation = SimpleNamespace(id="gateway.crds", component_key="gateway.crds", namespace=None)
+    execution._record_component_installed(cluster.id, operation, {"state": "outdated"})
+    stored = ClusterDao().get_component_detections(cluster.id) or {}
+    entry = stored["authoritative"]["gateway.crds"]
+    assert "metadata" not in entry
+    assert entry["version"] is None
+
+
 def test_executor_does_not_record_crds_when_the_before_snapshot_fails():
     import asyncio
     from dataclasses import replace

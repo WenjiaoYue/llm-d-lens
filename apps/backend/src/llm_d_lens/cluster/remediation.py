@@ -2189,6 +2189,7 @@ def render_admin_operations_script(
         "",
     ]
     from .component_detection import (  # noqa: PLC0415
+        _encode_crd_version_map,
         component_specs,
         operation_component_key,
         operation_installs_crds,
@@ -2198,6 +2199,17 @@ def render_admin_operations_script(
     detection_specs = component_specs(plan, cluster_id=cluster_id)
     detection_keys = {spec.key for spec in detection_specs}
     detection_required = {spec.key: spec.required_version or "" for spec in detection_specs}
+    detection_install_metadata: dict[str, str] = {}
+    for spec in detection_specs:
+        if spec.kind != "crds":
+            continue
+        pinned = {name: str(version) for name, version in spec.crd_versions if version is not None}
+        if not pinned:
+            continue
+        encoded = _encode_crd_version_map(pinned)
+        detection_install_metadata[spec.key] = (
+            f"crdVersions={encoded};requiredCrdVersions={encoded};versionVerified=true;versionSource=lens-apply;"
+        )
     lines.extend(render_admin_detection_lines(detection_specs, cluster_id=cluster_id))
     uses_helm = False
     uses_istioctl = any(
@@ -2484,6 +2496,10 @@ def render_admin_operations_script(
             quoted_required = (
                 _quote(required_version_value, "component required version") if required_version_value else "''"
             )
+            install_metadata_value = detection_install_metadata.get(detection_key, "")
+            metadata_arg = (
+                f" {_quote(install_metadata_value, 'component install metadata')}" if install_metadata_value else ""
+            )
             var = _bash_component_var(detection_key)
             state_expr = "${" + var + "}"
             detail_expr = "${" + var + "_DETAIL:-}"
@@ -2501,7 +2517,7 @@ def render_admin_operations_script(
                 component_decided.add(detection_key)
             body_lines[block_start:block_start] = wrapper
             if is_last:
-                body_lines.append(f'lens_component_installed {quoted_key} {quoted_required} "{ns_expr}"')
+                body_lines.append(f'lens_component_installed {quoted_key} {quoted_required} "{ns_expr}"{metadata_arg}')
             body_lines.append("fi")
             if (
                 is_last

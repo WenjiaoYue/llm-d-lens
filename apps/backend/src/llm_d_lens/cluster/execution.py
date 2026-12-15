@@ -1509,20 +1509,116 @@ def _record_namespace_ownership(cluster_id: str, namespace: str, *, created_by_l
         logger.warning("Could not record namespace ownership for %s", namespace, exc_info=True)
 
 
+def _component_spec_for_operation(cluster_id: str, operation: Any) -> Any | None:
+    """The detection spec for an operation, when the stored plan can supply it."""
+    from llm_d_lens.cluster import component_detection, guard  # noqa: PLC0415
+
+    key = getattr(operation, "component_key", None) or component_detection.operation_component_key(operation)
+    if not key:
+        return None
+    try:
+        state = guard.load_plan(cluster_id)
+    except Exception:  # noqa: BLE001 - metadata derivation is best effort
+        return None
+    plan = getattr(state, "plan", None)
+    if plan is None:
+        return None
+    try:
+        specs = component_detection.component_specs(plan, cluster_id=cluster_id)
+    except Exception:  # noqa: BLE001 - a plan without detection must not fail an install
+        return None
+    return next((spec for spec in specs if spec.key == str(key)), None)
+
+
+def _crd_install_metadata(
+    cluster_id: str, operation: Any, detected: Mapping[str, Any]
+) -> tuple[dict[str, Any], str | None] | None:
+    """Authoritative CRD metadata after Lens applied the pinned manifests."""
+    from llm_d_lens.cluster import component_detection  # noqa: PLC0415
+
+    raw_metadata = detected.get("metadata") if isinstance(detected.get("metadata"), Mapping) else {}
+    raw_required = raw_metadata.get("requiredCrdVersions")
+    if raw_required is None:
+        raw_required = detected.get("requiredCrdVersions")
+    required = component_detection._decode_crd_version_map(raw_required)
+    raw_bundles = raw_metadata.get("bundles") if isinstance(raw_metadata.get("bundles"), Mapping) else {}
+    bundles: dict[str, dict[str, Any]] = {}
+    for bundle, info in raw_bundles.items():
+        bundle_info = dict(info) if isinstance(info, Mapping) else {}
+        required_version = str(bundle_info.get("requiredVersion") or "").strip()
+        if required_version:
+            bundle_info["version"] = required_version
+            bundle_info["requiredVersion"] = required_version
+        bundle_info["status"] = "match"
+        bundles[str(bundle)] = bundle_info
+
+    captured_crd_metadata = bool(required) or "requiredCrdVersions" in raw_metadata or "requiredCrdVersions" in detected
+    crd_operation = str(getattr(operation, "id", "") or "") in {"gateway.crds", "stack.crds", "lws.crds"} or bool(
+        component_detection.operation_installs_crds(operation)
+    )
+    spec = None
+    needs_spec = not required or not bundles or any(not info.get("requiredVersion") for info in bundles.values())
+    if needs_spec and (crd_operation or captured_crd_metadata):
+        spec = _component_spec_for_operation(cluster_id, operation)
+    if spec is not None:
+        if not required:
+            required = {str(name): str(pinned) for name, pinned in spec.crd_versions if pinned is not None}
+        if not bundles and spec.crd_bundles:
+            for bundle, names in spec.crd_bundles:
+                required_version = next((required[name] for name in names if name in required), None)
+                bundles[bundle] = {
+                    "version": required_version,
+                    "requiredVersion": required_version,
+                    "status": "match",
+                }
+        elif spec.crd_bundles:
+            bundle_names = dict(spec.crd_bundles)
+            for bundle, info in bundles.items():
+                if info.get("requiredVersion"):
+                    continue
+                required_version = next(
+                    (required[name] for name in bundle_names.get(bundle, ()) if name in required), None
+                )
+                if required_version:
+                    info["version"] = required_version
+                    info["requiredVersion"] = required_version
+    if not required:
+        return None
+    version = next(iter(required.values()))
+    if spec is not None:
+        version = next((required[name] for name, _ in spec.crd_versions if name in required), version)
+    metadata = {
+        "source": "lens",
+        "versionVerified": True,
+        "versionSource": "lens-apply",
+        "crdVersions": dict(required),
+        "requiredCrdVersions": dict(required),
+        "bundles": bundles,
+    }
+    return metadata, version
+
+
 def _record_component_installed(cluster_id: str, operation: Any, detected: Mapping[str, Any]) -> None:
     """Persist the installed component location separately from the short-lived cache."""
     key = getattr(operation, "component_key", None)
     if not key:
         return
+    crd_install = _crd_install_metadata(cluster_id, operation, detected)
+    crd_metadata = crd_install[0] if crd_install is not None else None
+    crd_version = crd_install[1] if crd_install is not None else None
     try:
         entry = {
             "namespace": getattr(operation, "namespace", None) or detected.get("namespace"),
-            "version": detected.get("requiredVersion") or detected.get("version"),
+            "version": crd_version
+            if crd_metadata is not None
+            else (detected.get("requiredVersion") or detected.get("version")),
             "requiredVersion": detected.get("requiredVersion"),
             "state": "installed",
             "source": "lens",
             "updatedAt": datetime.now(UTC).isoformat(),
         }
+        if crd_metadata is not None:
+            entry["metadata"] = crd_metadata
 
         def _record(stored: dict[str, Any]) -> dict[str, Any]:
             authoritative = stored.get("authoritative")
@@ -1534,6 +1630,10 @@ def _record_component_installed(cluster_id: str, operation: Any, detected: Mappi
             authoritative[key] = merged
             updated = dict(stored)
             updated["authoritative"] = authoritative
+            if crd_metadata is not None:
+                # A cached ``outdated`` result must not mask the completed
+                # upgrade for the rest of the detection TTL.
+                updated.pop("cache", None)
             return updated
 
         ClusterDao().mutate_component_detections(cluster_id, _record)

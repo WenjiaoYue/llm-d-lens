@@ -222,7 +222,11 @@ component reports whether it came from live detection, an administrator
 verification, an earlier admin handoff, or is unknown. Later reused steps appear
 as compact **Reused from** `<namespace>` cards with **Change**, and Stack rows read
 **Reused (verified by administrator on …)** or **Reused (earlier admin handoff
-on …)**. A retained storage volume is offered as an adopted volume; Lens asks for
+on …)**. Version-aware cluster prerequisite CRD bundles (Gateway API, Gateway API
+Inference Extension, and llm-d Router) are reused only when the installed bundle
+version matches the pinned release; an older bundle shows **Will upgrade**, and
+unverifiable presence shows a neutral **Version unverified** state and never
+**Reused**. A retained storage volume is offered as an adopted volume; Lens asks for
 hostPath/NFS only when the retained PersistentVolume's source cannot be read, and
 records whether you supplied it.
 
@@ -260,7 +264,10 @@ the namespace with a `lens_namespace_preexisting` notice.
 
 When your identity cannot list cluster-scoped CRDs, Lens falls back to API
 discovery: a served resource is ready, a definitive not-served answer is missing,
-and anything else is unknown. The llm-d router also needs discovery to serve
+and anything else is unknown. Discovery proves presence only, so a cluster
+prerequisite CRD bundle's pinned version stays unverifiable and is shown as a
+neutral **Version unverified** state that does not block and does not auto-apply
+CRDs. The llm-d router also needs discovery to serve
 `InferenceModelRewrite`; model-service rewrite availability uses discovery first,
 then the administrator record. A denied LeaderWorkerSet controller read uses a
 healthy administrator record and otherwise reports unknown, never missing.
@@ -324,9 +331,12 @@ Also inside the **llm-d stack** step, **Monitoring** is mandatory:
   and an optional Monitoring host/IP. Lens discovers and persists the endpoints
   after the administrator setup.
 - **Component detection** runs before install: a healthy component at the
-  required version is skipped and recorded with its namespace and version; a
-  different version or an unhealthy component blocks registration with an
-  actionable error; a component Lens cannot inspect is detected again by the
+  required version is skipped and recorded with its namespace and version; an
+  older cluster prerequisite CRD bundle shows **Will upgrade** and Lens applies
+  the pinned manifests during Execute, while a newer bundle, a different
+  non-bundle version or an unhealthy component blocks registration with an
+  actionable error; unverifiable CRD bundle presence is a neutral **Version
+  unverified** state; a component Lens cannot inspect is detected again by the
   administrator script.
 
 Choose **Preflight** to open the **Execute** step
@@ -638,9 +648,25 @@ RBAC, and marker.
 
 Before creating the cluster, Lens searches for each component by its signature
 across namespaces. A healthy component at the required version is skipped and
-recorded with its namespace and version. A different version or an unhealthy
-component blocks the registration with a message naming the current and required
-versions; Lens never upgrades an existing component.
+recorded with its namespace and version. Cluster prerequisite CRD bundles
+(Gateway API, Gateway API Inference Extension, and llm-d Router) also report
+version metadata and are not blindly reused: a matching installed version is
+reusable (`skipped-existing`, `versionVerified: true`); an installed bundle older
+than the pinned version is `outdated` with `action: "upgrade"` and shows
+information **Will upgrade** in the cluster prerequisites row and the existing
+component detection panel, and Lens applies the pinned manifests during Execute
+(non-downgrade); an installed bundle newer than the pinned version is a blocking
+`version-mismatch` error, and Lens never downgrades. Unverifiable presence — when
+the kubeconfig cannot list CRDs and API discovery only proves presence, a readable
+CRD lacks its bundle-version annotation, or an old/versionless administrator or
+authoritative record predates current pin verification — remains
+`skipped-existing`/`action: "skip"` with `versionVerified: false` and bundle
+status `unverified`. It is presented as a normal neutral **Version unverified**
+state (not a warning color), does not block, does not auto-apply CRDs, and never
+shows **Reused**; an old record needs one re-verification to become verified.
+Outside those non-downgrade CRD bundle upgrades, a different version or an
+unhealthy component blocks the registration with a message naming the current and
+required versions; Lens never upgrades an existing component.
 
 An `edit` kubeconfig only needs namespace-scoped read access in its Lens
 namespace, not cluster-wide list access and never Secret access. Namespace, IPP,
@@ -653,10 +679,18 @@ be both `Accepted` and `Programmed`; a wrong class or an unready Gateway is
 reapplied rather than adopted.
 
 A previous administrator verification can be reused. Lens reads the
-`lens-admin-verification` record in the Lens namespace when live detection cannot
-see a component, and accepts an entry only when its component, namespace, and
-required/detected version still match the current plan. The Review marks it
-**Reused admin verification**. Lens writes that record itself when a fully
+`lens-admin-verification` ConfigMap in the Lens namespace when live detection
+cannot see a component, and accepts an entry only when its component, namespace,
+and required/detected version still match the current plan. CRD bundle entries
+also carry `component.<key>.crdVersions`, `component.<key>.requiredCrdVersions`,
+`component.<key>.versionVerified`, and `component.<key>.versionSource`; a record
+without `requiredCrdVersions` no longer proves current-pin CRD bundles and yields
+unverified presence until re-verified. The administrator script reads Gateway API
+`gateway.networking.k8s.io/bundle-version`, Gateway API Inference Extension
+`inference.networking.k8s.io/bundle-version`, and llm-d Router
+`llm-d.ai/bundle-version`; an older bundle is upgraded by the operation (not
+treated as an error), and a newer bundle fails closed. The Review marks a verified
+entry **Reused admin verification**. Lens writes that record itself when a fully
 privileged identity verifies every component, and the administrator script merges
 its results into the same record rather than replacing it. The record can stand
 in only for namespace-stable or cluster-wide installs; per-cluster operations

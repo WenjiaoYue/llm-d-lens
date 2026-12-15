@@ -205,7 +205,10 @@ kubectl create rolebinding lens-monitoring-operator \
 绝不含值）、保留存储以及 authz/预拉取选择。每个组件会说明来自实时检测、管理员验证、
 较早的管理员交接，还是未知。后续复用的步骤显示为紧凑的 **Reused from** `<namespace>`
 卡片并提供 **Change**，Stack 行显示 **Reused (verified by administrator on …)** 或
-**Reused (earlier admin handoff on …)**。保留的存储卷会作为 adopted volume 提供；只有
+**Reused (earlier admin handoff on …)**。版本感知的集群前置 CRD bundle（Gateway API、
+Gateway API Inference Extension 和 llm-d Router）只有在已安装 bundle 版本与固定版本匹配
+时才复用；较旧的 bundle 显示 **Will upgrade**，无法验证的 presence 显示中性
+**Version unverified** 状态且绝不显示 **Reused**。保留的存储卷会作为 adopted volume 提供；只有
 保留 PV 的源无法读取时 Lens 才询问 hostPath/NFS，并记录是否由你提供。
 
 管理员准备的普通 llm-d 命名空间默认复用，不会再次要求安装。Lens 接受 controller 匹配计划
@@ -230,9 +233,11 @@ unknown 需要同一集群或同一 Gateway UID 的管理员证据，否则重�
 拥有的资源，并保留命名空间且给出 `lens_namespace_preexisting` 提示。
 
 身份无法列出集群级 CRD 时，Lens 回退到 API discovery：资源被服务为 ready，明确未服务为
-missing，其他情况为 unknown。llm-d router 还要求 discovery 服务 `InferenceModelRewrite`；
-model-service rewrite 可用性先使用 discovery，再使用管理员记录。被拒绝的 LeaderWorkerSet
-controller 读取使用健康的管理员记录，否则报告 unknown，绝不报告 missing。
+missing，其他情况为 unknown。discovery 只能证明存在性，因此集群前置 CRD bundle 的固定版本
+仍无法验证，会显示为中性的 **Version unverified** 状态，不阻塞也不会自动应用 CRD。llm-d
+router 还要求 discovery 服务 `InferenceModelRewrite`；model-service rewrite 可用性先使用
+discovery，再使用管理员记录。被拒绝的 LeaderWorkerSet controller 读取使用健康的管理员记录，
+否则报告 unknown，绝不报告 missing。
 
 在 **llm-d stack** 步骤中，你可以按需使用自定义 OCI 容器镜像引用（需包含 `:tag` 或 `@sha256:` 摘要）覆盖 **vLLM image**（`vllmImage`）。留空时，默认镜像来自所选硬件配置文件（`runtime_image`）。镜像预拉取（包括直接管理员执行与编排平台管理员脚本）以及模型部署都会使用该集群镜像，其中单次部署的显式覆盖优先级最高，其次是集群 `vllmImage`，最后是硬件配置文件默认值。
 
@@ -261,8 +266,10 @@ controller 读取使用健康的管理员记录，否则报告 unknown，绝不�
 - 可配置可选的 Prometheus 与 Grafana NodePort（`30000`–`32767`）以及可选的
   Monitoring 主机/IP。管理员设置完成后 Lens 会自动发现并持久化端点。
 - 安装前会执行**组件检测**：版本符合要求且健康的组件会跳过并记录其命名空间与版本；
-  版本不一致或组件不健康会阻止注册并显示可操作的错误；Lens 无法检查的组件会交给
-  管理员脚本重新检测。
+  较旧的集群前置 CRD bundle 显示 **Will upgrade**，Lens 会在 Execute 阶段应用固定清单，
+  而较新的 bundle、非 bundle 版本不一致或不健康的组件会阻止注册并显示可操作的错误；
+  无法验证的 CRD bundle presence 显示为中性的 **Version unverified** 状态；Lens 无法检查
+  的组件会交给管理员脚本重新检测。
 - 如果 kubeconfig 无法操作复用的监控栈，Preflight 会增加 **Grant monitoring
   permissions**（`monitoring.rbac`）步骤。其按集群命名的
   `lens-monitoring-operator-<sha256(lens namespace)[:8]>` Role 只授予 `pods` get/list、
@@ -517,8 +524,19 @@ Lens RBAC/标记/Lease，以及就绪存储卷的 Bound satellite PVC）不计�
 ## 安装前的组件检测
 
 创建集群前，Lens 会按组件特征跨命名空间查找。版本符合要求且健康的组件会跳过，
-并记录其命名空间与版本。版本不一致或组件不健康会阻止注册，并在消息中列出现有版本
-与要求版本；Lens 永远不会升级已有组件。
+并记录其命名空间与版本。集群前置 CRD bundle（Gateway API、Gateway API Inference
+Extension 和 llm-d Router）也会报告版本元数据，不再盲目复用：已安装版本匹配时可复用
+（`skipped-existing`，`versionVerified: true`）；已安装 bundle 比固定版本旧时为
+`outdated` 且 `action: "upgrade"`，在集群前置条件行和现有组件检测面板中显示信息级
+**Will upgrade**，Lens 会在 Execute 阶段应用固定清单（非降级）；已安装 bundle 比固定
+版本新时为阻塞性的 `version-mismatch` 错误，Lens 绝不降级。无法验证的 presence——当
+kubeconfig 无法列出 CRD 且 API discovery 仅能证明存在、可读 CRD 缺少 bundle-version
+注解，或较旧/无版本的管理员记录或权威记录早于当前固定版本验证——仍为
+`skipped-existing`/`action: "skip"`，带 `versionVerified: false`，bundle 状态为
+`unverified`。它呈现为普通中性 **Version unverified** 状态（不是警告色），不阻塞、
+不自动应用 CRD，也绝不显示 **Reused**；旧记录需要一次重新验证才会变为已验证。
+除上述非降级 CRD bundle 升级外，版本不一致或组件不健康会阻止注册，并在消息中列出现有
+版本与要求版本；Lens 从不升级其他已有组件。
 
 `edit` kubeconfig 只需要在自身 Lens 命名空间中的命名空间级读取权限，不需要集群级
 list，也不读取 Secret。因此命名空间、IPP、Prometheus/Grafana、共享 Gateway 和
@@ -528,8 +546,15 @@ inotify DaemonSet 可以在没有管理员的情况下检测并复用。身份�
 类别错误或未就绪的 Gateway 会重新应用，而不是直接采用。
 
 可以复用之前的管理员验证。实时检测看不到某个组件时，Lens 会读取 Lens 命名空间中的
-`lens-admin-verification` 记录，只有当组件、命名空间以及要求/检测版本仍与当前计划匹配
-时才接受该条目；Review 会标记为 **Reused admin verification**。拥有完整可见权限的身份
+`lens-admin-verification` ConfigMap，只有当组件、命名空间以及要求/检测版本仍与当前计划
+匹配时才接受该条目。CRD bundle 条目还会携带 `component.<key>.crdVersions`、
+`component.<key>.requiredCrdVersions`、`component.<key>.versionVerified` 和
+`component.<key>.versionSource`；没有 `requiredCrdVersions` 的记录不再能证明当前固定
+版本的 CRD bundle，在重新验证前只产生未被验证的 presence。管理员脚本会读取 Gateway API
+`gateway.networking.k8s.io/bundle-version`、Gateway API Inference Extension
+`inference.networking.k8s.io/bundle-version` 和 llm-d Router `llm-d.ai/bundle-version`；
+较旧的 bundle 会由该 operation 升级（不视为错误），较新的 bundle 则 fail closed。
+Review 会把已验证条目标记为 **Reused admin verification**。拥有完整可见权限的身份
 验证所有组件后，Lens 会自行写入该记录，管理员脚本会把结果合并进同一记录而不是替换。
 该记录只能替代命名空间稳定或集群级安装；Gateway manifest/暴露、存储 PV/PVC、
 Secret、Job、镜像预拉取、池和监控验证/dashboard 等按集群 operation 仍需各自处理。

@@ -125,14 +125,14 @@ import TabItem from '@theme/TabItem';
 
     ```json
     {
-      "llm_d": "v1.0.0",
+      "llm_d": "v1.1.0",
       "min_k8s_version": "v1.32.0",
-      "llm_d_router": "v1.0.0",
+      "llm_d_router": "v1.1.0",
       "llm_d_lensmark": "v1.0.0",
       "llm_d_inference_payload_processor": "v1.0.0",
-      "k8s_gateway_api": "v1.6.2",
+      "k8s_gateway_api": "v1.7.0",
       "k8s_gateway_api_inference_extension": "v1.6.2",
-      "k8s_lws": "v1.0.0",
+      "k8s_lws": "1.1.0",
       "gateway_providers": {
         "istio": "1.29.10",
         "envoy_gateway": "v1.8.1",
@@ -648,6 +648,25 @@ plan 是 Lens 状态；保存它不会变更目标集群。
     （`true`/`false` 已证明，`null` 无法判断时客户端保留当前选择）。证据优先级为实时检测 →
     `lens-admin-verification` → 最新的已完成旧 handoff marker；旧 marker 只读回退，
     绝不能证明命名空间创建。
+
+    CRD 前置组件（Gateway API、Gateway API Inference Extension 和 llm-d Router bundle）
+    还会返回 `metadata`：`versionVerified`（`boolean`）、`versionSource`
+    （`crd-annotation` | `api-discovery` | `admin-record` | `legacy-marker` |
+    `lens-apply`）、`crdVersions`（CRD 名称 → 已安装版本）、`requiredCrdVersions`
+    （CRD 名称 → 固定版本），以及 `bundles`，以 `gateway_api`、
+    `gateway_api_inference_extension` 和 `llm_d_router` 为键，每项为
+    `{version, requiredVersion, status}`，`status` 为 `match`、`older`、`newer`、
+    `mismatch`、`unverified` 或 `missing`。已安装版本匹配时可复用
+    （`state: "skipped-existing"`、`versionVerified: true`、bundle 状态 `match`）。
+    已安装 bundle 比固定版本旧时产生 `state: "outdated"`、`action: "upgrade"`，并在
+    集群前置条件行和现有组件检测面板中显示 **Will upgrade**；Lens 会在 Execute 阶段
+    应用固定清单（非降级）。已安装 bundle 比固定版本新时为阻塞性的
+    `state: "version-mismatch"` 错误；Lens 绝不降级。无法验证的 presence——kubeconfig
+    无法列出 CRD 且 API discovery 仅能证明存在、可读 CRD 缺少 bundle-version 注解，
+    或较旧/无版本的管理员记录或权威记录早于当前固定版本验证——仍为
+    `state: "skipped-existing"`、`action: "skip"`、`versionVerified: false`，bundle
+    状态 `unverified`。它显示为普通中性 **Version unverified** 状态（不是警告色），
+    不阻塞、不自动应用 CRD，也绝不显示 **Reused**。
   </TabItem>
   <TabItem value="python-api" label="Python API">
     该路由组合 `component_detection.detect_components_with_admin_record_and_record`
@@ -662,10 +681,19 @@ plan 是 Lens 状态；保存它不会变更目标集群。
 检测顺序为实时状态 → Lens 命名空间中的 `lens-admin-verification` ConfigMap → `unknown`。
 管理员记录条目只有在组件 key 和版本与当前计划匹配时才会使用，版本比较与实时检测相同；
 命名空间相等性只对 Lens 在计划/Lens 命名空间中拥有的组件强制，集群级或外部安装组件以记录中
-实际命名空间为准。无版本的 CRD/NodeFeatureRule 记录仅凭状态即可接受；其他无版本组件要求
-记录的 `requiredVersion` 匹配。来自该记录的组件带有 `metadata.source: "admin-record"`，
-UI 标记为 **Reused admin verification**。拥有完整可见权限的身份验证所有组件后，Lens 会写入
-该记录，管理员脚本会把结果合并进现有记录而不是替换它。内嵌集群 ID 的条目
+实际命名空间为准。管理员验证 ConfigMap 条目包含 `component.<key>.crdVersions`、
+`component.<key>.requiredCrdVersions`、`component.<key>.versionVerified` 和
+`component.<key>.versionSource`。没有 `requiredCrdVersions` 的 CRD 条目不再能证明当前固定
+版本的 CRD bundle；在管理员脚本重新验证前，它只产生未被验证的 presence
+（`versionVerified: false`、bundle 状态 `unverified`）。管理员脚本会读取 Gateway API
+`gateway.networking.k8s.io/bundle-version`、Gateway API Inference Extension
+`inference.networking.k8s.io/bundle-version` 和 llm-d Router `llm-d.ai/bundle-version`；
+较旧的 bundle 会由该 operation 升级（不视为错误），较新的 bundle 则 fail closed。
+无版本的 NodeFeatureRule 记录仍仅凭状态即可接受；其他无版本组件要求记录的
+`requiredVersion` 匹配。来自已验证记录的组件带有 `metadata.source: "admin-record"`，
+UI 标记为 **Reused admin verification**；未被验证的 CRD presence 显示为中性的
+**Version unverified**，绝不显示 **Reused**。拥有完整可见权限的身份验证所有组件后，
+Lens 会写入该记录，管理员脚本会把结果合并进现有记录而不是替换它。内嵌集群 ID 的条目
 （`gateway.authz`）携带 `clusterId`，只对同一集群记录接受；集群级条目可跨记录使用。
 
 记录只能满足命名空间稳定或集群级 operation（命名空间/CRD/LWS/controller/监控栈/provider/
@@ -702,8 +730,21 @@ adopted 的 model-cache `local-disk`/`nfs` 卷会加入 `storage.satellites` ope
     }
     ```
 
-    版本不一致或不健康的组件出现在 `errors` 中；Lens 无法检查的组件出现在
-    `adminRequired` 中，由管理员脚本重新检测。
+    组件响应中的 CRD 前置组件包含 `metadata`：`versionVerified`（`boolean`）、
+    `versionSource`（`crd-annotation` | `api-discovery` | `admin-record` |
+    `legacy-marker` | `lens-apply`）、`crdVersions`（CRD 名称 → 已安装版本）、
+    `requiredCrdVersions`（CRD 名称 → 固定版本），以及 `bundles`，以 `gateway_api`、
+    `gateway_api_inference_extension` 和 `llm_d_router` 为键，每项为
+    `{version, requiredVersion, status}`，`status` 为 `match`、`older`、`newer`、
+    `mismatch`、`unverified` 或 `missing`。已安装 bundle 比固定版本旧时为
+    `state: "outdated"`、`action: "upgrade"`（显示为 **Will upgrade**；Lens 会在
+    Execute 阶段应用固定清单），`detection_summary` 会在 install 列表中包含
+    `action: "upgrade"`（沿用现有 schema）。无法验证的 presence 仍为
+    `state: "skipped-existing"`、`action: "skip"`、`versionVerified: false`、bundle
+    状态 `unverified`，UI 显示为中性的 **Version unverified**（不是警告），绝不显示
+    **Reused**；它不阻塞，也不自动应用 CRD。较新的 bundle 为阻塞性的
+    `version-mismatch` 错误；Lens 绝不降级。版本不一致或不健康的组件出现在 `errors`
+    中；Lens 无法检查的组件出现在 `adminRequired` 中，由管理员脚本重新检测。
   </TabItem>
   <TabItem value="python-api" label="Python API">
     ```python
@@ -1049,7 +1090,7 @@ adopted 的 model-cache `local-disk`/`nfs` 卷会加入 `storage.satellites` ope
       "ready": true,
       "crd": "ready",
       "controller": "ready",
-      "version": "v1.0.0",
+      "version": "1.1.0",
       "namespace": "lens-system-1234abcd",
       "message": ""
     }

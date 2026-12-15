@@ -1,4 +1,5 @@
 from copy import deepcopy
+from pathlib import Path
 
 import pytest
 import yaml
@@ -496,6 +497,99 @@ async def test_remote_bundle_falls_back_to_flat_router_path(monkeypatch):
     assert any("/router/optimized-baseline.values.yaml" in url for url in fetched)
 
 
+def _local_precise_tree(tmp_path) -> Path:
+    base = tmp_path / "guides/precise-prefix-cache-routing/modelserver/gpu/vllm/base"
+    base.mkdir(parents=True)
+    (base / "kustomization.yaml").write_text("resources: []\n", encoding="utf-8")
+    return base
+
+
+@pytest.mark.asyncio
+async def test_local_precise_snapshot_includes_tokenizer_source(monkeypatch, tmp_path):
+    base = _local_precise_tree(tmp_path)
+    tokenizer = tmp_path / "guides/precise-prefix-cache-routing/modelserver/gpu/vllm/tokenizer"
+    tokenizer.mkdir()
+    (tokenizer / "kustomization.yaml").write_text("resources:\n  - deployment.yaml\n", encoding="utf-8")
+    (tokenizer / "deployment.yaml").write_text("kind: Deployment\n", encoding="utf-8")
+    calibration = tmp_path / "guides/recipes/router/calibration"
+    calibration.mkdir(parents=True)
+    (calibration / "calibrate.sh").write_text("#!/bin/bash\n", encoding="utf-8")
+    (calibration / "calibration-peak-throughput.yaml").write_text("kind: Job\n", encoding="utf-8")
+    monkeypatch.setenv("PRISM_GUIDE_LOCAL_ROOTS", str(tmp_path))
+
+    async def fake_command_output(argv, timeout=4):
+        return str(tmp_path) if argv[:1] == ["git"] else "kind: Deployment\n"
+
+    monkeypatch.setattr(sources, "command_output", fake_command_output)
+
+    manifest = await sources.load_selected_manifests(
+        None,
+        {
+            "guide": "precise-prefix-cache-routing",
+            "accelerator": "gpu",
+            "modelServer": "vllm",
+            "source": {"mode": "local", "path": str(base)},
+        },
+    )
+
+    root = Path(manifest["localRoot"])
+    assert (root / "guides/precise-prefix-cache-routing/modelserver/gpu/vllm/tokenizer/kustomization.yaml").is_file()
+    assert (root / "guides/precise-prefix-cache-routing/modelserver/gpu/vllm/tokenizer/deployment.yaml").is_file()
+    assert (root / "guides/recipes/router/calibration/calibrate.sh").is_file()
+    assert (root / "guides/recipes/router/calibration/calibration-peak-throughput.yaml").is_file()
+
+
+@pytest.mark.asyncio
+async def test_local_precise_source_requires_tokenizer_source(monkeypatch, tmp_path):
+    base = _local_precise_tree(tmp_path)
+    monkeypatch.setenv("PRISM_GUIDE_LOCAL_ROOTS", str(tmp_path))
+
+    async def fake_command_output(argv, timeout=4):
+        return str(tmp_path) if argv[:1] == ["git"] else "kind: Deployment\n"
+
+    monkeypatch.setattr(sources, "command_output", fake_command_output)
+
+    with pytest.raises(sources.GuideError, match="tokenizer or render source is unavailable in the local source"):
+        await sources.load_selected_manifests(
+            None,
+            {
+                "guide": "precise-prefix-cache-routing",
+                "accelerator": "gpu",
+                "modelServer": "vllm",
+                "source": {"mode": "local", "path": str(base)},
+            },
+        )
+
+
+@pytest.mark.asyncio
+async def test_local_precise_source_requires_calibration_assets(monkeypatch, tmp_path):
+    base = _local_precise_tree(tmp_path)
+    tokenizer = tmp_path / "guides/precise-prefix-cache-routing/modelserver/gpu/vllm/tokenizer"
+    tokenizer.mkdir()
+    (tokenizer / "kustomization.yaml").write_text("resources: []\n", encoding="utf-8")
+    monkeypatch.setenv("PRISM_GUIDE_LOCAL_ROOTS", str(tmp_path))
+
+    async def fake_command_output(argv, timeout=4):
+        return str(tmp_path) if argv[:1] == ["git"] else "kind: Deployment\n"
+
+    monkeypatch.setattr(sources, "command_output", fake_command_output)
+
+    with pytest.raises(sources.GuideError) as error:
+        await sources.load_selected_manifests(
+            None,
+            {
+                "guide": "precise-prefix-cache-routing",
+                "accelerator": "gpu",
+                "modelServer": "vllm",
+                "source": {"mode": "local", "path": str(base)},
+            },
+        )
+
+    assert error.value.status == 409
+    assert "calibrate.sh" in str(error.value)
+    assert "calibration-peak-throughput.yaml" in str(error.value)
+
+
 @pytest.mark.parametrize(
     ("operation", "loader", "status", "message"),
     [
@@ -641,6 +735,283 @@ def test_precise_render_url_still_needs_a_render_pool():
         }
     }
     assert guide_bundle._needs_render_service(values) is True
+
+
+def _precise_bundle_sources() -> dict[str, str]:
+    plugins = {
+        "plugins": [
+            {"type": "token-producer", "parameters": {"vllm": {"url": "http://tokenizer:8000"}}},
+            {"type": "precise-prefix-cache-producer", "parameters": {"tokenProcessorConfig": {"blockSizeTokens": 64}}},
+        ]
+    }
+    router_values = {
+        "router": {
+            "epp": {
+                "replicas": 1,
+                "pluginsConfigFile": "plugins.yaml",
+                "pluginsCustomConfig": {"plugins.yaml": yaml.safe_dump(plugins, sort_keys=False)},
+            }
+        }
+    }
+    return {
+        "guides/recipes/router/base.values.yaml": "router: {}\n",
+        "guides/precise-prefix-cache-routing/router/precise-prefix-cache-routing.values.yaml": yaml.safe_dump(
+            router_values, sort_keys=False
+        ),
+        "guides/recipes/router/calibration/calibrate.sh": "#!/bin/bash\n",
+        "guides/recipes/router/calibration/calibration-peak-throughput.yaml": (
+            "kind: Job\nmetadata:\n  name: calibrate\n"
+        ),
+    }
+
+
+def _write_precise_bundle_sources(root) -> None:
+    for relative, content in _precise_bundle_sources().items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+
+def _precise_modelserver_pod(*, shared: bool = False, cache: bool = True, proxy: bool = False) -> dict:
+    model = "Qwen/Qwen3-30B-A3B"
+    environment = []
+    if cache:
+        environment.extend(
+            [
+                {"name": "HF_HUB_OFFLINE", "value": "1"},
+                {"name": "TRANSFORMERS_OFFLINE", "value": "1"},
+            ]
+        )
+        if not shared:
+            environment.append({"name": "HF_HOME", "value": "/model-cache"})
+    environment.append(
+        {
+            "name": "HF_TOKEN",
+            "valueFrom": {"secretKeyRef": {"name": "llm-d-hf-token", "key": "HF_TOKEN", "optional": True}},
+        }
+    )
+    if proxy:
+        environment.extend(
+            [
+                {"name": "HTTP_PROXY", "value": "http://proxy:3128"},
+                {"name": "HTTPS_PROXY", "value": "http://proxy:3128"},
+                {"name": "NO_PROXY", "value": "localhost,.svc"},
+            ]
+        )
+    pod = {
+        "containers": [
+            {
+                "name": "modelserver",
+                "args": ["/model-cache" if shared else model, "--port=8000"],
+                "env": environment,
+            }
+        ]
+    }
+    if cache:
+        pod["containers"][0]["volumeMounts"] = [
+            {"name": "model-cache", "mountPath": "/model-cache", "readOnly": shared}
+        ]
+        pod["volumes"] = [{"name": "model-cache", "persistentVolumeClaim": {"claimName": "model-cache"}}]
+    return pod
+
+
+def _tokenizer_manifest(model: str) -> str:
+    return yaml.safe_dump(
+        {
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {"name": "precise-tokenizer"},
+            "spec": {
+                "template": {
+                    "spec": {
+                        "containers": [
+                            {
+                                "name": "tokenizer",
+                                "image": "tokenizer:test",
+                                "command": ["vllm", "launch", "render"],
+                                "args": [model, "--port=8000"],
+                                "env": [
+                                    {"name": "HF_HOME", "value": "/tmp/hf"},
+                                    {
+                                        "name": "HF_TOKEN",
+                                        "valueFrom": {"secretKeyRef": {"name": "llm-d-hf-token", "key": "HF_TOKEN"}},
+                                    },
+                                ],
+                                "volumeMounts": [{"name": "hf-cache", "mountPath": "/tmp/hf"}],
+                            }
+                        ],
+                        "volumes": [{"name": "hf-cache", "emptyDir": {}}],
+                    }
+                }
+            },
+        },
+        sort_keys=False,
+    )
+
+
+@pytest.mark.asyncio
+async def test_local_bundle_uses_v11_tokenizer_pool_for_precise_routing(monkeypatch, tmp_path):
+    _write_precise_bundle_sources(tmp_path)
+    tokenizer = tmp_path / "guides/precise-prefix-cache-routing/modelserver/gpu/vllm/tokenizer"
+    tokenizer.mkdir(parents=True)
+    (tokenizer / "kustomization.yaml").write_text("resources: []\n", encoding="utf-8")
+    rendered_paths = []
+
+    async def fake_command_output(argv, timeout=4):
+        rendered_paths.append(argv[-1])
+        return _tokenizer_manifest("Qwen/Qwen3-32B")
+
+    monkeypatch.setattr(guide_bundle, "command_output", fake_command_output)
+
+    bundle = await guide_bundle.build_guide_deployment_bundle(
+        "precise-prefix-cache-routing",
+        {"localRoot": str(tmp_path), "source": {"repository": "llm-d/llm-d", "commit": "a" * 40}},
+        "Qwen/Qwen3-30B-A3B",
+        "gpu",
+        block_size=64,
+        modelserver_pod=_precise_modelserver_pod(),
+    )
+
+    assert rendered_paths == [str(tokenizer)]
+    render = next(item for item in bundle["resources"] if item["name"] == "render.yaml")
+    deployment = yaml.safe_load(render["content"])
+    assert deployment["metadata"]["name"] == "precise-tokenizer"
+    pod = deployment["spec"]["template"]["spec"]
+    container = pod["containers"][0]
+    assert container["args"][0] == "Qwen/Qwen3-30B-A3B"
+    assert container["image"] == "tokenizer:test"
+    assert {"name": "model-cache", "persistentVolumeClaim": {"claimName": "model-cache"}} in pod["volumes"]
+    assert {"name": "model-cache", "mountPath": "/model-cache", "readOnly": False} in container["volumeMounts"]
+    environment = {item["name"]: item.get("value") for item in container["env"]}
+    assert environment["HF_HOME"] == "/model-cache"
+    assert environment["HF_HUB_OFFLINE"] == "1"
+
+
+@pytest.mark.asyncio
+async def test_local_bundle_mirrors_huggingface_proxy_and_optional_token(monkeypatch, tmp_path):
+    _write_precise_bundle_sources(tmp_path)
+    tokenizer = tmp_path / "guides/precise-prefix-cache-routing/modelserver/gpu/vllm/tokenizer"
+    tokenizer.mkdir(parents=True)
+    (tokenizer / "kustomization.yaml").write_text("resources: []\n", encoding="utf-8")
+
+    async def fake_command_output(argv, timeout=4):
+        return _tokenizer_manifest("Qwen/Qwen3-32B")
+
+    monkeypatch.setattr(guide_bundle, "command_output", fake_command_output)
+
+    bundle = await guide_bundle.build_guide_deployment_bundle(
+        "precise-prefix-cache-routing",
+        {"localRoot": str(tmp_path), "source": {"repository": "llm-d/llm-d", "commit": "a" * 40}},
+        "Qwen/Qwen3-30B-A3B",
+        "gpu",
+        block_size=64,
+        modelserver_pod=_precise_modelserver_pod(cache=False, proxy=True),
+    )
+
+    render = next(item for item in bundle["resources"] if item["name"] == "render.yaml")
+    deployment = yaml.safe_load(render["content"])
+    pod = deployment["spec"]["template"]["spec"]
+    container = pod["containers"][0]
+    assert container["args"][0] == "Qwen/Qwen3-30B-A3B"
+    assert container["image"] == "tokenizer:test"
+    assert pod["volumes"] == [{"name": "hf-cache", "emptyDir": {}}]
+    assert container["volumeMounts"] == [{"name": "hf-cache", "mountPath": "/tmp/hf"}]
+    environment = {item["name"]: item for item in container["env"]}
+    assert environment["HF_HOME"]["value"] == "/tmp/hf"
+    assert environment["HTTP_PROXY"]["value"] == "http://proxy:3128"
+    assert environment["HTTPS_PROXY"]["value"] == "http://proxy:3128"
+    assert environment["NO_PROXY"]["value"] == "localhost,.svc"
+    assert environment["HF_TOKEN"]["valueFrom"]["secretKeyRef"]["optional"] is True
+
+
+@pytest.mark.asyncio
+async def test_remote_precise_bundle_falls_back_to_render_overlay_and_patches_model(monkeypatch):
+    sources = _precise_bundle_sources()
+
+    async def fake_fetch_source(url, _accept):
+        path = url.split("?", 1)[0]
+        for suffix, content in sources.items():
+            if path.endswith(suffix):
+                return content
+        raise ValueError(url)
+
+    rendered_paths = []
+
+    async def fake_command_output(argv, timeout=4):
+        rendered_paths.append(argv[-1])
+        if "/render?" in argv[-1]:
+            return _tokenizer_manifest("Qwen/Qwen3-32B")
+        return ""
+
+    monkeypatch.setattr(guide_bundle, "fetch_source", fake_fetch_source)
+    monkeypatch.setattr(guide_bundle, "command_output", fake_command_output)
+
+    bundle = await guide_bundle.build_guide_deployment_bundle(
+        "precise-prefix-cache-routing",
+        {"source": {"repository": "llm-d/llm-d", "commit": "a" * 40}},
+        "Qwen/Qwen3-30B-A3B",
+        "gpu",
+        block_size=64,
+        modelserver_pod=_precise_modelserver_pod(),
+    )
+
+    assert rendered_paths == [
+        (
+            "https://github.com/llm-d/llm-d//guides/precise-prefix-cache-routing/"
+            "modelserver/gpu/vllm/tokenizer?ref=" + "a" * 40
+        ),
+        "https://github.com/llm-d/llm-d//guides/precise-prefix-cache-routing/render?ref=" + "a" * 40,
+    ]
+    render = next(item for item in bundle["resources"] if item["name"] == "render.yaml")
+    deployment = yaml.safe_load(render["content"])
+    assert deployment["spec"]["template"]["spec"]["containers"][0]["args"][0] == "Qwen/Qwen3-30B-A3B"
+
+
+@pytest.mark.asyncio
+async def test_precise_bundle_rejects_render_source_without_vllm_render(monkeypatch, tmp_path):
+    _write_precise_bundle_sources(tmp_path)
+    tokenizer = tmp_path / "guides/precise-prefix-cache-routing/modelserver/gpu/vllm/tokenizer"
+    tokenizer.mkdir(parents=True)
+    (tokenizer / "kustomization.yaml").write_text("resources: []\n", encoding="utf-8")
+
+    async def fake_command_output(argv, timeout=4):
+        return "kind: Deployment\nmetadata:\n  name: render\nspec:\n  template:\n    spec:\n      containers:\n      - command: [python]\n"
+
+    monkeypatch.setattr(guide_bundle, "command_output", fake_command_output)
+
+    with pytest.raises(ValueError, match="no vllm launch render container"):
+        await guide_bundle.build_guide_deployment_bundle(
+            "precise-prefix-cache-routing",
+            {"localRoot": str(tmp_path), "source": {"repository": "llm-d/llm-d", "commit": "a" * 40}},
+            "Qwen/Qwen3-30B-A3B",
+            "gpu",
+            block_size=64,
+            modelserver_pod=_precise_modelserver_pod(),
+        )
+
+
+@pytest.mark.asyncio
+async def test_precise_bundle_reports_missing_calibration_assets(monkeypatch, tmp_path):
+    _write_precise_bundle_sources(tmp_path)
+    (tmp_path / "guides/recipes/router/calibration/calibrate.sh").unlink()
+    tokenizer = tmp_path / "guides/precise-prefix-cache-routing/modelserver/gpu/vllm/tokenizer"
+    tokenizer.mkdir(parents=True)
+    (tokenizer / "kustomization.yaml").write_text("resources: []\n", encoding="utf-8")
+
+    async def fake_command_output(argv, timeout=4):
+        return _tokenizer_manifest("Qwen/Qwen3-32B")
+
+    monkeypatch.setattr(guide_bundle, "command_output", fake_command_output)
+
+    with pytest.raises(ValueError, match="calibration assets.*calibrate.sh"):
+        await guide_bundle.build_guide_deployment_bundle(
+            "precise-prefix-cache-routing",
+            {"localRoot": str(tmp_path), "source": {"repository": "llm-d/llm-d", "commit": "a" * 40}},
+            "Qwen/Qwen3-30B-A3B",
+            "gpu",
+            block_size=64,
+            modelserver_pod=_precise_modelserver_pod(),
+        )
 
 
 def _recommendation_node(name, labels, devices=2):

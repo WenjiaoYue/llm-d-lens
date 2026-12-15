@@ -1318,6 +1318,35 @@ case "${SCENARIO:-}" in
         printf '%s' "${CRD_SERVED:-true}" ;;
       *"get crd"*) exit 0 ;;
     esac ;;
+  crd_bundles)
+    case "$cmd" in
+      *"get crd"*"status.conditions"*)
+        printf '%s' "${CRD_ESTABLISHED:-True}" ;;
+      *"get crd gateways.gateway.networking.k8s.io"*"metadata.annotations.gateway"*"bundle-version"*)
+        printf '%s' "${GATEWAY_VERSION:-v1.7.0}" ;;
+      *"get crd httproutes.gateway.networking.k8s.io"*"metadata.annotations.gateway"*"bundle-version"*)
+        printf '%s' "${GATEWAY_VERSION:-v1.7.0}" ;;
+      *"get crd inferencepools.inference.networking.k8s.io"*"metadata.annotations.inference"*"bundle-version"*)
+        if [[ "${GIE_ANNOTATION:-1}" == "0" ]]; then printf ''; else printf '%s' "${GIE_VERSION:-v1.6.2}"; fi ;;
+      *"get crd inferencemodelrewrites.llm-d.ai"*"metadata.annotations.llm-d"*"bundle-version"*)
+        if [[ "${ROUTER_ANNOTATION:-1}" == "0" ]]; then printf ''; else printf '%s' "${ROUTER_VERSION:-v1.1.0}"; fi ;;
+      *"get crd"*"-o jsonpath="*"bundle-version"*)
+        printf '' ;;
+      *"get crd"*"-o jsonpath="*".served"*)
+        printf '%s' "${CRD_SERVED:-true}" ;;
+      *"get crd"*) exit 0 ;;
+    esac ;;
+  crd_bundles_discovery)
+    case "$cmd" in
+      *"get crd"*) echo "Error from server (Forbidden): forbidden" >&2; exit 1 ;;
+      *"/apis/gateway.networking.k8s.io/v1"*)
+        printf '{"resources":[{"name":"gateways"},{"name":"httproutes"}]}' ;;
+      *"/apis/inference.networking.k8s.io/v1"*)
+        printf '{"resources":[{"name":"inferencepools"}]}' ;;
+      *"/apis/llm-d.ai/v1alpha2"*)
+        printf '{"resources":[{"name":"other"}]}' ;;
+      *"get --raw"*) printf '{"resources":[]}' ;;
+    esac ;;
   matcher_template)
     case "$cmd" in
       *"get daemonsets --all-namespaces -o jsonpath="*)
@@ -1760,8 +1789,10 @@ def _bash_detect_record(tmp_path, spec, scenario, env=None):
         "state": fields[1],
         "namespace": fields[2] or None,
         "version": fields[3] or None,
+        "required": fields[4] or None,
         "detail": (fields[5] or None) if len(fields) > 5 else None,
         "controller_namespace": (fields[6] or None) if len(fields) > 6 else None,
+        "meta": (fields[8] or None) if len(fields) > 8 else None,
     }
 
 
@@ -5077,3 +5108,1140 @@ fi
         c_line
         == "comp k|skipped existing|ns 1|1.0 2|1.0 3|bad detail with breaks|ctrl ns|k=a b c=d|extra=1 2 ;gatewayUid=gw-1;"
     )
+
+
+_GATEWAYS_CRD = "gateways.gateway.networking.k8s.io"
+_HTTPROUTES_CRD = "httproutes.gateway.networking.k8s.io"
+_INFERENCEPOOLS_CRD = "inferencepools.inference.networking.k8s.io"
+_ROUTER_CRD = "inferencemodelrewrites.llm-d.ai"
+
+
+def _versioned_crd_spec(*, version_required: bool = True):
+    return detection.DetectionSpec(
+        key="stack.crds",
+        title="Pinned llm-d stack CRDs",
+        namespace="lens-system-abc12345",
+        kind="crds",
+        crd_versions=(
+            (_GATEWAYS_CRD, "v1.7.0"),
+            (_HTTPROUTES_CRD, "v1.7.0"),
+            (_INFERENCEPOOLS_CRD, "v1.6.2"),
+            (_ROUTER_CRD, "v1.1.0"),
+        ),
+        crd_served_versions=(
+            (_GATEWAYS_CRD, "v1"),
+            (_HTTPROUTES_CRD, "v1"),
+            (_INFERENCEPOOLS_CRD, "v1"),
+            (_ROUTER_CRD, "v1alpha2"),
+        ),
+        crd_bundles=(
+            ("gateway_api", (_GATEWAYS_CRD, _HTTPROUTES_CRD)),
+            ("gateway_api_inference_extension", (_INFERENCEPOOLS_CRD,)),
+            ("llm_d_router", (_ROUTER_CRD,)),
+        ),
+        crd_version_required=version_required,
+    )
+
+
+def _versioned_crd_item(name, version, *, established=True, annotation=True):
+    served_version = "v1alpha2" if name.endswith("llm-d.ai") else "v1"
+    annotations = {}
+    if annotation and version is not None:
+        annotations[f"{name.split('.', 1)[1]}/bundle-version"] = version
+    return {
+        "metadata": {"name": name, "annotations": annotations},
+        "spec": {"versions": [{"name": served_version, "served": True}]},
+        "status": {"conditions": [{"type": "Established", "status": "True" if established else "False"}]},
+    }
+
+
+def _versioned_crd_items(
+    overrides=None,
+    *,
+    omit=(),
+    not_established=(),
+    no_annotation=(),
+):
+    defaults = {
+        _GATEWAYS_CRD: "v1.7.0",
+        _HTTPROUTES_CRD: "v1.7.0",
+        _INFERENCEPOOLS_CRD: "v1.6.2",
+        _ROUTER_CRD: "v1.1.0",
+    }
+    overrides = overrides or {}
+    items = []
+    for name, default_version in defaults.items():
+        if name in omit:
+            continue
+        version = overrides.get(name, default_version)
+        items.append(
+            _versioned_crd_item(
+                name,
+                version,
+                established=name not in not_established,
+                annotation=name not in no_annotation,
+            )
+        )
+    return items
+
+
+def _detect_versioned_crds(items, spec=None):
+    objects = _empty_objects(customresourcedefinitions={"items": items})
+    return asyncio_run(
+        detection.detect_component(
+            detection._Inventory(runner=FakeRunner(objects)),
+            spec or _versioned_crd_spec(),
+        )
+    )
+
+
+def _pinned_versions(spec=None):
+    spec = spec or _versioned_crd_spec()
+    return {name: pinned for name, pinned in spec.crd_versions if pinned}
+
+
+def _parse_bash_meta(meta):
+    fields = {}
+    for pair in (meta or "").split(";"):
+        if not pair or "=" not in pair:
+            continue
+        key, _, value = pair.partition("=")
+        fields[key] = value
+    return fields
+
+
+def test_versioned_crd_detection_uses_group_qualified_annotations_and_verifies_match():
+    result = _detect_versioned_crds(_versioned_crd_items())
+
+    assert result.state == detection.COMPONENT_STATE_SKIPPED
+    assert result.action() == "skip"
+    assert result.version == "v1.7.0"
+    assert result.required_version is None
+    metadata = result.metadata
+    assert metadata["versionVerified"] is True
+    assert metadata["versionSource"] == "crd-annotation"
+    assert metadata["crdVersions"] == _pinned_versions()
+    assert metadata["requiredCrdVersions"] == _pinned_versions()
+    assert set(metadata["bundles"]) == {
+        "gateway_api",
+        "gateway_api_inference_extension",
+        "llm_d_router",
+    }
+    assert all(bundle["status"] == "match" for bundle in metadata["bundles"].values())
+    assert metadata["bundles"]["gateway_api"]["version"] == "v1.7.0"
+    assert metadata["bundles"]["gateway_api"]["requiredVersion"] == "v1.7.0"
+
+
+def test_versioned_crd_detection_flags_older_gateway_and_router_as_outdated():
+    gateway_older = _detect_versioned_crds(_versioned_crd_items({_GATEWAYS_CRD: "v1.6.2"}))
+    assert gateway_older.state == detection.COMPONENT_STATE_OUTDATED
+    assert gateway_older.action() == "upgrade"
+    assert gateway_older.needs_upgrade is True
+    assert gateway_older.is_skipped is False
+    assert gateway_older.is_error is False
+    assert gateway_older.version == "v1.6.2"
+    assert "installed bundle version v1.6.2" in (gateway_older.detail or "")
+    assert "pinned v1.7.0" in (gateway_older.detail or "")
+    assert gateway_older.metadata["versionVerified"] is False
+    assert gateway_older.metadata["bundles"]["gateway_api"]["status"] == "older"
+    assert gateway_older.metadata["bundles"]["gateway_api"]["version"] == "v1.6.2"
+    assert gateway_older.metadata["bundles"]["gateway_api"]["requiredVersion"] == "v1.7.0"
+    assert gateway_older.metadata["bundles"]["gateway_api_inference_extension"]["status"] == "match"
+    assert gateway_older.metadata["bundles"]["llm_d_router"]["status"] == "match"
+
+    router_older = _detect_versioned_crds(_versioned_crd_items({_ROUTER_CRD: "v1.0.0"}))
+    assert router_older.state == detection.COMPONENT_STATE_OUTDATED
+    assert router_older.action() == "upgrade"
+    assert router_older.metadata["bundles"]["llm_d_router"]["status"] == "older"
+    assert router_older.metadata["bundles"]["gateway_api"]["status"] == "match"
+    assert "v1.0.0" in (router_older.detail or "")
+    assert "v1.1.0" in (router_older.detail or "")
+
+
+def test_versioned_crd_detection_rejects_newer_bundles_and_mixed_newer_older():
+    newer = _detect_versioned_crds(_versioned_crd_items({_GATEWAYS_CRD: "v1.8.0"}))
+    assert newer.state == detection.COMPONENT_STATE_VERSION_MISMATCH
+    assert newer.action() == "error"
+    assert "newer" in (newer.detail or "")
+    assert "never downgrades" in (newer.detail or "")
+    assert newer.metadata["versionVerified"] is False
+    assert newer.metadata["bundles"]["gateway_api"]["status"] == "newer"
+
+    mixed = _detect_versioned_crds(_versioned_crd_items({_GATEWAYS_CRD: "v1.6.2", _ROUTER_CRD: "v1.2.0"}))
+    assert mixed.state == detection.COMPONENT_STATE_VERSION_MISMATCH
+    assert "never downgrades" in (mixed.detail or "")
+
+    older_and_match = _detect_versioned_crds(_versioned_crd_items({_GATEWAYS_CRD: "v1.6.2", _ROUTER_CRD: "v1.1.0"}))
+    assert older_and_match.state == detection.COMPONENT_STATE_OUTDATED
+
+
+def test_versioned_crd_detection_reports_missing_or_unestablished_crds_as_absent():
+    missing = _detect_versioned_crds(_versioned_crd_items(omit=(_ROUTER_CRD,)))
+    assert missing.state == detection.COMPONENT_STATE_ABSENT
+    assert missing.metadata["versionVerified"] is False
+    assert missing.metadata["requiredCrdVersions"] == _pinned_versions()
+    assert missing.metadata["bundles"]["llm_d_router"]["status"] == "missing"
+    assert missing.metadata["bundles"]["gateway_api"]["status"] == "match"
+
+    unestablished = _detect_versioned_crds(_versioned_crd_items(not_established=(_INFERENCEPOOLS_CRD,)))
+    assert unestablished.state == detection.COMPONENT_STATE_ABSENT
+    assert unestablished.metadata["bundles"]["gateway_api_inference_extension"]["status"] == "missing"
+
+
+def test_versioned_crd_missing_annotation_is_unverified_skip_but_legacy_spec_is_unchanged():
+    unverified = _detect_versioned_crds(_versioned_crd_items(no_annotation=(_INFERENCEPOOLS_CRD,)))
+    assert unverified.state == detection.COMPONENT_STATE_SKIPPED
+    assert unverified.action() == "skip"
+    assert unverified.metadata["versionVerified"] is False
+    assert unverified.metadata["versionSource"] == "crd-annotation"
+    assert unverified.metadata["bundles"]["gateway_api_inference_extension"]["status"] == "unverified"
+    assert unverified.metadata["bundles"]["gateway_api"]["status"] == "match"
+    assert _INFERENCEPOOLS_CRD in (unverified.detail or "")
+    assert "inference.networking.k8s.io/bundle-version" in (unverified.detail or "")
+
+    legacy_spec = _versioned_crd_spec(version_required=False)
+    legacy = _detect_versioned_crds(_versioned_crd_items(no_annotation=(_INFERENCEPOOLS_CRD,)), legacy_spec)
+    assert legacy.state == detection.COMPONENT_STATE_SKIPPED
+    assert "versionVerified" not in legacy.metadata
+
+
+@pytest.mark.asyncio
+async def test_versioned_crd_detection_discovery_fallback_marks_version_unverified():
+    class Runner:
+        async def run(self, argv, *, timeout=30, input=None):  # noqa: A002
+            argv = list(argv)
+            if argv[:3] == ["kubectl", "get", "--raw"]:
+                path = argv[3]
+                group = path.rsplit("/apis/", 1)[-1].partition("/")[0]
+                resources = []
+                if group == "gateway.networking.k8s.io":
+                    resources = [{"name": "gateways"}, {"name": "httproutes"}]
+                elif group == "inference.networking.k8s.io":
+                    resources = [{"name": "inferencepools"}]
+                elif group == "llm-d.ai":
+                    resources = [{"name": "inferencemodelrewrites"}]
+                return CommandResult(tuple(argv), 0, json.dumps({"resources": resources}), "")
+            return CommandResult(tuple(argv), 1, "", "Error from server (Forbidden): forbidden")
+
+    spec = _versioned_crd_spec()
+    served = await detection.detect_component(detection._Inventory(runner=Runner()), spec)
+
+    assert served.state == detection.COMPONENT_STATE_SKIPPED
+    assert "API discovery proves" in (served.detail or "")
+    assert "version unverifiable" in (served.detail or "") or "unverifiable" in (served.detail or "")
+    assert served.metadata["versionVerified"] is False
+    assert served.metadata["versionSource"] == "api-discovery"
+    assert served.metadata["requiredCrdVersions"] == _pinned_versions()
+    assert served.metadata["crdVersions"] == {}
+    assert all(bundle["status"] == "unverified" for bundle in served.metadata["bundles"].values())
+
+
+def _verified_metadata(pinned=None, *, detected=None):
+    pinned = pinned or _pinned_versions()
+    detected = detected or dict(pinned)
+    spec = _versioned_crd_spec()
+    statuses = {name: "match" for name, _ in spec.crd_versions}
+    return detection._crd_metadata(
+        spec,
+        crd_versions=detected,
+        statuses=statuses,
+        version_verified=True,
+        version_source="crd-annotation",
+    )
+
+
+def test_crd_record_serialization_writes_flat_fields_and_omits_unverified_or_unhealthy():
+    spec = _versioned_crd_spec()
+    verified = detection.ComponentDetection(
+        key=spec.key,
+        title=spec.title,
+        state=detection.COMPONENT_STATE_SKIPPED,
+        namespace=spec.namespace,
+        metadata=_verified_metadata(),
+    )
+    data = detection.admin_verification_data({spec.key: verified}, plan_hash="hash", cluster_id="c")
+    assert data["component.stack.crds.versionVerified"] == "true"
+    assert data["component.stack.crds.versionSource"] == "crd-annotation"
+    assert data["component.stack.crds.crdVersions"] == detection._encode_crd_version_map(_pinned_versions())
+    assert data["component.stack.crds.requiredCrdVersions"] == detection._encode_crd_version_map(_pinned_versions())
+    assert "component.stack.crds.bundles" not in data
+
+    unverified = detection.ComponentDetection(
+        key=spec.key,
+        title=spec.title,
+        state=detection.COMPONENT_STATE_SKIPPED,
+        namespace=spec.namespace,
+        metadata={**_verified_metadata(), "versionVerified": False},
+    )
+    outgoing = detection.ComponentDetection(
+        key=spec.key,
+        title=spec.title,
+        state=detection.COMPONENT_STATE_OUTDATED,
+        namespace=spec.namespace,
+        metadata={**_verified_metadata(), "versionVerified": False},
+    )
+    assert spec.key not in detection.admin_verification_data({spec.key: unverified}, plan_hash="h", cluster_id="c")
+    assert spec.key not in detection.admin_verification_data({spec.key: outgoing}, plan_hash="h", cluster_id="c")
+    other = detection.ComponentDetection(
+        key="other", title="Other", state=detection.COMPONENT_STATE_SKIPPED, namespace=spec.namespace
+    )
+    marker = detection.marker_component_data({spec.key: unverified, "other": other})
+    assert f"component.{detection._marker_key(spec.key)}.key" not in marker
+    assert marker["component.other.key"] == "other"
+    marker_verified = detection.marker_component_data({spec.key: verified})
+    parsed = detection.read_marker_components(marker_verified)[spec.key]
+    assert parsed["metadata"]["versionVerified"] is True
+    assert parsed["metadata"]["crdVersions"] == _pinned_versions()
+    assert parsed["metadata"]["versionSource"] == "crd-annotation"
+
+
+def test_merge_admin_record_results_validates_pinned_crd_records():
+    spec = _versioned_crd_spec()
+    verified = detection.ComponentDetection(
+        key=spec.key,
+        title=spec.title,
+        state=detection.COMPONENT_STATE_SKIPPED,
+        namespace=spec.namespace,
+        metadata=_verified_metadata(),
+    )
+    record = {
+        **detection.marker_component_data({spec.key: verified}),
+        "status": "complete",
+        "completedAt": "2026-02-01T00:00:00Z",
+    }
+    live_unknown = {
+        spec.key: detection.ComponentDetection(
+            key=spec.key, title=spec.title, state=detection.COMPONENT_STATE_UNKNOWN, namespace=spec.namespace
+        )
+    }
+    merged = detection.merge_admin_record_results(live_unknown, record, [spec], cluster_id="abc12345")
+    assert merged[spec.key].state == detection.COMPONENT_STATE_SKIPPED
+    assert merged[spec.key].metadata["versionVerified"] is True
+    assert merged[spec.key].metadata["versionSource"] == detection.ADMIN_VERIFICATION_SOURCE
+    assert merged[spec.key].metadata["source"] == detection.ADMIN_VERIFICATION_SOURCE
+    assert merged[spec.key].metadata["verifiedAt"] == "2026-02-01T00:00:00Z"
+    assert merged[spec.key].metadata["requiredCrdVersions"] == _pinned_versions()
+    assert merged[spec.key].metadata["crdVersions"] == _pinned_versions()
+    assert all(bundle["status"] == "match" for bundle in merged[spec.key].metadata["bundles"].values())
+
+    live_unverified = {
+        spec.key: detection.ComponentDetection(
+            key=spec.key,
+            title=spec.title,
+            state=detection.COMPONENT_STATE_SKIPPED,
+            namespace=spec.namespace,
+            metadata={**_verified_metadata(), "versionVerified": False},
+        )
+    }
+    merged_unverified = detection.merge_admin_record_results(live_unverified, record, [spec], cluster_id="abc12345")
+    assert merged_unverified[spec.key].metadata["versionVerified"] is True
+
+    # Old-pin and versionless healthy records never prove the current pin.
+    old_pins = dict.fromkeys(_pinned_versions(), "v1.6.2")
+    old_verified = detection.ComponentDetection(
+        key=spec.key,
+        title=spec.title,
+        state=detection.COMPONENT_STATE_SKIPPED,
+        namespace=spec.namespace,
+        metadata=_verified_metadata(pinned=old_pins, detected=old_pins),
+    )
+    old_record = {
+        **detection.marker_component_data({spec.key: old_verified}),
+        "status": "complete",
+        "completedAt": "2026-02-01T00:00:00Z",
+    }
+    downgraded = detection.merge_admin_record_results(live_unknown, old_record, [spec], cluster_id="abc12345")
+    assert downgraded[spec.key].state == detection.COMPONENT_STATE_SKIPPED
+    assert downgraded[spec.key].metadata["versionVerified"] is False
+    assert downgraded[spec.key].metadata["versionSource"] == "crd-annotation"
+    assert downgraded[spec.key].metadata["requiredCrdVersions"] == _pinned_versions()
+    assert all(bundle["status"] == "unverified" for bundle in downgraded[spec.key].metadata["bundles"].values())
+    assert "re-verification" in (downgraded[spec.key].detail or "")
+
+    versionless_record = {
+        "status": "complete",
+        "completedAt": "2026-02-01T00:00:00Z",
+        f"component.{detection._marker_key(spec.key)}.key": spec.key,
+        f"component.{detection._marker_key(spec.key)}.state": "skipped-existing",
+        f"component.{detection._marker_key(spec.key)}.namespace": spec.namespace,
+    }
+    versionless = detection.merge_admin_record_results(live_unknown, versionless_record, [spec], cluster_id="abc12345")
+    assert versionless[spec.key].metadata["versionVerified"] is False
+    assert versionless[spec.key].metadata["versionSource"] == detection.ADMIN_VERIFICATION_SOURCE
+    assert versionless[spec.key].metadata["requiredCrdVersions"] == _pinned_versions()
+
+    kept_unverified = detection.merge_admin_record_results(
+        live_unverified, versionless_record, [spec], cluster_id="abc12345"
+    )
+    assert kept_unverified[spec.key] is live_unverified[spec.key]
+
+    for state in (
+        detection.COMPONENT_STATE_ABSENT,
+        detection.COMPONENT_STATE_OUTDATED,
+        detection.COMPONENT_STATE_VERSION_MISMATCH,
+        detection.COMPONENT_STATE_VERSION_UNKNOWN,
+        detection.COMPONENT_STATE_UNHEALTHY,
+    ):
+        live = {
+            spec.key: detection.ComponentDetection(
+                key=spec.key, title=spec.title, state=state, namespace=spec.namespace
+            )
+        }
+        merged_live = detection.merge_admin_record_results(live, record, [spec], cluster_id="abc12345")
+        assert merged_live[spec.key] is live[spec.key]
+        assert merged_live[spec.key].state == state
+
+
+def test_authoritative_crd_entries_require_verified_metadata():
+    spec = _versioned_crd_spec()
+    unverified = detection.ComponentDetection(
+        key=spec.key,
+        title=spec.title,
+        state=detection.COMPONENT_STATE_SKIPPED,
+        namespace=spec.namespace,
+        metadata={**_verified_metadata(), "versionVerified": False},
+    )
+    payload = detection.detection_payload({spec.key: unverified}, "plan-hash")
+    assert spec.key not in payload["authoritative"]
+
+    verified = detection.ComponentDetection(
+        key=spec.key,
+        title=spec.title,
+        state=detection.COMPONENT_STATE_SKIPPED,
+        namespace=spec.namespace,
+        metadata=_verified_metadata(),
+    )
+    verified_payload = detection.detection_payload({spec.key: verified}, "plan-hash")
+    assert verified_payload["authoritative"][spec.key]["metadata"]["versionVerified"] is True
+    preserved = detection.detection_payload({spec.key: unverified}, "plan-hash", existing=verified_payload)
+    assert preserved["authoritative"][spec.key]["metadata"]["versionVerified"] is True
+
+
+def test_merge_authoritative_results_validates_crd_pins_and_never_overrides_live_errors():
+    spec = _versioned_crd_spec()
+    verified = detection.ComponentDetection(
+        key=spec.key,
+        title=spec.title,
+        state=detection.COMPONENT_STATE_SKIPPED,
+        namespace=spec.namespace,
+        metadata=_verified_metadata(),
+    )
+    stored = detection.detection_payload({spec.key: verified}, "plan-hash")
+    unknown = {
+        spec.key: detection.ComponentDetection(
+            key=spec.key, title=spec.title, state=detection.COMPONENT_STATE_UNKNOWN, namespace=spec.namespace
+        )
+    }
+    merged = detection.merge_authoritative_results(unknown, stored, [spec])
+    assert merged[spec.key].state == detection.COMPONENT_STATE_SKIPPED
+    assert merged[spec.key].metadata["versionVerified"] is True
+    assert merged[spec.key].metadata["requiredCrdVersions"] == _pinned_versions()
+    assert all(bundle["status"] == "match" for bundle in merged[spec.key].metadata["bundles"].values())
+
+    unverified_skip = {
+        spec.key: detection.ComponentDetection(
+            key=spec.key,
+            title=spec.title,
+            state=detection.COMPONENT_STATE_SKIPPED,
+            namespace=spec.namespace,
+            metadata={**_verified_metadata(), "versionVerified": False},
+        )
+    }
+    upgraded = detection.merge_authoritative_results(unverified_skip, stored, [spec])
+    assert upgraded[spec.key].metadata["versionVerified"] is True
+
+    old_pins = dict.fromkeys(_pinned_versions(), "v1.6.2")
+    stale = detection.ComponentDetection(
+        key=spec.key,
+        title=spec.title,
+        state=detection.COMPONENT_STATE_SKIPPED,
+        namespace=spec.namespace,
+        metadata=_verified_metadata(pinned=old_pins, detected=old_pins),
+    )
+    stale_stored = detection.detection_payload({spec.key: stale}, "plan-hash")
+    downgraded = detection.merge_authoritative_results(unknown, stale_stored, [spec])
+    assert downgraded[spec.key].state == detection.COMPONENT_STATE_SKIPPED
+    assert downgraded[spec.key].metadata["versionVerified"] is False
+    assert downgraded[spec.key].metadata["requiredCrdVersions"] == _pinned_versions()
+    assert all(bundle["status"] == "unverified" for bundle in downgraded[spec.key].metadata["bundles"].values())
+
+    versionless_stored = {
+        "authoritative": {
+            spec.key: {
+                "namespace": spec.namespace,
+                "version": None,
+                "requiredVersion": None,
+                "state": detection.COMPONENT_STATE_SKIPPED,
+                "source": "admin",
+            }
+        }
+    }
+    downgraded_versionless = detection.merge_authoritative_results(unknown, versionless_stored, [spec])
+    assert downgraded_versionless[spec.key].metadata["versionVerified"] is False
+
+    for state in (
+        detection.COMPONENT_STATE_ABSENT,
+        detection.COMPONENT_STATE_OUTDATED,
+        detection.COMPONENT_STATE_VERSION_MISMATCH,
+        detection.COMPONENT_STATE_UNHEALTHY,
+    ):
+        live = {
+            spec.key: detection.ComponentDetection(
+                key=spec.key, title=spec.title, state=state, namespace=spec.namespace
+            )
+        }
+        merged_live = detection.merge_authoritative_results(live, stored, [spec])
+        assert merged_live[spec.key] is live[spec.key]
+        assert merged_live[spec.key].state == state
+
+
+def test_fresh_components_validates_versioned_crd_authoritative_entries():
+    spec = _versioned_crd_spec()
+    verified = detection.ComponentDetection(
+        key=spec.key,
+        title=spec.title,
+        state=detection.COMPONENT_STATE_SKIPPED,
+        namespace=spec.namespace,
+        metadata=_verified_metadata(),
+    )
+    authoritative = detection.detection_payload({spec.key: verified}, "plan-hash")["authoritative"]
+
+    unverified = detection.ComponentDetection(
+        key=spec.key,
+        title=spec.title,
+        state=detection.COMPONENT_STATE_SKIPPED,
+        namespace=spec.namespace,
+        metadata={**_verified_metadata(), "versionVerified": False},
+    )
+
+    def stored_for(result):
+        cache_payload = detection.detection_payload({spec.key: result}, "plan-hash")
+        return {"cache": cache_payload["cache"], "authoritative": authoritative}
+
+    upgraded = detection.fresh_components(stored_for(unverified), "plan-hash", specs=[spec])
+    assert upgraded[spec.key]["state"] == detection.COMPONENT_STATE_SKIPPED
+    assert upgraded[spec.key]["metadata"]["versionVerified"] is True
+
+    unknown = detection.ComponentDetection(
+        key=spec.key, title=spec.title, state=detection.COMPONENT_STATE_UNKNOWN, namespace=spec.namespace
+    )
+    upgraded_unknown = detection.fresh_components(stored_for(unknown), "plan-hash", specs=[spec])
+    assert upgraded_unknown[spec.key]["metadata"]["versionVerified"] is True
+
+    absent = detection.ComponentDetection(
+        key=spec.key, title=spec.title, state=detection.COMPONENT_STATE_ABSENT, namespace=spec.namespace
+    )
+    kept_absent = detection.fresh_components(stored_for(absent), "plan-hash", specs=[spec])
+    assert kept_absent[spec.key]["state"] == detection.COMPONENT_STATE_ABSENT
+
+    outgoing = detection.ComponentDetection(
+        key=spec.key,
+        title=spec.title,
+        state=detection.COMPONENT_STATE_OUTDATED,
+        namespace=spec.namespace,
+        metadata={**_verified_metadata(), "versionVerified": False},
+    )
+    kept_outdated = detection.fresh_components(stored_for(outgoing), "plan-hash", specs=[spec])
+    assert kept_outdated[spec.key]["state"] == detection.COMPONENT_STATE_OUTDATED
+
+    old_pins = dict.fromkeys(_pinned_versions(), "v1.6.2")
+    stale = detection.ComponentDetection(
+        key=spec.key,
+        title=spec.title,
+        state=detection.COMPONENT_STATE_SKIPPED,
+        namespace=spec.namespace,
+        metadata=_verified_metadata(pinned=old_pins, detected=old_pins),
+    )
+    stale_authoritative = detection.detection_payload({spec.key: stale}, "plan-hash")["authoritative"]
+    cache_payload = detection.detection_payload({spec.key: unverified}, "plan-hash")
+    kept_unverified = detection.fresh_components(
+        {"cache": cache_payload["cache"], "authoritative": stale_authoritative},
+        "plan-hash",
+        specs=[spec],
+    )
+    assert kept_unverified[spec.key]["metadata"]["versionVerified"] is False
+
+
+def test_detection_summary_lists_outdated_as_install():
+    outdated = detection.ComponentDetection(
+        key="stack.crds",
+        title="Pinned llm-d stack CRDs",
+        state=detection.COMPONENT_STATE_OUTDATED,
+    )
+    absent = detection.ComponentDetection(
+        key="lws",
+        title="LeaderWorkerSet",
+        state=detection.COMPONENT_STATE_ABSENT,
+    )
+    summary = detection.detection_summary({"stack.crds": outdated, "lws": absent})
+    assert summary["install"] == ["stack.crds", "lws"]
+    assert summary["components"][0]["action"] == "upgrade"
+
+
+def test_bash_versioned_crd_detection_matches_python_states_metadata_and_keys(tmp_path):
+    spec = _versioned_crd_spec()
+    script = "\n".join(detection.render_admin_detection_lines([spec]))
+    assert r"metadata.annotations.inference\.networking\.k8s\.io/bundle-version" in script
+    assert r"metadata.annotations.llm-d\.ai/bundle-version" in script
+
+    matched = _bash_detect_record(tmp_path, spec, "crd_bundles")
+    assert matched["state"] == detection.COMPONENT_STATE_SKIPPED
+    meta = _parse_bash_meta(matched["meta"])
+    assert meta["versionVerified"] == "true"
+    assert meta["versionSource"] == "crd-annotation"
+    assert detection._decode_crd_version_map(meta["crdVersions"]) == _pinned_versions()
+    assert detection._decode_crd_version_map(meta["requiredCrdVersions"]) == _pinned_versions()
+
+    gateway_older = _bash_detect_record(tmp_path, spec, "crd_bundles", {"GATEWAY_VERSION": "v1.6.2"})
+    assert gateway_older["state"] == detection.COMPONENT_STATE_OUTDATED
+    assert "installed bundle version v1.6.2" in (gateway_older["detail"] or "")
+    assert "pinned v1.7.0" in (gateway_older["detail"] or "")
+    older_meta = _parse_bash_meta(gateway_older["meta"])
+    assert older_meta["versionVerified"] == "false"
+    assert older_meta["versionSource"] == "crd-annotation"
+
+    router_older = _bash_detect_record(tmp_path, spec, "crd_bundles", {"ROUTER_VERSION": "v1.0.0"})
+    assert router_older["state"] == detection.COMPONENT_STATE_OUTDATED
+    assert _ROUTER_CRD in (router_older["detail"] or "")
+    assert "v1.1.0" in (router_older["detail"] or "")
+
+    newer = _bash_detect_record(tmp_path, spec, "crd_bundles", {"GATEWAY_VERSION": "v1.8.0"})
+    assert newer["state"] == detection.COMPONENT_STATE_VERSION_MISMATCH
+    assert "newer" in (newer["detail"] or "")
+    assert "never downgrades" in (newer["detail"] or "")
+
+    mixed = _bash_detect_record(
+        tmp_path,
+        spec,
+        "crd_bundles",
+        {"GATEWAY_VERSION": "v1.6.2", "ROUTER_VERSION": "v1.2.0"},
+    )
+    assert mixed["state"] == detection.COMPONENT_STATE_VERSION_MISMATCH
+    assert "never downgrades" in (mixed["detail"] or "")
+
+    unverified = _bash_detect_record(tmp_path, spec, "crd_bundles", {"GIE_ANNOTATION": "0"})
+    assert unverified["state"] == detection.COMPONENT_STATE_SKIPPED
+    assert _INFERENCEPOOLS_CRD in (unverified["detail"] or "")
+    assert "inference.networking.k8s.io/bundle-version" in (unverified["detail"] or "")
+    unverified_meta = _parse_bash_meta(unverified["meta"])
+    assert unverified_meta["versionVerified"] == "false"
+
+
+def test_bash_outdated_is_neither_skip_nor_error_and_installed_accepts_metadata(tmp_path):
+    spec = _versioned_crd_spec()
+    lines = detection.render_admin_detection_lines([spec])
+    script = (
+        "#!/usr/bin/env bash\nset -euo pipefail\n"
+        + "\n".join(lines)
+        + "\n"
+        + 'if lens_state_is_skip "outdated"; then echo skip=true; else echo skip=false; fi\n'
+        + 'if lens_state_is_error "outdated"; then echo error=true; else echo error=false; fi\n'
+        + 'if lens_state_is_skip "skipped-existing"; then echo existing_skip=true; fi\n'
+        + 'if lens_state_is_error "version-mismatch"; then echo mismatch_error=true; fi\n'
+        + "lens_component_installed stack.crds '' lens-ns 'versionVerified=true;versionSource=lens-apply;'\n"
+        + 'printf "line=%s\\n" "${MARKER_COMPONENT_LINES[0]}"\n'
+    )
+    result = subprocess.run(
+        ["/bin/bash", "-c", script],
+        text=True,
+        capture_output=True,
+        check=False,
+        env={"PATH": f"{tmp_path}:{os.environ.get('PATH', '')}"},
+    )
+    assert result.returncode == 0, result.stderr
+    assert "skip=false" in result.stdout
+    assert "error=false" in result.stdout
+    assert "existing_skip=true" in result.stdout
+    assert "mismatch_error=true" in result.stdout
+    line = next(line for line in result.stdout.splitlines() if line.startswith("line="))
+    assert line.count("|") == 8
+    assert line.endswith("|versionVerified=true;versionSource=lens-apply;")
+
+
+@pytest.mark.asyncio
+async def test_versioned_crd_discovery_missing_marks_only_the_failing_bundle_missing():
+    class Runner:
+        async def run(self, argv, *, timeout=30, input=None):  # noqa: A002
+            argv = list(argv)
+            if argv[:3] == ["kubectl", "get", "--raw"]:
+                path = argv[3]
+                if "gateway.networking.k8s.io/v1" in path:
+                    resources = [{"name": "gateways"}, {"name": "httproutes"}]
+                elif "inference.networking.k8s.io/v1" in path:
+                    resources = [{"name": "inferencepools"}]
+                else:
+                    resources = [{"name": "other"}]
+                return CommandResult(tuple(argv), 0, json.dumps({"resources": resources}), "")
+            return CommandResult(tuple(argv), 1, "", "Error from server (Forbidden): forbidden")
+
+    result = await detection.detect_component(detection._Inventory(runner=Runner()), _versioned_crd_spec())
+
+    assert result.state == detection.COMPONENT_STATE_ABSENT
+    assert result.metadata["versionVerified"] is False
+    assert result.metadata["versionSource"] == "api-discovery"
+    assert result.metadata["crdVersions"] == {}
+    assert result.metadata["requiredCrdVersions"] == _pinned_versions()
+    assert result.metadata["bundles"]["gateway_api"]["status"] == "unverified"
+    assert result.metadata["bundles"]["gateway_api_inference_extension"]["status"] == "unverified"
+    assert result.metadata["bundles"]["llm_d_router"]["status"] == "missing"
+
+
+def test_bash_versioned_crd_discovery_missing_matches_python(tmp_path):
+    spec = _versioned_crd_spec()
+    record = _bash_detect_record(tmp_path, spec, "crd_bundles_discovery")
+    assert record["state"] == detection.COMPONENT_STATE_ABSENT
+    meta = _parse_bash_meta(record["meta"])
+    assert meta["versionVerified"] == "false"
+    assert meta["versionSource"] == "api-discovery"
+    assert detection._decode_crd_version_map(meta.get("requiredCrdVersions", "")) == _pinned_versions()
+    assert detection._decode_crd_version_map(meta.get("crdVersions", "")) == {}
+
+
+@pytest.mark.asyncio
+async def test_persisted_admin_record_drops_stale_verified_crd_entry_after_live_drift():
+    spec = _versioned_crd_spec()
+    verified = detection.ComponentDetection(
+        key=spec.key,
+        title=spec.title,
+        state=detection.COMPONENT_STATE_SKIPPED,
+        namespace=spec.namespace,
+        metadata=_verified_metadata(),
+    )
+    existing = {
+        **detection.marker_component_data({spec.key: verified}),
+        "op.gateway.crds.state": "done",
+        "op.gateway.crds.clusterId": "abc12345",
+        "namespace.lens-system-abc12345.name": "lens-system-abc12345",
+        "component.removed.key": "removed",
+        "component.removed.state": "skipped-existing",
+    }
+
+    class Runner:
+        def __init__(self):
+            self.applied = None
+
+        async def run(self, argv, *, timeout=30, input=None):  # noqa: A002
+            argv = list(argv)
+            if argv[:3] == ["kubectl", "get", "configmap"]:
+                return CommandResult(tuple(argv), 0, json.dumps({"data": existing}), "")
+            if argv[:2] == ["kubectl", "apply"]:
+                self.applied = json.loads(input)
+                return CommandResult(tuple(argv), 0, "", "")
+            return CommandResult(tuple(argv), 0, "{}", "")
+
+    runner = Runner()
+    drifted = detection.ComponentDetection(
+        key=spec.key,
+        title=spec.title,
+        state=detection.COMPONENT_STATE_OUTDATED,
+        namespace=spec.namespace,
+        version="v1.6.2",
+        metadata={**_verified_metadata(), "versionVerified": False},
+    )
+    applied = await detection.persist_admin_verification_record(
+        runner,
+        _plan(),
+        plan_hash="h" * 64,
+        cluster_id="abc12345",
+        results={spec.key: drifted},
+    )
+    assert applied is True
+    written = runner.applied["data"]
+    assert not any(key.startswith("component.stack.crds.") for key in written)
+    # Entries for components outside this plan are shared with other records.
+    assert written["component.removed.key"] == "removed"
+    assert written["op.gateway.crds.state"] == "done"
+    assert written["namespace.lens-system-abc12345.name"] == "lens-system-abc12345"
+
+    # A later restricted/discovery-only read gets an unverified skip, not a
+    # verified reuse from the stale administrator record.
+    class DiscoveryRunner:
+        async def run(self, argv, *, timeout=30, input=None):  # noqa: A002
+            argv = list(argv)
+            if argv[:3] == ["kubectl", "get", "--raw"]:
+                path = argv[3]
+                if "gateway.networking.k8s.io/v1" in path:
+                    resources = [{"name": "gateways"}, {"name": "httproutes"}]
+                elif "inference.networking.k8s.io/v1" in path:
+                    resources = [{"name": "inferencepools"}]
+                else:
+                    resources = [{"name": "inferencemodelrewrites"}]
+                return CommandResult(tuple(argv), 0, json.dumps({"resources": resources}), "")
+            return CommandResult(tuple(argv), 1, "", "Error from server (Forbidden): forbidden")
+
+    discovery = await detection.detect_component(detection._Inventory(runner=DiscoveryRunner()), spec)
+    merged = detection.merge_admin_record_results({spec.key: discovery}, written, [spec], cluster_id="abc12345")
+    assert merged[spec.key].state == detection.COMPONENT_STATE_SKIPPED
+    assert merged[spec.key].metadata["versionVerified"] is False
+    assert "Reused from" not in (merged[spec.key].detail or "")
+
+
+def test_authoritative_crd_proof_is_cleared_after_live_drift_and_provenance_is_preserved():
+    spec = _versioned_crd_spec()
+    admin_verified = detection.ComponentDetection(
+        key=spec.key,
+        title=spec.title,
+        state=detection.COMPONENT_STATE_SKIPPED,
+        namespace=spec.namespace,
+        metadata={
+            **_verified_metadata(),
+            "source": "admin-record",
+            "verifiedAt": "2026-02-01T00:00:00Z",
+            "versionSource": "admin-record",
+        },
+    )
+    stored = detection.detection_payload({spec.key: admin_verified}, "plan-hash")
+
+    # Verified administrator provenance is preserved when reused through the
+    # authoritative cache entry that detection_payload labels source="lens".
+    unknown = {
+        spec.key: detection.ComponentDetection(
+            key=spec.key, title=spec.title, state=detection.COMPONENT_STATE_UNKNOWN, namespace=spec.namespace
+        )
+    }
+    merged = detection.merge_authoritative_results(unknown, stored, [spec])
+    assert merged[spec.key].metadata["versionVerified"] is True
+    assert merged[spec.key].metadata["source"] == "admin-record"
+    assert merged[spec.key].metadata["verifiedAt"] == "2026-02-01T00:00:00Z"
+
+    for state in (
+        detection.COMPONENT_STATE_ABSENT,
+        detection.COMPONENT_STATE_OUTDATED,
+        detection.COMPONENT_STATE_VERSION_MISMATCH,
+    ):
+        non_match = detection.ComponentDetection(
+            key=spec.key,
+            title=spec.title,
+            state=state,
+            namespace=spec.namespace,
+            metadata={**_verified_metadata(), "versionVerified": False},
+        )
+        payload = detection.detection_payload({spec.key: non_match}, "plan-hash", existing=stored)
+        entry = payload["authoritative"][spec.key]
+        metadata = entry.get("metadata") if isinstance(entry.get("metadata"), dict) else {}
+        assert metadata.get("versionVerified") is not True
+        assert "crdVersions" not in metadata
+        assert "verifiedAt" not in metadata
+
+        downgraded = detection.merge_authoritative_results(unknown, payload, [spec])
+        assert downgraded[spec.key].state == detection.COMPONENT_STATE_SKIPPED
+        assert downgraded[spec.key].metadata["versionVerified"] is False
+        assert "re-verification" in (downgraded[spec.key].detail or "")
+
+    installed = detection.ComponentDetection(
+        key=spec.key,
+        title=spec.title,
+        state=detection.COMPONENT_STATE_INSTALLED,
+        namespace=spec.namespace,
+        metadata={**_verified_metadata(), "source": "admin-record"},
+    )
+    installed_stored = detection.detection_payload({spec.key: installed}, "plan-hash")
+    drifted = detection.ComponentDetection(
+        key=spec.key,
+        title=spec.title,
+        state=detection.COMPONENT_STATE_OUTDATED,
+        namespace=spec.namespace,
+        metadata={**_verified_metadata(), "versionVerified": False},
+    )
+    cleared_payload = detection.detection_payload({spec.key: drifted}, "plan-hash", existing=installed_stored)
+    installed_entry = cleared_payload["authoritative"][spec.key]
+    assert installed_entry["state"] == detection.COMPONENT_STATE_INSTALLED
+    assert "versionVerified" not in (installed_entry.get("metadata") or {})
+
+
+def _record_plan():
+    return _plan(
+        stack={
+            "lwsEnabled": True,
+            "lwsVersion": "v1.0.0",
+            "ippVersion": "0.3.0",
+            "crdsEnabled": True,
+        }
+    )
+
+
+class _UpdatingRecordRunner:
+    """Emulates kubectl apply three-way merge and merge patches on a ConfigMap.
+
+    ``kubectl apply`` only removes live keys that were present in the previous
+    ``last-applied-configuration`` and are absent from the new manifest. Live
+    keys absent from both are preserved (for example keys added by the admin
+    script through ``kubectl patch --type merge``). A merge patch deletes keys
+    whose value is ``null``.
+    """
+
+    def __init__(self, data, *, last_applied=None):
+        self.data = {str(key): str(value) for key, value in data.items()}
+        self.last_applied = (
+            dict(self.data) if last_applied is None else {str(key): str(value) for key, value in last_applied.items()}
+        )
+        self.applied: list[dict] = []
+        self.patches: list[dict] = []
+        self.calls: list[list[str]] = []
+
+    async def run(self, argv, *, timeout=30, input=None):  # noqa: A002
+        argv = list(argv)
+        self.calls.append(argv)
+        if argv[:3] == ["kubectl", "get", "configmap"]:
+            return CommandResult(tuple(argv), 0, json.dumps({"data": self.data}), "")
+        if argv[:2] == ["kubectl", "apply"]:
+            manifest = json.loads(input)
+            self.applied.append(manifest)
+            desired = {str(key): str(value) for key, value in manifest["data"].items()}
+            live = dict(self.data)
+            for key in self.last_applied:
+                if key not in desired:
+                    live.pop(key, None)
+            live.update(desired)
+            self.data = live
+            self.last_applied = dict(desired)
+            return CommandResult(tuple(argv), 0, "", "")
+        if argv[:3] == ["kubectl", "patch", "configmap"]:
+            payload = json.loads(argv[argv.index("-p") + 1])
+            self.patches.append(payload)
+            for key, value in payload.get("data", {}).items():
+                if value is None:
+                    self.data.pop(key, None)
+                else:
+                    self.data[str(key)] = str(value)
+            return CommandResult(tuple(argv), 0, json.dumps({"kind": "ConfigMap"}), "")
+        return CommandResult(tuple(argv), 0, "{}", "")
+
+
+@pytest.mark.asyncio
+async def test_write_capable_unverified_crd_skip_preserves_verified_record_and_merges(monkeypatch):
+    spec = _versioned_crd_spec()
+    verified = detection.ComponentDetection(
+        key=spec.key,
+        title=spec.title,
+        state=detection.COMPONENT_STATE_SKIPPED,
+        namespace=spec.namespace,
+        metadata=_verified_metadata(),
+    )
+    existing = {
+        **detection.marker_component_data({spec.key: verified}),
+        "status": "complete",
+        "planHash": "old-hash",
+        "completedAt": "2026-01-01T00:00:00Z",
+        "clusterId": "abc12345",
+    }
+    runner = _UpdatingRecordRunner(existing)
+    unverified_skip = detection.ComponentDetection(
+        key=spec.key,
+        title=spec.title,
+        state=detection.COMPONENT_STATE_SKIPPED,
+        namespace=spec.namespace,
+        metadata=detection._crd_metadata(
+            spec,
+            default_status="unverified",
+            version_verified=False,
+            version_source="api-discovery",
+        ),
+    )
+
+    async def fake_detect(_runner, _plan, *, cluster_id=None):
+        return {spec.key: unverified_skip}
+
+    monkeypatch.setattr(detection, "detect_components", fake_detect)
+    merged, _evidence = await detection.detect_components_with_admin_record_and_record(
+        runner,
+        _record_plan(),
+        plan_hash="h" * 64,
+        cluster_id="abc12345",
+        persist_record=True,
+    )
+
+    assert runner.applied
+    written = runner.applied[-1]["data"]
+    assert written["component.stack.crds.versionVerified"] == "true"
+    assert written["component.stack.crds.crdVersions"] == detection._encode_crd_version_map(_pinned_versions())
+    assert merged[spec.key].state == detection.COMPONENT_STATE_SKIPPED
+    assert merged[spec.key].metadata["versionVerified"] is True
+
+
+def test_unrelated_plan_component_record_entry_survives_pruning():
+    spec = _versioned_crd_spec()
+    verified = detection.ComponentDetection(
+        key=spec.key,
+        title=spec.title,
+        state=detection.COMPONENT_STATE_SKIPPED,
+        namespace=spec.namespace,
+        metadata=_verified_metadata(),
+    )
+    existing = {
+        **detection.marker_component_data({spec.key: verified}),
+        "component.gateway-envoy-ai-gateway.key": "gateway:envoy-ai-gateway",
+        "component.gateway-envoy-ai-gateway.state": "skipped-existing",
+        "component.gateway-envoy-ai-gateway.version": "v0.7.0",
+        "op.gateway.crds.state": "done",
+    }
+    runner = _UpdatingRecordRunner(existing)
+    outdated = detection.ComponentDetection(
+        key=spec.key,
+        title=spec.title,
+        state=detection.COMPONENT_STATE_OUTDATED,
+        namespace=spec.namespace,
+        metadata={**_verified_metadata(), "versionVerified": False},
+    )
+
+    applied = asyncio_run(
+        detection.persist_admin_verification_record(
+            runner,
+            _record_plan(),
+            plan_hash="h" * 64,
+            cluster_id="abc12345",
+            results={spec.key: outdated},
+        )
+    )
+    assert applied is True
+    written = runner.applied[-1]["data"]
+    assert not any(key.startswith("component.stack.crds.") for key in written)
+    assert written["component.gateway-envoy-ai-gateway.key"] == "gateway:envoy-ai-gateway"
+    assert written["component.gateway-envoy-ai-gateway.version"] == "v0.7.0"
+    assert written["op.gateway.crds.state"] == "done"
+
+
+@pytest.mark.asyncio
+async def test_incomplete_detection_prunes_stale_crd_record_without_overwriting_header(monkeypatch):
+    spec = _versioned_crd_spec()
+    verified = detection.ComponentDetection(
+        key=spec.key,
+        title=spec.title,
+        state=detection.COMPONENT_STATE_SKIPPED,
+        namespace=spec.namespace,
+        metadata=_verified_metadata(),
+    )
+    existing = {
+        **detection.marker_component_data({spec.key: verified}),
+        "component.lws.key": "lws",
+        "component.lws.state": "skipped-existing",
+        "component.lws.namespace": "lws-system",
+        "component.gateway-envoy-ai-gateway.key": "gateway:envoy-ai-gateway",
+        "component.gateway-envoy-ai-gateway.state": "skipped-existing",
+        "op.gateway.crds.state": "done",
+        "status": "complete",
+        "planHash": "old-plan-hash",
+        "completedAt": "2026-01-01T00:00:00Z",
+        "clusterId": "abc12345",
+    }
+    runner = _UpdatingRecordRunner(existing)
+    outdated = detection.ComponentDetection(
+        key=spec.key,
+        title=spec.title,
+        state=detection.COMPONENT_STATE_OUTDATED,
+        namespace=spec.namespace,
+        metadata={**_verified_metadata(), "versionVerified": False},
+    )
+    unknown_lws = detection.ComponentDetection(
+        key="lws",
+        title="LeaderWorkerSet",
+        state=detection.COMPONENT_STATE_UNKNOWN,
+        namespace=spec.namespace,
+    )
+    unknown_nfd = detection.ComponentDetection(
+        key="nfd",
+        title="Node Feature Discovery",
+        state=detection.COMPONENT_STATE_UNKNOWN,
+        namespace=spec.namespace,
+    )
+
+    async def fake_detect(_runner, _plan, *, cluster_id=None):
+        return {
+            spec.key: outdated,
+            "lws": unknown_lws,
+            "nfd": unknown_nfd,
+        }
+
+    monkeypatch.setattr(detection, "detect_components", fake_detect)
+    await detection.detect_components_with_admin_record_and_record(
+        runner,
+        _record_plan(),
+        plan_hash="new-plan-hash",
+        cluster_id="abc12345",
+        persist_record=True,
+    )
+
+    assert len(runner.applied) == 1
+    written = runner.applied[-1]["data"]
+    assert not any(key.startswith("component.stack.crds.") for key in written)
+    assert not any(key.startswith("component.nfd.") for key in written)
+    assert written["component.lws.key"] == "lws"
+    assert written["component.lws.state"] == "skipped-existing"
+    assert written["component.gateway-envoy-ai-gateway.key"] == "gateway:envoy-ai-gateway"
+    assert written["op.gateway.crds.state"] == "done"
+    assert written["planHash"] == "old-plan-hash"
+    assert written["completedAt"] == "2026-01-01T00:00:00Z"
+    assert written["status"] == "complete"
+    assert runner.patches == [{"data": {key: None for key in existing if key.startswith("component.stack.crds.")}}]
+    assert not any(key.startswith("component.stack.crds.") for key in runner.data)
+
+
+@pytest.mark.asyncio
+async def test_pruned_admin_patched_keys_are_explicitly_deleted_even_when_not_last_applied():
+    spec = _versioned_crd_spec()
+    verified = detection.ComponentDetection(
+        key=spec.key,
+        title=spec.title,
+        state=detection.COMPONENT_STATE_SKIPPED,
+        namespace=spec.namespace,
+        metadata=_verified_metadata(),
+    )
+    verified_fields = detection.marker_component_data({spec.key: verified})
+    existing = {
+        **verified_fields,
+        "component.gateway-envoy-ai-gateway.key": "gateway:envoy-ai-gateway",
+        "component.gateway-envoy-ai-gateway.state": "skipped-existing",
+        "op.gateway.crds.state": "done",
+        "status": "complete",
+        "planHash": "old-plan-hash",
+        "completedAt": "2026-01-01T00:00:00Z",
+        "clusterId": "abc12345",
+    }
+    # Simulate the admin script patching component entries live without they
+    # ever entering last-applied-configuration.
+    last_applied = {
+        key: value
+        for key, value in existing.items()
+        if key not in verified_fields and not key.startswith("component.stack.crds.")
+    }
+    runner = _UpdatingRecordRunner(existing, last_applied=last_applied)
+    drifted = detection.ComponentDetection(
+        key=spec.key,
+        title=spec.title,
+        state=detection.COMPONENT_STATE_VERSION_MISMATCH,
+        namespace=spec.namespace,
+        version="v1.6.2",
+        required_version=spec.required_version,
+        metadata={**_verified_metadata(), "versionVerified": False},
+    )
+
+    applied = await detection.persist_admin_verification_record(
+        runner,
+        _record_plan(),
+        plan_hash="h" * 64,
+        cluster_id="abc12345",
+        results={spec.key: drifted},
+    )
+
+    assert applied is True
+    assert not any(key.startswith("component.stack.crds.") for key in runner.applied[-1]["data"])
+    expected_removed = sorted(verified_fields)
+    assert runner.patches == [{"data": dict.fromkeys(expected_removed)}]
+    patch_argv = next(call for call in runner.calls if call[:2] == ["kubectl", "patch"])
+    assert patch_argv == [
+        "kubectl",
+        "patch",
+        "configmap",
+        detection.ADMIN_VERIFICATION_CONFIGMAP,
+        "-n",
+        _record_plan().lens_namespace,
+        "--type",
+        "merge",
+        "-p",
+        json.dumps({"data": dict.fromkeys(expected_removed)}),
+    ]
+    # Without the explicit patch, apply would have kept the admin-patched keys.
+    assert not any(key.startswith("component.stack.crds.") for key in runner.data)
+    assert runner.data["component.gateway-envoy-ai-gateway.key"] == "gateway:envoy-ai-gateway"
+    assert runner.data["op.gateway.crds.state"] == "done"
+    assert runner.data["clusterId"] == "abc12345"

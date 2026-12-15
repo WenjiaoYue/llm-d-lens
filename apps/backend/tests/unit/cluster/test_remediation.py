@@ -5256,6 +5256,123 @@ def test_istio_webhook_template_skips_url_only_webhooks_with_kubectl():
     assert "istiod-default-validator|validation.istio.io|istio-system|istiod" in service_target.stdout
 
 
+def _crd_plan_with_gateway_crds():
+    from llm_d_lens.cluster import component_detection
+
+    plan = _plan(
+        gateway={"provider": "istio", "namespace": LENS_NAMESPACE, "name": "lens-inference-gateway"},
+    )
+    spec = next(
+        spec for spec in component_detection.component_specs(plan, cluster_id=CLUSTER_ID) if spec.key == "gateway.crds"
+    )
+    pinned = {name: str(version) for name, version in spec.crd_versions if version is not None}
+    return plan, pinned
+
+
+def _run_gateway_crds_admin_script(scenario_dir: Path, plan, annotations: dict[str, str]):
+    import yaml
+
+    scenario_dir.mkdir(parents=True)
+    bindir = scenario_dir / "bin"
+    bindir.mkdir()
+    annot_file = scenario_dir / "annotations.txt"
+    annot_file.write_text(
+        "".join(f"{name}|{version}\n" for name, version in annotations.items()),
+        encoding="utf-8",
+    )
+    log_file = scenario_dir / "kubectl.log"
+    marker_capture = scenario_dir / "marker.yaml"
+    kubectl = bindir / "kubectl"
+    kubectl.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -e\n"
+        'args="$*"\n'
+        'printf \'%s\\n\' "$args" >> "$KUBECTL_LOG"\n'
+        'if [[ "$1" == "get" && "$2" == "crd" ]]; then\n'
+        '  if [[ "$3" == "-o" ]]; then exit 0; fi\n'
+        '  if [[ "$args" == *"-o name"* ]]; then\n'
+        "    printf 'customresourcedefinition.apiextensions.k8s.io/%s\\n' \"$3\"\n"
+        "    exit 0\n"
+        "  fi\n"
+        '  if [[ "$args" == *"status.conditions"* ]]; then printf \'True\'; exit 0; fi\n'
+        '  if [[ "$args" == *"spec.versions"* ]]; then printf \'true\'; exit 0; fi\n'
+        '  if [[ "$args" == *"metadata.annotations"* ]]; then\n'
+        '    awk -F\'|\' -v n="$3" \'$1 == n { printf "%s", $2 }\' "$ANNOT_FILE"\n'
+        "    exit 0\n"
+        "  fi\n"
+        "fi\n"
+        'if [[ "$1" == "apply" && "$args" == *"-f -"* ]]; then cat > "$MARKER_CAPTURE"; exit 0; fi\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    kubectl.chmod(0o755)
+    script = scenario_dir / "admin.sh"
+    script.write_text(_render(plan, ["gateway.crds"]).script, encoding="utf-8")
+    script.chmod(0o755)
+    env = {
+        **os.environ,
+        "PATH": f"{bindir}:{os.environ['PATH']}",
+        "KUBECTL_LOG": str(log_file),
+        "MARKER_CAPTURE": str(marker_capture),
+        "ANNOT_FILE": str(annot_file),
+    }
+    result = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, timeout=30)
+    log = log_file.read_text(encoding="utf-8") if log_file.exists() else ""
+    marker = yaml.safe_load(marker_capture.read_text(encoding="utf-8")) if marker_capture.exists() else None
+    return result, log, marker
+
+
+def test_gateway_crds_admin_script_upgrades_outdated_and_blocks_newer_and_skips_unverified(tmp_path):
+    from llm_d_lens.cluster import component_detection
+
+    plan, pinned = _crd_plan_with_gateway_crds()
+    gateway_name = "gateways.gateway.networking.k8s.io"
+    inference_pools = "inferencepools.inference.networking.k8s.io"
+    assert gateway_name in pinned
+    script = _render(plan, ["gateway.crds"]).script
+    assert r"metadata.annotations.gateway\.networking\.k8s\.io/bundle-version" in script
+    assert r"metadata.annotations.inference\.networking\.k8s\.io/bundle-version" in script
+    assert r"metadata.annotations.llm-d\.ai/bundle-version" in script
+    encoded = component_detection._encode_crd_version_map(pinned)
+    install_line = next(
+        line for line in script.splitlines() if line.startswith("lens_component_installed gateway.crds ")
+    )
+    assert f"crdVersions={encoded};" in install_line
+    assert f"requiredCrdVersions={encoded};" in install_line
+    assert "versionVerified=true;versionSource=lens-apply;" in install_line
+
+    older = dict(pinned)
+    older[gateway_name] = "v0.0.1"
+    result, log, marker = _run_gateway_crds_admin_script(tmp_path / "outdated", plan, older)
+    assert result.returncode == 0, result.stderr
+    assert "cannot be used" not in result.stderr
+    assert "--server-side" in log
+    data = marker["data"]
+    assert data["component.gateway.crds.state"] == "installed"
+    assert data["component.gateway.crds.versionVerified"] == "true"
+    assert data["component.gateway.crds.versionSource"] == "lens-apply"
+    assert data["component.gateway.crds.crdVersions"] == encoded
+    assert data["component.gateway.crds.requiredCrdVersions"] == encoded
+
+    newer = dict(pinned)
+    newer[gateway_name] = "v999.0.0"
+    result, log, _marker = _run_gateway_crds_admin_script(tmp_path / "newer", plan, newer)
+    assert result.returncode != 0
+    assert "exists but cannot be used" in result.stderr
+    assert "never downgrades" in result.stderr
+    assert "--server-side" not in log
+
+    unverified = dict(pinned)
+    unverified.pop(inference_pools, None)
+    result, log, marker = _run_gateway_crds_admin_script(tmp_path / "unverified", plan, unverified)
+    assert result.returncode == 0, result.stderr
+    assert "already exists and is healthy; skipping install." in result.stderr
+    assert "--server-side" not in log
+    data = marker["data"]
+    assert data["component.gateway.crds.state"] == "skipped-existing"
+    assert data["component.gateway.crds.versionVerified"] == "false"
+
+
 def test_gateway_repair_handoff_reuses_the_stale_webhook_preflight():
     from llm_d_lens.infrastructure.kubernetes import render_istio_webhook_preflight_function
     from llm_d_lens.model_service.gateway_ops import GatewayOpsService

@@ -104,6 +104,7 @@ def _entry(
     namespace: str | None = LENS_NAMESPACE,
     version: str | None = None,
     required_version: str | None = None,
+    metadata: dict | None = None,
 ) -> dict:
     entry: dict = {"key": key, "state": state}
     if namespace:
@@ -112,7 +113,24 @@ def _entry(
         entry["version"] = version
     if required_version:
         entry["requiredVersion"] = required_version
+    if metadata:
+        entry["metadata"] = dict(metadata)
     return entry
+
+
+def _crd_metadata(
+    spec,
+    *,
+    verified: bool = True,
+    versions: dict[str, str] | None = None,
+) -> dict:
+    pinned = {name: str(version) for name, version in spec.crd_versions if version is not None}
+    return {
+        "crdVersions": dict(versions) if versions is not None else pinned,
+        "requiredCrdVersions": pinned,
+        "versionVerified": verified,
+        "versionSource": "admin-record" if verified else "crd-annotation",
+    }
 
 
 def _record_data(
@@ -135,6 +153,14 @@ def _record_data(
             value = entry.get(field)
             if value:
                 data[f"component.{safe}.{field}"] = str(value)
+        metadata = entry.get("metadata") if isinstance(entry.get("metadata"), dict) else {}
+        for field in ("crdVersions", "requiredCrdVersions"):
+            if metadata.get(field):
+                data[f"component.{safe}.{field}"] = component_detection._encode_crd_version_map(metadata[field])
+        if "versionVerified" in metadata:
+            data[f"component.{safe}.versionVerified"] = "true" if metadata["versionVerified"] is True else "false"
+        if metadata.get("versionSource"):
+            data[f"component.{safe}.versionSource"] = str(metadata["versionSource"])
     for operation_id, state in (operation_states or {}).items():
         data[f"op.{operation_id}.state"] = state
     for pvc_name, source in (storage_sources or {}).items():
@@ -342,12 +368,14 @@ def test_reused_namespace_keeps_cluster_wide_components_satisfied_from_older_rec
     components = {}
     for key in cluster_wide:
         spec = specs[key]
+        metadata = _crd_metadata(spec) if spec.crd_version_required else None
         components[key] = _entry(
             key,
             "skipped-existing",
             namespace=spec.namespace,
             version=spec.required_version,
             required_version=spec.required_version,
+            metadata=metadata,
         )
 
     unknown = {
@@ -373,9 +401,49 @@ def test_reused_namespace_keeps_cluster_wide_components_satisfied_from_older_rec
 
     for key in cluster_wide:
         assert merged[key].is_skipped, key
+    assert merged["gateway.crds"].metadata["versionVerified"] is True
+    assert merged["stack.crds"].metadata["versionVerified"] is True
     # The shared Gateway's authz stays per-record: an entry written for record A
     # must not prove record C even though the top-level record clusterId matches.
     assert merged["gateway.authz"].state == component_detection.COMPONENT_STATE_UNKNOWN
+
+
+@pytest.mark.parametrize("record_kind", ["versionless", "old-pin"])
+def test_crd_record_without_current_pin_proof_is_unverified_skip_not_admin(record_kind):
+    plan = _plan(CLUSTER_C)
+    specs = {spec.key: spec for spec in component_detection.component_specs(plan, cluster_id=CLUSTER_C)}
+    spec = specs["gateway.crds"]
+    pinned = {name: str(version) for name, version in spec.crd_versions if version is not None}
+    if record_kind == "versionless":
+        entry = _entry("gateway.crds", "skipped-existing", namespace=LENS_NAMESPACE)
+    else:
+        old_versions = dict.fromkeys(pinned, "v1.0.0")
+        entry = _entry(
+            "gateway.crds",
+            "skipped-existing",
+            namespace=LENS_NAMESPACE,
+            metadata=_crd_metadata(spec, versions=old_versions),
+        )
+    unknown = {
+        spec.key: component_detection.ComponentDetection(
+            key=spec.key,
+            title=spec.title,
+            state=component_detection.COMPONENT_STATE_UNKNOWN,
+            namespace=spec.namespace,
+        )
+    }
+    merged = component_detection.merge_admin_record_results(
+        unknown,
+        _record_data(CLUSTER_A, {"gateway.crds": entry}),
+        [spec],
+        cluster_id=CLUSTER_C,
+    )
+    result = merged["gateway.crds"]
+    assert result.state == component_detection.COMPONENT_STATE_SKIPPED
+    assert result.is_skipped
+    assert result.metadata["versionVerified"] is False
+    assert result.metadata["requiredCrdVersions"] == pinned
+    assert result.action() == "skip"
 
 
 # ---------------------------------------------------------------------------
@@ -1620,6 +1688,11 @@ class TestAdminPreparedPlainLlmDNamespace:
         assert results["gateway.manifests"].is_skipped
         assert results["gateway.crds"].is_skipped
         assert "API discovery" in (results["gateway.crds"].detail or "")
+        crds = results["gateway.crds"]
+        assert crds.state == component_detection.COMPONENT_STATE_SKIPPED
+        assert crds.metadata["versionVerified"] is False
+        assert crds.metadata["versionSource"] == "api-discovery"
+        assert crds.action() == "skip"
         assert runner.mutations == []
 
     @pytest.mark.asyncio
@@ -2660,6 +2733,7 @@ async def test_scoped_identity_full_lifecycle_never_needs_cluster_scope(monkeypa
             namespace=spec.namespace,
             version=spec.required_version,
             required_version=spec.required_version,
+            metadata=_crd_metadata(spec) if spec.crd_version_required else None,
         )
         for spec in specs
     }

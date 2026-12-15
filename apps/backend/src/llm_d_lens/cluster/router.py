@@ -34,7 +34,7 @@ from llm_d_lens.auth.access import (
 from llm_d_lens.auth.contracts import Principal
 from llm_d_lens.auth.policy import authorize
 from llm_d_lens.auth.settings import get_settings as get_auth_settings
-from llm_d_lens.cluster import gateway_crds, images, registry, repo_downloads, service, sessions
+from llm_d_lens.cluster import component_detection, gateway_crds, images, registry, repo_downloads, service, sessions
 from llm_d_lens.cluster.deployment_source import resolve_cluster_benchmark_source, resolve_cluster_deployment_source
 from llm_d_lens.cluster.egress import (
     EgressBlockedError,
@@ -912,9 +912,10 @@ async def _fresh_component_detections(
     from llm_d_lens.db.dao.cluster import ClusterDao  # noqa: PLC0415
     from llm_d_lens.infrastructure.kubernetes import scoped_runner  # noqa: PLC0415
 
+    specs = component_detection.component_specs(state.plan)
     stored = ClusterDao().get_component_detections(cluster.id)
     if not force:
-        fresh = component_detection.fresh_components(stored, state.plan_hash)
+        fresh = component_detection.fresh_components(stored, state.plan_hash, specs=specs)
         if fresh is not None:
             return fresh
     active = runner or scoped_runner(cluster.id)
@@ -930,6 +931,9 @@ async def _fresh_component_detections(
         persist_record=True,
         handoff_namespaces=(state.plan.handoff.namespace, kubeconfig_namespace),
     )
+    # A verified Lens install can upgrade an unverified skip from a restricted
+    # identity whose kubeconfig cannot read the CRD annotations.
+    results = component_detection.merge_authoritative_results(results, stored, specs)
 
     def _persist(current: dict) -> dict:
         updated = component_detection.detection_payload(results, state.plan_hash, existing=current)
@@ -2059,7 +2063,15 @@ _RECORD_SATISFIABLE_OPERATION_IDS = frozenset(
 # the op state to this cluster id and live detection did not report it absent or
 # unhealthy.
 _RECORD_SATISFIABLE_PREFIXES = ("gateway.provider.", "accelerator.")
-_RECORD_BLOCKED_BY_DETECTION_STATES = frozenset({"absent", "version-mismatch", "version-unknown", "unhealthy"})
+_RECORD_BLOCKED_BY_DETECTION_STATES = frozenset(
+    {
+        component_detection.COMPONENT_STATE_ABSENT,
+        component_detection.COMPONENT_STATE_OUTDATED,
+        component_detection.COMPONENT_STATE_VERSION_MISMATCH,
+        component_detection.COMPONENT_STATE_VERSION_UNKNOWN,
+        component_detection.COMPONENT_STATE_UNHEALTHY,
+    }
+)
 
 
 def _record_may_satisfy(operation: Any) -> bool:

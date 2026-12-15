@@ -1849,9 +1849,14 @@ async def plan_resources(request: Request, body: dict):
         bundle = None
         if not validation["errors"]:
             settings = normalize_guide_settings(guide, body.get("guideSettings", {}))
+            modelserver_workloads = [
+                workload
+                for workload in workload_roles(planned["documents"])
+                if any(container.get("name") == "modelserver" for container in workload["pod"].get("containers", []))
+            ]
             servers = [
                 container
-                for workload in workload_roles(planned["documents"])
+                for workload in modelserver_workloads
                 for container in workload["pod"].get("containers", [])
                 if container.get("name") == "modelserver"
             ]
@@ -1876,6 +1881,7 @@ async def plan_resources(request: Request, body: dict):
                         prefix_routing=body.get("prefixRouting"),
                         slice_routing=ds_settings.get("sliceRouting", "inherit"),
                         precise_routing=precise_composed,
+                        modelserver_pod=modelserver_workloads[0]["pod"] if modelserver_workloads else None,
                     ),
                 )
             except (TypeError, ValueError) as error:
