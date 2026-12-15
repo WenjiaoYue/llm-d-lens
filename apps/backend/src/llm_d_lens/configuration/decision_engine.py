@@ -18,10 +18,13 @@ CAPABILITY_ALIASES = {
     "chunked_prefill": "chunked",
     "pd_disaggregation": "transfer",
     "prefix_routing": "affinity",
+    "predicted_latency_routing": "latency",
     "external_kv_cache": "cache",
     "autoscaling": "scaling",
     "speculative_decoding": "speculation",
 }
+
+AUTOSCALING_PD_REASON = "Off while automatic scaling is on; turn it off to use P/D."
 
 
 CAPABILITIES = (
@@ -157,6 +160,7 @@ PROVIDER_MECHANISMS = {
     "optimized-baseline": set(),
     "pd-disaggregation": {"pd_disaggregation"},
     "precise-prefix-cache-routing": {"prefix_routing"},
+    "predicted-latency-routing": {"predicted_latency_routing"},
     "tiered-prefix-cache": {"external_kv_cache"},
 }
 RUNTIME_MECHANISMS = {"prefix_cache", "chunked_prefill"}
@@ -260,6 +264,8 @@ def aic_pd_preference(predictions, requirements) -> tuple[bool | None, str]:
 def pd_auto_choice(requirements, available_accelerators: int | None = None) -> tuple[bool, str]:
     """Decide whether checked P/D should be attempted; topology and source checks still apply."""
     if "pd_disaggregation" in requirements.forbidden_features:
+        if "autoscaling" in requirements.required_features:
+            return False, AUTOSCALING_PD_REASON
         return False, "Turned off by you."
     if "pd_disaggregation" in requirements.required_features:
         return True, "Required by the request."
@@ -381,7 +387,8 @@ def manual_combinations(candidates, facts, requirements):
             not candidate.deployable
             or candidate.prefill_replicas
             or candidate.native_cpu_cache_gib
-            or candidate.provider_ref not in {"optimized-baseline", "precise-prefix-cache-routing"}
+            or candidate.provider_ref
+            not in {"optimized-baseline", "precise-prefix-cache-routing", "predicted-latency-routing"}
         ):
             continue
         # Reserve at least 75% of observed free host memory for serving and other
@@ -467,13 +474,25 @@ def candidate_requirement_errors(requirements, candidate) -> list[str]:
         errors.append(f"Requires {candidate.required_gpus} accelerators; the hard limit is {budget}.")
     for capability in requirements.forbidden_features:
         if CAPABILITY_ALIASES.get(capability, capability) in mechanism_ids:
-            errors.append(f"{capability} is forbidden by the user.")
+            if capability == "pd_disaggregation" and "autoscaling" in requirements.required_features:
+                errors.append(AUTOSCALING_PD_REASON)
+            else:
+                errors.append(f"{capability} is forbidden by the user.")
     for capability in requirements.required_features:
         identifier = CAPABILITY_ALIASES.get(capability, capability)
         if identifier not in catalog_ids or (
             identifier in {"transfer", "cache", "affinity"} and identifier not in mechanism_ids
         ):
             errors.append(f"{capability} is required but is not established by this provider configuration.")
+    if "autoscaling" in requirements.required_features and candidate.provider_ref not in {
+        "optimized-baseline",
+        "tiered-prefix-cache",
+        "baseline-vllm",
+    }:
+        errors.append(
+            "Automatic scaling requires the baseline combined-serving router and cannot be combined with "
+            f"{candidate.provider_ref}."
+        )
     if {"prefix_cache", "prefix"} & set(requirements.forbidden_features) and mechanisms & {
         "prefix_routing",
         "external_kv_cache",

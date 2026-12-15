@@ -27,7 +27,7 @@ from llm_d_lens.configuration.disaggregated_set import (
 from llm_d_lens.configuration.manifest_facts import _invocation_tokens, workload_roles
 from llm_d_lens.configuration.optimization_policy import resolve_optimization_policy
 from llm_d_lens.core.exceptions import DomainError
-from llm_d_lens.deploy.providers.hardware_profile import pin_runtime_image, resolve_cluster_vllm_image
+from llm_d_lens.deploy.providers.hardware_profile import pin_runtime_image, resolve_cluster_vllm_image, runtime_image
 from llm_d_lens.hardware.registry import all_profiles
 from llm_d_lens.hardware.resolver import (
     deployment_mode,
@@ -51,6 +51,10 @@ from .remote_deploy import RemoteError
 
 router = APIRouter(prefix="/api/guide-planning", include_in_schema=False)
 logger = logging.getLogger(__name__)
+
+# Evaluation/Benchmark runs must stay on a fixed, comparable configuration: workload
+# autoscaling changes replica counts mid-run and invalidates the benchmark's numbers.
+AUTOSCALING_GUIDE_PREFIX = "workload-autoscaling/"
 
 
 class GuideError(Exception):
@@ -376,11 +380,15 @@ def estimate_model(model: str) -> dict:
 
 
 def normalize_guide_settings(guide: str, settings) -> dict:
+    from llm_d_lens.configuration.guide_settings import predicted_latency_mode
+
     if not isinstance(settings, dict):
         raise ValueError("Guide settings must be an object.")
-    if set(settings) - {"cacheCpuGiB", "rdmaNicCount", "routerValues"}:
+    if set(settings) - {"cacheCpuGiB", "rdmaNicCount", "routerValues", "predictedLatencyMode"}:
         raise ValueError("Unknown Guide setting.")
     result = {}
+    if "predictedLatencyMode" in settings:
+        result["predictedLatencyMode"] = predicted_latency_mode(guide, settings)
     for field in ("cacheCpuGiB", "rdmaNicCount"):
         raw = settings.get(field)
         if raw is None or str(raw).strip() == "":
@@ -1353,9 +1361,11 @@ async def source_preview(request: Request, body: dict):
             if not cluster_id and body.get("clusterSessionId"):
                 with contextlib.suppress(ValueError):
                     cluster_id = require_active_session(body["clusterSessionId"]).server_id
-            cluster_vllm_image = resolve_cluster_vllm_image(cluster_id)
-            if cluster_vllm_image:
-                unit["runtimeImage"] = cluster_vllm_image
+            fallback_image = resolve_cluster_vllm_image(cluster_id) or runtime_image(
+                accelerator=(body.get("guideSelection") or {}).get("accelerator") or unit.get("accelerator")
+            )
+            if fallback_image:
+                unit["runtimeImage"] = fallback_image
         rendered = await render_unit(root, inventory, unit)
         return {**rendered, "optimizations": rendered_optimizations(rendered["documents"], inventory["commit"])}
 
@@ -1597,6 +1607,11 @@ async def prepare(request: Request):
     body = await request.json()
     if not all(isinstance(body.get(key), str) and body[key].strip() for key in ("guide", "accelerator", "modelServer")):
         return JSONResponse({"error": "Guide, accelerator and model server are required"}, status_code=400)
+    if str(body.get("guide") or "").startswith(AUTOSCALING_GUIDE_PREFIX):
+        return JSONResponse(
+            {"error": "Workload autoscaling Guides are not available for Evaluation/Benchmark runs."},
+            status_code=400,
+        )
     try:
         manifest = await load_manifests(request, body)
         documents = [document for document in yaml.safe_load_all(manifest["rendered"]) if isinstance(document, dict)]
@@ -1635,7 +1650,9 @@ async def prepare(request: Request):
     "/plan",
     summary="Render a configuration from selected Guide inputs",
     description=(
-        "Render official, local or remote Guide inputs and validate resource and runtime settings. Optional "
+        "Render official, local or remote Guide inputs and validate resource and runtime settings. "
+        "predicted-latency-routing accepts guideSettings.predictedLatencyMode (routing-only by default, "
+        "or slo-aware). Optional "
         "disaggregatedSet selects slices, placementPolicy and soft sliceRouting. Official expectedSourceCommit "
         "rejects source drift. Returns rendered manifests, saved Router inputs and workloadSummary; DS plans with "
         "a cluster session also return sliceCapacity, per-placement Slice ceilings for the rendered roles (an "
@@ -1682,6 +1699,10 @@ async def plan_resources(request: Request, body: dict):
         )
         if not all((guide, accelerator, model_server, model)):
             return finish({"error": "Guide, accelerator, model server, and model are required"}, 400)
+        if guide.startswith(AUTOSCALING_GUIDE_PREFIX):
+            return finish(
+                {"error": "Workload autoscaling Guides are not available for Evaluation/Benchmark runs."}, 400
+            )
         environment = body.get("environment") or {}
         mode = environment.get("kubernetesMode")
         mode = mode if mode in {"auto", "required", "disabled"} else "auto"
@@ -1882,6 +1903,11 @@ async def plan_resources(request: Request, body: dict):
                         slice_routing=ds_settings.get("sliceRouting", "inherit"),
                         precise_routing=precise_composed,
                         modelserver_pod=modelserver_workloads[0]["pod"] if modelserver_workloads else None,
+                        **(
+                            {"latency_mode": settings["predictedLatencyMode"]}
+                            if "predictedLatencyMode" in settings
+                            else {}
+                        ),
                     ),
                 )
             except (TypeError, ValueError) as error:

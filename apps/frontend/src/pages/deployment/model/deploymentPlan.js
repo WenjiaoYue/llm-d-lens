@@ -12,6 +12,13 @@ export function optimizationChoiceState(choice, checked = choice?.checked ?? tru
 }
 
 const ACTIVE_DECISIONS = new Set(['enabled', 'dependency']);
+const isAutoscalingDecision = item => item?.capability_id === 'autoscaling' || item?.capability_id === 'scaling' || String(item?.capability_id || '').startsWith('guide:workload-autoscaling/');
+
+export function isPlanAutoscalingEnabled(plan, run) {
+    if (plan?.source_draft) return plan.source_draft.autoscalingEnabled === true;
+    if (plan?.decisions?.some(item => item.capability_id === 'autoscaling' && ACTIVE_DECISIONS.has(item.status))) return true;
+    return Boolean((plan?.requirements?.required_features || run?.request?.requirements?.required_features || []).includes('autoscaling'));
+}
 
 function optimizationParameters(id, candidate) {
     if (!candidate) return [];
@@ -45,7 +52,7 @@ export function optimizationRows(plan, candidate, mode = 'manual') {
     });
     const selectable = new Set(rows.map(row => row.id));
     // Other optimizations are toggled in the source flow; keep turned-off ones listed so they can be re-enabled.
-    const others = decisions.filter(item => (ACTIVE_DECISIONS.has(item.status) || item.status === 'user_disabled') && !selectable.has(item.capability_id))
+    const others = decisions.filter(item => (ACTIVE_DECISIONS.has(item.status) || item.status === 'user_disabled') && !selectable.has(item.capability_id) && !isAutoscalingDecision(item))
         .map(item => {
             const on = ACTIVE_DECISIONS.has(item.status);
             const option = OPTIMIZATIONS.find(option => option.id === (item.catalog_id || item.capability_id));

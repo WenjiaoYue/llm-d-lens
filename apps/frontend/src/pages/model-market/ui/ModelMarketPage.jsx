@@ -6,13 +6,13 @@ import CatalogModelEditor from './CatalogModelEditor';
 import ModelParametersForm from './ModelParametersForm';
 import { requestJson } from '../../../shared/api/httpClient';
 import { usePolling } from '../../../shared/lib/usePolling';
-import { Badge, Button, EmptyState, Input, ModuleHeader, ModulePage, Panel, Select, Spinner, StorageVolumeSelect, Textarea, ToggleGroup } from '../../../shared/ui';
+import { Badge, Button, Checkbox, EmptyState, Input, ModuleHeader, ModulePage, Panel, Select, Spinner, StorageVolumeSelect, Textarea, ToggleGroup } from '../../../shared/ui';
 import { cn } from '../../../shared/lib/cn';
 import { PickerSelect } from '../../../shared/ui/FormControls';
 import { FormError } from '../../../shared/ui/FormError';
 import { listStorageVolumes } from '../../storage';
 import { listModelCacheEntries } from '../../model-cache';
-import { AgenticDeploymentWorkspace, HIGHLIGHT_DEPLOYMENT_KEY, ManualDeploymentWorkspace, OptimizationChecklist, previewOptimizations, servingArguments } from '../../deployment';
+import { AgenticDeploymentWorkspace, AutoscalingControl, autoscalingRequested, HIGHLIGHT_DEPLOYMENT_KEY, ManualDeploymentWorkspace, OptimizationChecklist, previewOptimizations, requirementsFromRun, servingArguments } from '../../deployment';
 import { useAuth } from '../../auth';
 import { listAIProviders } from '../../ai-providers';
 import { consumePendingModelMarketCluster } from '../model/transfer';
@@ -93,11 +93,14 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
     const [mode, setMode] = useState('manual'), [draft, setDraft] = useState(null);
     const [objective, setObjective] = useState('balanced');
     const [placement, setPlacement] = useState('prefer-same-node'), [placementNode, setPlacementNode] = useState('');
-    const [workload, setWorkload] = useState({ contextLength: '', maxAccelerators: '', concurrency: '', requestRate: '', inputTokens: '', outputTokens: '', ttftMs: '', tpotMs: '' });
+    const [workload, setWorkload] = useState({ contextLength: '', maxAccelerators: '', concurrency: '', requestRate: '', inputTokens: '', outputTokens: '', ttftMs: '', tpotMs: '', requestTtftMs: '', requestTpotMs: '' });
+    const [allowAdmission, setAllowAdmission] = useState(false);
     const [loadTarget, setLoadTarget] = useState('concurrency');
     const [serving, setServing] = useState(() => defaultServing(selected));
     const [planner, setPlanner] = useState({ provider: '', prompt: '' }), [providers, setProviders] = useState([]);
     const [forbidden, setForbidden] = useState([]), [choices, setChoices] = useState([]);
+    const [autoscaling, setAutoscaling] = useState(false);
+    const [workloadInitiallyOpen, setWorkloadInitiallyOpen] = useState(false);
     const [previousPlans, setPreviousPlans] = useState([]);
     const [pendingCluster] = useState(() => consumePendingModelMarketCluster());
     const [hardware, setHardware] = useState(null);
@@ -175,20 +178,55 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
     }, [selected, storage, cluster]);
     useEffect(() => { setCacheReady(false); if (isActive) checkCache(); return () => { cacheRequest.current += 1; }; }, [checkCache, isActive]);
     usePolling(checkCache, { enabled: isActive && Boolean(selected && storage && cluster), intervalMs: 10000 });
-    const choose = model => { setSelected(model); setDescription(''); setDraft(null); setMode('manual'); setPreviousPlans([]); setServing(defaultServing(model)); setForbidden([]); };
+    const choose = model => { setSelected(model); setDescription(''); setDraft(null); setMode('manual'); setPreviousPlans([]); setServing(defaultServing(model)); setForbidden([]); setAllowAdmission(false); setAutoscaling(false); setWorkloadInitiallyOpen(false); };
+    const syncSetupFromRun = run => {
+        if (!run?.request) return;
+        const restored = requirementsFromRun(run);
+        const nextAutoscaling = autoscalingRequested(restored) || Boolean(run.configuration_plan?.source_draft?.autoscalingEnabled);
+        const defaultMaxLen = standardRecommendation(selected, hardware).maxModelLen;
+        const nextWorkload = {
+            contextLength: run.request.max_model_len != null && run.request.max_model_len !== defaultMaxLen ? String(run.request.max_model_len) : '',
+            maxAccelerators: restored.maxAccelerators,
+            concurrency: restored.concurrency,
+            requestRate: restored.requestRate,
+            inputTokens: restored.inputTokens,
+            outputTokens: restored.outputTokens,
+            ttftMs: restored.ttftMs,
+            tpotMs: restored.tpotMs,
+            requestTtftMs: restored.requestTtftMs || '',
+            requestTpotMs: restored.requestTpotMs || '',
+        };
+        const nextAllowAdmission = !nextAutoscaling && Boolean(restored.allowStreamingAdmission);
+        setAutoscaling(nextAutoscaling);
+        setAllowAdmission(nextAllowAdmission);
+        setWorkload(nextWorkload);
+        if (restored.requestRate) setLoadTarget('requestRate');
+        else if (restored.concurrency) setLoadTarget('concurrency');
+        if (OBJECTIVES.some(item => item.value === restored.objective)) setObjective(restored.objective);
+        setForbidden(restored.forbiddenFeatures || []);
+        if (run.request.ai_provider_id || restored.plannerPrompt) {
+            setPlanner(current => ({
+                provider: run.request.ai_provider_id || current.provider,
+                prompt: restored.plannerPrompt,
+            }));
+        }
+        setWorkloadInitiallyOpen(nextAutoscaling || nextAllowAdmission || Object.values(nextWorkload).some(Boolean));
+    };
     const begin = event => {
         event.preventDefault(); setError('');
         if (!cacheReady) { setError('The selected model must be ready in the selected model cache.'); return; }
         const invalid = Object.entries(workload).find(([key, value]) => value !== '' && (key === 'requestRate' ? !(Number(value) > 0) : !/^[1-9]\d*$/.test(String(value))));
         if (invalid) { setError(`${invalid[0]} must be a positive ${invalid[0] === 'requestRate' ? '' : 'whole '}number.`); return; }
+        if (!autoscaling && allowAdmission && !(workload.requestTtftMs && workload.requestTpotMs)) { setError('SLO-aware admission needs both the TTFT and TPOT request budgets.'); return; }
         if (mode === 'agentic' && !planner.provider) { setError('Agentic planning requires an AI provider. Add one under AI Providers, or use Manual.'); return; }
         const plannerPrompt = mode === 'agentic' ? planner.prompt.trim() : '';
         let vllmArguments;
         try { vllmArguments = servingArguments(serving, selected.vllmArguments || []); }
         catch (failure) { setError(failure.message); return; }
         const defaults = standardRecommendation(selected, hardware);
-        const { contextLength, ...limits } = workload;
+        const { contextLength, requestTtftMs, requestTpotMs, ...limits } = workload;
         setDraft({
+            planningAttemptId: crypto.randomUUID(),
             modelCatalogId: selected.id, modelCatalogVersion: selected.version, modelRevision: selected.revision, servingOverrides: { ...serving },
             model: selected.repository, modelTitle: selected.name, modelWeightGiB: selected.weightGiB || selected.sizeGiB,
             deploymentName: name, description, initialObjective: objective, clusterId: cluster, clusterName: clusters.find(item => item.id === cluster)?.name, storageVolumeId: storage, storageVolumeName: volumes.find(item => item.id === storage)?.name,
@@ -198,6 +236,8 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
             initialProvider: mode === 'agentic' ? planner.provider : '',
             initialRequirements: {
                 ...Object.fromEntries(Object.entries(limits).filter(([, value]) => value !== '')),
+                ...(autoscaling ? { requiredFeatures: ['autoscaling'] } : {}),
+                ...(!autoscaling && allowAdmission ? { allowStreamingAdmission: true, requestTtftMs, requestTpotMs } : {}),
                 ...(mode === 'agentic' ? { plannerPrompt } : { forbiddenFeatures: forbidden }),
             },
         });
@@ -235,6 +275,10 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
     };
     const workloadField = (key, label, placeholder) => <label key={key} className="block text-xs font-medium text-theme-text">{label}<Input className="mt-1.5" type="number" min={key === 'requestRate' ? '0.01' : '1'} step={key === 'requestRate' ? 'any' : '1'} value={workload[key]} placeholder={placeholder} onChange={event => setWorkload(current => ({ ...current, [key]: event.target.value }))} /></label>;
     const customCount = Object.values(workload).filter(Boolean).length;
+    const workloadDetail = [
+        autoscaling && 'Automatic scaling on',
+        customCount > 0 && `${customCount} custom value${customCount === 1 ? '' : 's'}`,
+    ].filter(Boolean).join(' · ') || 'Using model and cluster defaults';
     let toolSummary = 'Check model parameters';
     try {
         const effective = new Map(servingArguments(serving).map(item => [item.name, item.value]));
@@ -246,7 +290,11 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
         {!draft && <ModuleHeader icon={Rocket} title="Create deployment" />}
         {!draft && <Button className="self-start" variant="ghost" onClick={() => { setSelected(null); setDraft(null); setPreviousPlans([]); }}><ArrowLeft size={15} />Model Catalog</Button>}
         {!allowed ? <EmptyState title="Your role cannot create deployments" message="Use an existing deployment or request deployment-create permission." action={<Button onClick={() => onNavigate('optimization-deployments')}>Open Deployments</Button>} /> : draft ? <>
-            <Workspace key={`${mode}:${draft.clusterId}:${draft.model}:${draft.deploymentName}:${draft.planningAttemptId || 'initial'}`} mode={mode} embedded draft={draft} onBack={run => { if (run?.id) setPreviousPlans(current => [...current, { mode, draft: { ...draft, resumeRunId: run.id } }]); setDraft(null); }}
+            <Workspace key={`${mode}:${draft.clusterId}:${draft.model}:${draft.deploymentName}:${draft.planningAttemptId || 'initial'}`} mode={mode} embedded draft={draft} onBack={run => {
+                if (run) syncSetupFromRun(run);
+                if (run?.id) setPreviousPlans(current => [...current.filter(item => item.draft?.resumeRunId !== run.id), { mode, draft: { ...draft, resumeRunId: run.id } }]);
+                setDraft(null);
+            }}
                 onSwitchToManual={mode === 'agentic' ? () => { setMode('manual'); setDraft({ ...draft, initialProvider: '', resumeRunId: undefined, planningAttemptId: crypto.randomUUID() }); } : undefined}
                 onRestorePlan={previousPlans.length ? restorePlan : undefined} restoreLabel={restoreLabel} onDeploymentStarted={run => { sessionStorage.setItem(HIGHLIGHT_DEPLOYMENT_KEY, run?.request?.deployment_name || draft.deploymentName); onNavigate('optimization-deployments'); }} />
         </> : <form onSubmit={begin} onInvalid={event => event.target.closest('details')?.setAttribute('open', '')} className="space-y-5">
@@ -313,10 +361,14 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
                     <section className="border-t border-theme-border pt-5">
                     <p className="deployment-section-label">Optional settings</p>
                     <div className="deployment-options mt-3">
-                    <details id="deployment-workload" className="deployment-workload">
+                    <details id="deployment-workload" className="deployment-workload" open={workloadInitiallyOpen || undefined}
+                        onToggle={event => setWorkloadInitiallyOpen(event.currentTarget.open)}>
                         <OptionSummary icon={<SlidersHorizontal size={15} aria-hidden="true" />} title="Workload & limits"
-                            detail={customCount ? `${customCount} custom value${customCount === 1 ? '' : 's'}` : 'Using model and cluster defaults'} />
+                            detail={workloadDetail} />
                         <div className="deployment-workload-body space-y-4">
+                            <WorkloadGroup title="Automatic scaling" hint="Dynamically adjust serving replicas based on live request load.">
+                                <AutoscalingControl checked={autoscaling} onChange={setAutoscaling} />
+                            </WorkloadGroup>
                             <WorkloadGroup title="Limits" hint="Concurrency sizes serving replicas from per-replica KV capacity; QPS is the AIC load target.">
                                 <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
                                     {workloadField('contextLength', 'Context length (tokens)', `${(selected.contextLength ?? 4096).toLocaleString()} (model max)`)}
@@ -338,8 +390,14 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
                                     {workloadField('ttftMs', 'P95 TTFT target (ms)', 'No target')}
                                     {workloadField('tpotMs', 'P95 TPOT target (ms)', 'No target')}
                                 </div>
+                                <Checkbox className="mt-3" label="Allow SLO-aware admission for streaming clients" checked={!autoscaling && allowAdmission} disabled={autoscaling} onChange={event => setAllowAdmission(event.target.checked)} />
+                                <p className="mt-1 text-xs text-theme-muted">{autoscaling ? 'Off while automatic scaling is on; in-flight scaling uses the baseline router.' : 'Lets predicted latency routing reject sheddable requests it cannot serve within the request budgets. This is permission, not a target, and does not enable autoscaling.'}</p>
+                                {!autoscaling && allowAdmission && <div className="mt-3 grid gap-4 sm:grid-cols-2">
+                                    {workloadField('requestTtftMs', 'Request TTFT budget (ms)', 'Required')}
+                                    {workloadField('requestTpotMs', 'Request TPOT budget (ms)', 'Required')}
+                                </div>}
                             </WorkloadGroup>
-                            {customCount > 0 && <Button type="button" size="xs" variant="ghost" onClick={() => setWorkload(Object.fromEntries(Object.keys(workload).map(key => [key, ''])))}>Reset to defaults</Button>}
+                            {(customCount > 0 || autoscaling || allowAdmission) && <Button type="button" size="xs" variant="ghost" onClick={() => { setWorkload(Object.fromEntries(Object.keys(workload).map(key => [key, '']))); setAutoscaling(false); setAllowAdmission(false); }}>Reset to defaults</Button>}
                         </div>
                     </details>
                     {mode === 'manual' && <details id="deployment-optimizations" className="deployment-workload">
@@ -347,7 +405,7 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
                             detail={forbidden.length ? `${forbidden.length} turned off` : 'Core llm-d optimizations on'} />
                         <div className="deployment-workload-body space-y-3">
                             <p className="text-xs text-theme-muted">Checked optimizations are enabled when the topology, hardware and pinned source support them; otherwise the plan reports them as degraded with a reason. Unchecked optimizations are never enabled.</p>
-                            <OptimizationChecklist choices={choices} forbidden={forbidden} onChange={setForbidden} />
+                            <OptimizationChecklist choices={choices} forbidden={forbidden} onChange={setForbidden} locked={autoscaling ? ['pd_disaggregation'] : []} />
                         </div>
                     </details>}
                     <details id="deployment-serving" className="deployment-workload">

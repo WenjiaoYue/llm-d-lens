@@ -20,14 +20,17 @@ import { PASTE_SAFE_SCRIPT_HINT, copyText, wrapScriptForClipboard } from '../../
 import { downloadBlob } from '../../../shared/lib/download';
 import { deploymentPlan, candidatePlan, overviewPlan, optimizationPlan, OPTIMIZATION_STATES } from '../model/deploymentPlan';
 import {
+    autoscalingRequested,
     candidateLabel,
     generateDeploymentNamespacePoolScript,
     namespacePoolHandoff,
     OPTIMIZATION_CONTROLS,
     verifyDeploymentNamespacePool,
+    withAutoscaling,
 } from '../api/agenticDeploymentBackend';
 import { DeploymentPlanGraph } from './DeploymentPlanGraph';
 import DeploymentPlanScene from './DeploymentPlanScene';
+import { AutoscalingControl } from './DeploymentRequirementsForm';
 
 const runtimeFields = [
     ['max_model_len', 'Maximum context tokens', 256, 1048576, 1],
@@ -227,6 +230,10 @@ export function DeploymentPlanReview({ content = '', candidate, model, mode = 'm
                 {settingsTab === 'optimizations' && intentDraft ? <>
                     <p className="text-xs text-theme-muted">Automatic includes applicable compatible optimizations in Manual; Agentic chooses for your goal. Required options must pass checks.</p>
                     {OPTIMIZATION_CONTROLS.filter(([id]) => !focusedCapability || focusedCapability === id).map(([id, label]) => <label key={id} className="block text-sm">{label}<Select className="mt-1" disabled={pd && id === 'external_kv_cache'} title={pd && id === 'external_kv_cache' ? 'CPU KV offload is automatically disabled for P/D deployments.' : undefined} value={pd && id === 'external_kv_cache' ? 'forbidden' : intentDraft.requiredFeatures.includes(id) ? 'required' : intentDraft.forbiddenFeatures.includes(id) ? 'forbidden' : 'auto'} onChange={event => control(id, event.target.value)}><option value="auto">Automatic</option><option value="required">Required</option><option value="forbidden">Disabled</option></Select></label>)}
+                    {(!focusedCapability || focusedCapability === 'autoscaling') && <div className="border-t border-theme-border pt-3">
+                        <AutoscalingControl checked={autoscalingRequested(intentDraft)} disabled={disabled || applying}
+                            onChange={checked => setIntentDraft(current => withAutoscaling(current, checked))} />
+                    </div>}
                     {focusedCapability && <p className="text-xs text-theme-muted">{decisions.find(item => item.capability_id === focusedCapability)?.reason} Use Components for replicas, parallelism and engine parameters. Dependencies are rechecked on apply.</p>}
                     <details><summary className="cursor-pointer text-sm">Optional benefit hints and tradeoffs</summary><div className="mt-3 space-y-3">
                         <p className="text-xs text-theme-muted">These hints inform expected benefit, not technical compatibility. Not specified lets the AI goal or token counts decide.</p>
