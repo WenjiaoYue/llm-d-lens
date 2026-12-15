@@ -11,9 +11,15 @@ export const AUTOSCALING_GUIDE = 'workload-autoscaling/keda-epp';
 
 export function autoscalingPatch(draft, enabled) {
     const selected = draft.selectedGuides || [];
-    return { autoscalingEnabled: enabled, selectedGuides: enabled
-        ? [...new Set([...selected, AUTOSCALING_GUIDE])]
-        : selected.filter(id => !id.startsWith(AUTOSCALING_GUIDE_PREFIX)) };
+    if (!enabled) {
+        return { autoscalingEnabled: false, selectedGuides: selected.filter(id => !id.startsWith(AUTOSCALING_GUIDE_PREFIX)) };
+    }
+    const { latency: _latency, ...overrides } = draft.capabilityOverrides || {};
+    return {
+        autoscalingEnabled: true,
+        selectedGuides: [...new Set([...selected.filter(id => id !== 'predicted-latency-routing'), AUTOSCALING_GUIDE])],
+        ...(draft.capabilityOverrides !== undefined ? { capabilityOverrides: overrides } : {}),
+    };
 }
 
 /** Keep a source-backed serving path when users clear optional selections. */
@@ -87,6 +93,13 @@ export function capabilityTogglePatch(capability, draft) {
         overrides.prefix ??= true;
         return { sourceMode: true, capabilityOverrides: overrides,
             nativeCpuCacheGiB: draft.nativeCpuCacheGiB ?? Number(draft.cacheCpuGiB || createBlueprint().cacheCpuGiB) };
+    }
+    if (capability.id === 'latency' && !capability.enabled) {
+        if (draft.autoscalingEnabled) return null;
+        // Predicted latency routing owns the router; a precise-routing donor cannot be layered onto it.
+        const overrides = { ...draft.capabilityOverrides, latency: true };
+        delete overrides.index;
+        return { sourceMode: true, capabilityOverrides: overrides };
     }
     return { sourceMode: true, capabilityOverrides: { ...draft.capabilityOverrides, [capability.id]: !capability.enabled, ...(capability.id === 'disk-cache' && !capability.enabled ? { cache: true } : {}) } };
 }

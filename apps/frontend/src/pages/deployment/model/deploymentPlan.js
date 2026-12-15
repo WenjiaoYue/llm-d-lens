@@ -52,7 +52,6 @@ export function optimizationRows(plan, candidate, mode = 'manual') {
     });
     const selectable = new Set(rows.map(row => row.id));
     // Other optimizations are toggled in the source flow; keep turned-off ones listed so they can be re-enabled.
-    // Automatic scaling is configured under Workload & limits rather than in the Optimizations table.
     const others = decisions.filter(item => (ACTIVE_DECISIONS.has(item.status) || item.status === 'user_disabled') && !selectable.has(item.capability_id) && !isAutoscalingDecision(item))
         .map(item => {
             const on = ACTIVE_DECISIONS.has(item.status);

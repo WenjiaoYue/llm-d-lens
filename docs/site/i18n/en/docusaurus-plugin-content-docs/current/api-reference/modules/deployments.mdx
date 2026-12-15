@@ -229,6 +229,11 @@ In addition to the Standard serving and active-session fields:
 - `planning_facts.max_candidates`: Agentic retained-candidate limit, 1–10.
   Manual preserves each distinct supported capability family even for a smaller limit.
   Live free resources override client-supplied hardware facts.
+- `planning_facts.streaming_admission`: optional `{ttft_ms, tpot_ms}` positive integers. It is the
+  operator's explicit permission for SLO-aware predicted latency routing to reject sheddable
+  requests; it is never inferred from `ttft_slo_ms`/`tpot_slo_ms` and cannot be combined with
+  `autoscaling` in `requirements.required_features`. Without it, a composition that
+  selects `predicted-latency-slo.values.yaml` returns `409`.
 - `execution_policy.max_total_duration_minutes`: planning deadline, 1–180.
 - `execution_policy.allow_trials`: defaults to false. Enabling it permits a later,
   separately approved `/optimize` request; it never starts testing during planning.
@@ -1390,8 +1395,7 @@ AISimulate recommendations, including replica counts outside the ordinary candid
     `search_complete: false`. Each candidate carries its native `replay_metrics`
     and `engine_configuration`; reproduce those engine settings with the topology.
     Percentile SLOs, global optimality and real-world accuracy are not established.
-    The separately named legacy `/experiments` YAML API is unchanged and is not
-    used by estimate or recommendation.
+    The legacy `/api/v1/aic/experiments` YAML API has been retired.
     Agentic forwards that reason to the frontend error alert for request-rate targets.
     When AIC cannot predict a concurrency target, Agentic and Manual planning continue
     with deterministic candidates whose serving replicas are sized from per-replica

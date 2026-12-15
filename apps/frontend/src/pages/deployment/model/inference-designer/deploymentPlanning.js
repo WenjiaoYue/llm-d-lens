@@ -13,7 +13,8 @@ import { postJson } from '../../../../shared/api/httpClient';
 
 export const catalogCapability = id => ({
     prefix_cache: 'prefix', chunked_prefill: 'chunked', pd_disaggregation: 'transfer',
-    prefix_routing: 'affinity', external_kv_cache: 'cache', autoscaling: 'scaling', speculative_decoding: 'speculation',
+    prefix_routing: 'affinity', predicted_latency_routing: 'latency', external_kv_cache: 'cache',
+    autoscaling: 'scaling', speculative_decoding: 'speculation',
 }[id] || id);
 
 /** Inverse of catalogCapability for the user-selectable optimizations only. */
@@ -92,6 +93,9 @@ export function candidateCompositionDraft(run, candidate, catalog, profile, entr
         },
     };
     if (autoscaling) draft = { ...draft, ...autoscalingPatch(draft, true) };
+    if (guide === 'predicted-latency-routing') {
+        draft.sourceVariables[guide] = { ...draft.sourceVariables[guide], SLO_AWARE: candidate.streaming_admission ? 'true' : 'false' };
+    }
     if (candidate.guide_variant) draft.sourceVariables[guide] = {
         ...draft.sourceVariables[guide], MODEL_SERVER: 'vllm', VARIANT: candidate.guide_variant,
     };

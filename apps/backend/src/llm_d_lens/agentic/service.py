@@ -237,6 +237,8 @@ class AgenticDeploymentService:
             if unknown_mechanisms:
                 raise ValueError("Unsupported capability controls: " + ", ".join(sorted(unknown_mechanisms)))
             if "autoscaling" in requirements.required_features:
+                if request.planning_facts.streaming_admission is not None:
+                    raise ValueError("Automatic scaling cannot be combined with SLO-aware streaming admission.")
                 if "pd_disaggregation" in requirements.required_features or selected_provider == "pd-disaggregation":
                     raise ValueError(
                         "Automatic scaling cannot be combined with Prefill / Decode separation (pd_disaggregation)."
@@ -298,6 +300,9 @@ class AgenticDeploymentService:
             workload = requirements.workload
             if workload.get("concurrency") is not None and workload.get("requestRate") is not None:
                 raise ValueError("Choose concurrency or request rate, not both.")
+            ttft_slo_ms = requirements.performance_targets.get("ttftMs")
+            tpot_slo_ms = requirements.performance_targets.get("tpotMs")
+            streaming_admission = request.planning_facts.streaming_admission
             request = request.model_copy(
                 update={
                     "planner_prompt": request.planner_prompt or f"{requirements.objective} priority.",
@@ -309,8 +314,9 @@ class AgenticDeploymentService:
                         max_num_seqs=request.max_num_seqs,
                         cpu_buffer_gib=0,
                         required_cpu_buffer_gib=0,
-                        ttft_slo_ms=requirements.performance_targets.get("ttftMs"),
-                        tpot_slo_ms=requirements.performance_targets.get("tpotMs"),
+                        ttft_slo_ms=ttft_slo_ms,
+                        tpot_slo_ms=tpot_slo_ms,
+                        streaming_admission=streaming_admission,
                         end_to_end_latency_slo_ms=requirements.performance_targets.get("e2eMs"),
                         use_case=(
                             "long-inputs"

@@ -108,6 +108,11 @@ export function requirementsFromRun(run) {
         maxCandidates: text(request.planning_facts?.max_candidates || DEFAULT_REQUIREMENTS.maxCandidates),
         maxDuration: text(request.execution_policy?.max_total_duration_minutes || DEFAULT_REQUIREMENTS.maxDuration),
         allowTrial: Boolean(request.execution_policy?.allow_trials),
+        ...(request.planning_facts?.streaming_admission ? {
+            allowStreamingAdmission: true,
+            requestTtftMs: text(request.planning_facts.streaming_admission.ttft_ms),
+            requestTpotMs: text(request.planning_facts.streaming_admission.tpot_ms),
+        } : {}),
     };
 }
 
@@ -133,6 +138,9 @@ export function deploymentPlanningRequest(draft, values, clusterSessionId, mode,
     const budget = number('maxAccelerators', true);
     const inputTokens = number('inputTokens', true), outputTokens = number('outputTokens', true);
     const ttft = number('ttftMs', true), tpot = number('tpotMs', true);
+    const scaling = autoscalingRequested(values);
+    const streamingAdmission = !scaling && values.allowStreamingAdmission ? { ttft_ms: number('requestTtftMs'), tpot_ms: number('requestTpotMs') } : null;
+    if (streamingAdmission && Object.values(streamingAdmission).some(value => !Number.isInteger(value) || value < 1 || value > 2147483647)) throw new Error('Streaming admission requires positive integer TTFT and TPOT request budgets.');
     const plannerPrompt = mode === 'agentic' ? (values.plannerPrompt || '').trim() : '';
     if (plannerPrompt.length > 1800) throw new Error('Deployment preference must be at most 1800 characters.');
     if (plannerPrompt && !aiProviderId) throw new Error('Select an AI provider to interpret your goal, or use the structured traffic and limits.');
@@ -141,10 +149,9 @@ export function deploymentPlanningRequest(draft, values, clusterSessionId, mode,
     const prefixReuse = values.prefixReuse === 'unknown' ? null : values.prefixReuse === 'yes';
     // Unspecified prefill-heaviness is derived from mean input/output tokens on the server.
     const workload = { inputTokens, outputTokens, concurrency, requestRate, prefixReuse, prefillHeavy: values.useCase === 'unknown' ? null : prefillHeavy };
-    const scaling = autoscalingRequested(values);
     const required = values.requiredFeatures || [], forbidden = values.forbiddenFeatures || [];
     const pinned = values.providerRef === 'pd-disaggregation';
-    const providerRef = scaling && pinned ? '' : values.providerRef;
+    const providerRef = scaling && ['pd-disaggregation', 'predicted-latency-routing', 'precise-prefix-cache-routing'].includes(values.providerRef) ? '' : values.providerRef;
     return {
         model: draft.model, deployment_name: draft.deploymentName, description: draft.description || '',
         cluster_session_id: clusterSessionId, storage_type: 'model-cache', storage_volume_id: draft.storageVolumeId,
@@ -165,6 +172,7 @@ export function deploymentPlanningRequest(draft, values, clusterSessionId, mode,
             hardware_capacity_mode: 'free', context_length: draft.contextLength,
             operator_preference: values.objective, max_candidates: mode === 'manual' ? 10 : maxCandidates,
             ttft_slo_ms: ttft, tpot_slo_ms: tpot,
+            ...(streamingAdmission ? { streaming_admission: streamingAdmission } : {}),
             use_case: values.useCase === 'unknown' ? 'general-chat' : values.useCase,
             workload_profile: {
                 mean_input_tokens: inputTokens,

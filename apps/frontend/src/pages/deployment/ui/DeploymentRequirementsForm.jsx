@@ -14,7 +14,7 @@ export function AutoscalingControl({ checked = false, onChange, disabled = false
             variant="card"
             className={className}
             label="Automatic scaling (in-flight signal)"
-            description="Scales the combined-serving pool with KEDA on in-flight requests; turns off Prefill / Decode separation. Requires KEDA and Prometheus in the cluster."
+            description="Scales the combined-serving pool with KEDA on in-flight requests; turns off Prefill / Decode separation and predicted latency routing. Requires KEDA and Prometheus in the cluster."
             badge={<Badge size="xs" tone={checked ? 'info' : 'neutral'}>{checked ? 'KEDA · On' : 'Off'}</Badge>}
             checked={checked}
             disabled={disabled}
@@ -102,6 +102,12 @@ export function DeploymentRequirementsForm({ mode = 'manual', initialValue, onSu
                         {number('tpotMs', 'P95 TPOT (ms)', 'No target')}
                     </div>
                     <p className="mt-2 text-xs text-theme-muted">These are requirements, not predicted results. Blank targets stay unspecified.</p>
+                    <Checkbox label="Allow SLO-aware admission for streaming clients" checked={!autoscaling && Boolean(value.allowStreamingAdmission)} disabled={autoscaling} onChange={event => setValue(current => ({ ...current, allowStreamingAdmission: event.target.checked }))} />
+                    {autoscaling && <p className="mt-1 text-xs text-theme-muted">Off while automatic scaling is on; in-flight scaling uses the baseline router.</p>}
+                    {!autoscaling && value.allowStreamingAdmission && <div className="mt-3 grid gap-4 md:grid-cols-2">
+                        {number('requestTtftMs', 'Request TTFT budget (ms)', 'Required', 2147483647)}
+                        {number('requestTpotMs', 'Request TPOT budget (ms)', 'Required', 2147483647)}
+                    </div>}
                 </details>
                 {mode === 'manual' && <details open={Boolean(value.forbiddenFeatures?.length)}>
                     <summary className="cursor-pointer text-sm font-medium">Optimizations <span className="font-normal text-theme-muted">/ {value.forbiddenFeatures?.length ? `${value.forbiddenFeatures.length} turned off` : 'all on'}</span></summary>
