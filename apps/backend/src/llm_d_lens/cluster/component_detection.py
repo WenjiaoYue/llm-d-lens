@@ -44,10 +44,16 @@ from llm_d_lens.infrastructure.kubernetes import (
 )
 from llm_d_lens.infrastructure.process import CommandResult
 from llm_d_lens.model_service.gateway_providers import (
+    AUTHZ_SERVICE_NAME,
+    AUTHZ_SERVICE_PORT,
+    AUTHZ_TLS_DR_NAME,
+    authz_destination_rule_matches,
+    authz_endpoints_match,
     authz_path_cluster_id,
     authz_policy_matches_cluster,
     authz_policy_paths,
     authz_policy_targets_gateway,
+    authz_service_matches,
 )
 from llm_d_lens.versions import LWS_NAMESPACE
 
@@ -246,6 +252,10 @@ class DetectionSpec:
     #: Legacy ``cluster/<id>`` authorize-path ids a reused ext_authz policy may
     #: still carry; accepted only when they are not live cluster records.
     legacy_cluster_ids: tuple[str, ...] = ()
+    #: Desired ext_authz backend host/port and TLS mode for drift checks.
+    authz_host: str | None = None
+    authz_port: int | None = None
+    authz_tls_insecure: bool = False
     #: Satellite-storage detection: the expected satellite PVC name, the volume
     #: id plus recorded adoption aliases accepted as its owner label, and every
     #: pool namespace the plan will have.
@@ -1750,6 +1760,10 @@ def _gateway_authz_spec(plan: Any, *, cluster_id: str | None = None) -> Detectio
             legacy_ids = legacy_authz_cluster_ids(cluster_id)
         except Exception:  # noqa: BLE001 - alias reuse must not break detection
             legacy_ids = ()
+    from llm_d_lens.model_service.gateway_ops import resolve_authz_endpoint  # noqa: PLC0415
+    from llm_d_lens.model_service.gateway_providers import authz_tls_insecure_enabled  # noqa: PLC0415
+
+    authz_host, authz_port = resolve_authz_endpoint(getattr(gateway, "authz_host", None))
     return DetectionSpec(
         key="gateway.authz",
         title="Gateway ext_authz",
@@ -1762,6 +1776,9 @@ def _gateway_authz_spec(plan: Any, *, cluster_id: str | None = None) -> Detectio
         service_name_contains=("lens-authz",),
         legacy_cluster_ids=legacy_ids,
         managed_namespace=True,
+        authz_host=authz_host,
+        authz_port=authz_port,
+        authz_tls_insecure=authz_tls_insecure_enabled(),
     )
 
 
@@ -3734,27 +3751,79 @@ async def _detect_gateway(inventory: _Inventory, spec: DetectionSpec) -> Compone
     )
 
 
+def _authz_exact_item(
+    items: Sequence[Mapping[str, Any]] | None,
+    spec: DetectionSpec,
+    *,
+    name: str = AUTHZ_SERVICE_NAME,
+) -> Mapping[str, Any] | None:
+    """The exact authz object in the lens namespace, not a name-matching decoy."""
+    if items is None:
+        return None
+    for item in items:
+        metadata = item.get("metadata") or {}
+        if (
+            str(metadata.get("name") or "") == name
+            and str(metadata.get("namespace") or spec.namespace) == spec.namespace
+        ):
+            return item
+    return None
+
+
 async def _authz_service_ready(inventory: _Inventory, spec: DetectionSpec) -> bool | None:
     """Whether the namespace-local ``lens-authz`` Service has ready endpoints."""
     services = await inventory.load_services_in(spec.namespace)
     endpoints = await inventory.load_endpoints_in(spec.namespace)
     if services is None or endpoints is None:
         return None
-    matched = {
-        str((item.get("metadata") or {}).get("name") or "")
-        for item in services
-        if str((item.get("metadata") or {}).get("namespace") or spec.namespace) == spec.namespace
-        and any(token in str((item.get("metadata") or {}).get("name") or "") for token in spec.service_name_contains)
-    }
-    if not matched:
+    if _authz_exact_item(services, spec) is None:
         return False
-    ready = {
-        str((item.get("metadata") or {}).get("name") or "")
-        for item in endpoints
-        if str((item.get("metadata") or {}).get("namespace") or spec.namespace) == spec.namespace
-        and any((subset or {}).get("addresses") for subset in (item.get("subsets") or ()))
-    }
-    return any(name in ready for name in matched)
+    endpoints_item = _authz_exact_item(endpoints, spec)
+    if endpoints_item is None:
+        return False
+    return any((subset or {}).get("addresses") for subset in (endpoints_item.get("subsets") or ()))
+
+
+def _authz_stale_detection(spec: DetectionSpec, reasons: Sequence[str]) -> ComponentDetection:
+    return ComponentDetection(
+        key=spec.key,
+        title=spec.title,
+        state=COMPONENT_STATE_ABSENT,
+        namespace=spec.namespace,
+        detail=f"Existing Gateway ext_authz backend is stale ({', '.join(reasons)}); Lens re-applies it.",
+    )
+
+
+async def _authz_backend_drift_reasons(inventory: _Inventory, spec: DetectionSpec) -> list[str]:
+    """Readable backend resources that do not match the desired host/port; unreadable reads are skipped."""
+    desired_host = str(spec.authz_host or "").strip()
+    desired_port = spec.authz_port
+    if not desired_host or desired_port is None:
+        return []
+    reasons: list[str] = []
+    services = await inventory.load_services_in(spec.namespace)
+    if services is not None:
+        service = _authz_exact_item(services, spec)
+        if service is None:
+            reasons.append("Service missing")
+        elif not authz_service_matches(service, desired_port=desired_port):
+            reasons.append("Service targetPort")
+    endpoints = await inventory.load_endpoints_in(spec.namespace)
+    if endpoints is not None:
+        endpoints_item = _authz_exact_item(endpoints, spec)
+        if endpoints_item is None:
+            reasons.append("Endpoints missing")
+        elif not authz_endpoints_match(endpoints_item, desired_host=desired_host, desired_port=desired_port):
+            reasons.append("Endpoints host/port")
+    if spec.api_group == "networking.istio.io":
+        rules = await inventory.load_resources_in(spec.namespace, "destinationrules", api_group=spec.api_group)
+        if rules is not None:
+            rule = _authz_exact_item(rules, spec, name=AUTHZ_TLS_DR_NAME)
+            if not authz_destination_rule_matches(
+                rule, namespace=spec.namespace, tls_insecure=bool(spec.authz_tls_insecure)
+            ):
+                reasons.append("DestinationRule TLS")
+    return reasons
 
 
 _AUTHZ_PROVIDER_BY_API_GROUP = {
@@ -3935,6 +4004,9 @@ async def _detect_authz(
                 )
                 for policy in preferred_policies
             ):
+                drift = await _authz_backend_drift_reasons(inventory, spec)
+                if drift:
+                    return _authz_stale_detection(spec, drift)
                 metadata: dict[str, Any] = {}
                 if gateway_uid:
                     metadata["gatewayUid"] = gateway_uid
@@ -3958,6 +4030,9 @@ async def _detect_authz(
                     "the administrator script re-renders it."
                 ),
             )
+        drift = await _authz_backend_drift_reasons(inventory, spec)
+        if drift:
+            return _authz_stale_detection(spec, drift)
         return ComponentDetection(
             key=spec.key,
             title=spec.title,
@@ -3965,6 +4040,10 @@ async def _detect_authz(
             namespace=spec.namespace,
             detail=_unknown_detail(spec, "the Gateway ext_authz policy"),
         )
+    # Readable backend drift still forces re-apply, even if a record exists.
+    drift = await _authz_backend_drift_reasons(inventory, spec)
+    if drift:
+        return _authz_stale_detection(spec, drift)
     if service_ready is None:
         return ComponentDetection(
             key=spec.key,
@@ -3973,9 +4052,7 @@ async def _detect_authz(
             namespace=spec.namespace,
             detail=_unknown_detail(spec, "the Gateway ext_authz resources"),
         )
-    # The policy is unreadable. A same-cluster administrator record may prove it
-    # later in merge_admin_record_results; without that, plan the install so the
-    # administrator can re-render the policy with the current cluster id.
+    # An administrator record may prove it later; otherwise plan the install.
     return ComponentDetection(
         key=spec.key,
         title=spec.title,
@@ -6518,6 +6595,103 @@ def _render_lws_controller_detection(spec: DetectionSpec) -> list[str]:
     ]
 
 
+def _authz_drift_bash_lines(spec: DetectionSpec) -> list[str]:
+    """Generated bash checks (if-body indented, safe under ``set -e`` and Bash 3.2) for stale authz backend."""
+    service_ports_path = '{range .spec.ports[*]}{.port}{"|"}{.targetPort}{"\\n"}{end}'
+    endpoints_path = (
+        '{range .subsets[*]}{"A"}{range .addresses[*]}{" "}{.ip}{" "}{.hostname}{end}{"\\n"}'
+        '{"P"}{range .ports[*]}{" "}{.port}{end}{"\\n"}{end}'
+    )
+    not_found_pattern = (
+        "notfound|could not find the requested resource|doesn.t have a resource type|no matches for kind"
+    )
+    lines = [
+        '    drift=0; drift_reason=""',
+        "    drift_ok=0",
+        '    if drift_service_raw="$(kubectl get service "$authz_service_name" -n "$ns" '
+        f"-o jsonpath='{service_ports_path}' 2>&1)\"; then",
+        "      drift_service_rc=0",
+        "    else",
+        "      drift_service_rc=$?",
+        "    fi",
+        '    if [[ "$drift_service_rc" == "0" ]]; then',
+        '      while IFS="|" read -r drift_row_port drift_row_target; do',
+        '        [[ -n "$drift_row_port" ]] || continue',
+        '        drift_row_effective="$drift_row_target"',
+        '        if [[ -z "$drift_row_effective" ]]; then drift_row_effective="$drift_row_port"; fi',
+        f'        if [[ "$drift_row_port" == "{AUTHZ_SERVICE_PORT}" && "$drift_row_effective" == "$authz_desired_port" ]]; then drift_ok=1; fi',
+        '      done <<< "$drift_service_raw"',
+        '      if [[ "$drift_ok" != "1" ]]; then drift=1; drift_reason="Service targetPort"; fi',
+        f"    elif grep -qiE '{not_found_pattern}' <<< \"$drift_service_raw\"; then",
+        '      drift=1; drift_reason="${drift_reason:+$drift_reason, }Service missing"',
+        "    fi",
+        "    drift_ok=0; drift_subset_host=0; drift_subset_port=0",
+        '    if drift_endpoints_raw="$(kubectl get endpoints "$authz_service_name" -n "$ns" '
+        f"-o jsonpath='{endpoints_path}' 2>&1)\"; then",
+        "      drift_endpoints_rc=0",
+        "    else",
+        "      drift_endpoints_rc=$?",
+        "    fi",
+        '    if [[ "$drift_endpoints_rc" == "0" ]]; then',
+        "      while IFS= read -r drift_row; do",
+        '        case "$drift_row" in',
+        "          A*) drift_subset_host=0; drift_subset_port=0",
+        '            if [[ " ${drift_row#A} " == *" ${authz_desired_host} "* ]]; then drift_subset_host=1; fi ;;',
+        "          P*) drift_subset_port=0",
+        '            if [[ " ${drift_row#P} " == *" ${authz_desired_port} "* ]]; then drift_subset_port=1; fi',
+        '            if [[ "$drift_subset_host" == "1" && "$drift_subset_port" == "1" ]]; then drift_ok=1; fi ;;',
+        "        esac",
+        '      done <<< "$drift_endpoints_raw"',
+        '      if [[ "$drift_ok" != "1" ]]; then drift=1; drift_reason="${drift_reason:+$drift_reason, }Endpoints host/port"; fi',
+        f"    elif grep -qiE '{not_found_pattern}' <<< \"$drift_endpoints_raw\"; then",
+        '      drift=1; drift_reason="${drift_reason:+$drift_reason, }Endpoints missing"',
+        "    fi",
+    ]
+    if spec.api_group == "networking.istio.io":
+        dr_path = (
+            '{"DR"}{.spec.host}{"|"}{.spec.trafficPolicy.tls.mode}{"|"}{.spec.trafficPolicy.tls.insecureSkipVerify}'
+        )
+        lines.extend(
+            [
+                '    drift_dr_expected="$authz_service_name.$ns.svc.cluster.local"',
+                "    drift_dr_present=0; drift_dr_unreadable=0",
+                "    drift_dr_host=''; drift_dr_mode=''; drift_dr_skip=''; drift_dr_line=''",
+                '    if drift_dr_raw="$(kubectl get destinationrule "$authz_dr_name" -n "$ns" '
+                f"-o jsonpath='{dr_path}' 2>&1)\"; then",
+                "      drift_dr_rc=0",
+                "    else",
+                "      drift_dr_rc=$?",
+                "    fi",
+                '    if [[ "$drift_dr_rc" == "0" ]]; then',
+                "      drift_dr_line=\"$(printf '%s\\n' \"$drift_dr_raw\" | grep -m1 '^DR' || true)\"",
+                '      if [[ -n "$drift_dr_line" ]]; then',
+                "        drift_dr_present=1",
+                '        IFS="|" read -r drift_dr_host drift_dr_mode drift_dr_skip <<< "${drift_dr_line#DR}"',
+                "      fi",
+                f"    elif grep -qiE '{not_found_pattern}' <<< \"$drift_dr_raw\"; then",
+                "      drift_dr_present=0",
+                "    else",
+                "      drift_dr_unreadable=1",
+                "    fi",
+                '    if [[ "$drift_dr_unreadable" != "1" ]]; then',
+                "      drift_ok=0",
+                '      if [[ "$authz_tls_insecure" == "1" ]]; then',
+                '        if [[ "$drift_dr_present" == "1" && "$drift_dr_host" == "$drift_dr_expected" && "$drift_dr_mode" == "SIMPLE" && "$drift_dr_skip" == "true" ]]; then drift_ok=1; fi',
+                "      else",
+                '        if [[ "$drift_dr_present" != "1" ]]; then',
+                "          drift_ok=1",
+                "        else",
+                "          drift_dr_mode_upper=\"$(printf '%s' \"$drift_dr_mode\" | tr '[:lower:]' '[:upper:]')\"",
+                '          if [[ "$drift_dr_host" == "$drift_dr_expected" && ( -z "$drift_dr_mode" || "$drift_dr_mode_upper" == "DISABLE" ) ]]; then drift_ok=1; fi',
+                "        fi",
+                "      fi",
+                '      if [[ "$drift_ok" != "1" ]]; then drift=1; drift_reason="${drift_reason:+$drift_reason, }DestinationRule TLS"; fi',
+                "    fi",
+            ]
+        )
+    return lines
+
+
 def _render_detection_function(spec: DetectionSpec, *, cluster_id: str | None = None) -> list[str]:
     function = _bash_function_name(spec.key)
     required = _bash_quote(spec.required_version or "")
@@ -7034,18 +7208,57 @@ def _render_detection_function(spec: DetectionSpec, *, cluster_id: str | None = 
         )
         jsonpath = _AUTHZ_POLICY_BASH_JSONPATH.get(str(spec.api_group or ""))
         legacy_ids = _bash_quote(" ".join(str(item) for item in spec.legacy_cluster_ids if item))
+        desired_host = str(spec.authz_host or "").strip()
+        desired_port = spec.authz_port
+        drift_enabled = bool(desired_host) and desired_port is not None
+        drift_checks = _authz_drift_bash_lines(spec) if drift_enabled else []
         lines.extend(
             [
-                f"  local policy={policy} target={target} legacy_ids={legacy_ids} legacy_id='' matched_legacy=0",
+                f"  local policy={policy} target={target} legacy_ids={legacy_ids} legacy_id='' matched_legacy=0"
+                f" authz_service_name={_bash_quote(AUTHZ_SERVICE_NAME)} authz_dr_name={_bash_quote(AUTHZ_TLS_DR_NAME)}"
+                f" authz_desired_host={_bash_quote(desired_host)}"
+                f" authz_desired_port={_bash_quote('' if desired_port is None else str(desired_port))}"
+                f" authz_tls_insecure={_bash_quote('1' if spec.authz_tls_insecure else '0')}",
                 '  found="$(kubectl get "$target" -n "$ns" -o jsonpath=\'{range .items[*]}{.metadata.name}{"\\n"}{end}\' '
                 '2>/dev/null | grep -Fx "$policy" || true)"',
                 '  service="$(kubectl get services -n "$ns" -o jsonpath=\'{range .items[*]}{.metadata.name}{"\\n"}{end}\' '
                 '2>/dev/null | grep -Fim1 lens-authz || true)"',
             ]
         )
+        if drift_enabled:
+            drift_locals = (
+                "  local drift=0 drift_reason='' drift_service_raw='' drift_service_rc=0"
+                " drift_endpoints_raw='' drift_endpoints_rc=0 drift_ok=0 drift_row='' drift_row_port=''"
+                " drift_row_target='' drift_row_effective='' drift_subset_host=0 drift_subset_port=0"
+            )
+            if spec.api_group == "networking.istio.io":
+                drift_locals += (
+                    " drift_dr_raw='' drift_dr_rc=0 drift_dr_unreadable=0 drift_dr_present=0 drift_dr_host=''"
+                    " drift_dr_mode='' drift_dr_skip='' drift_dr_expected='' drift_dr_mode_upper=''"
+                    " drift_dr_line=''"
+                )
+            lines.append(drift_locals)
         if cluster_id and jsonpath:
             # Same predicate as live detection: the policy's authorize path must
             # carry this Lens cluster record's id, not an earlier record's id.
+            if drift_enabled:
+                skip_lines = [
+                    *drift_checks,
+                    '    if [[ "$drift" == "1" ]]; then',
+                    '      LENS_DETECT_STATE="absent"',
+                    '      LENS_DETECT_DETAIL="Existing Gateway ext_authz backend is stale ($drift_reason); Lens re-applies it"',
+                    "    else",
+                    '      LENS_DETECT_STATE="skipped-existing"',
+                    '      LENS_DETECT_DETAIL="Existing Gateway ext_authz $ns/$policy is reused"',
+                    '      if [[ -n "$legacy_ids" ]]; then LENS_DETECT_META="legacyAuthzClusterIds=${legacy_ids// /,};"; fi',
+                    "    fi",
+                ]
+            else:
+                skip_lines = [
+                    '    LENS_DETECT_STATE="skipped-existing"',
+                    '    LENS_DETECT_DETAIL="Existing Gateway ext_authz $ns/$policy is reused"',
+                    '    if [[ -n "$legacy_ids" ]]; then LENS_DETECT_META="legacyAuthzClusterIds=${legacy_ids// /,};"; fi',
+                ]
             lines.extend(
                 [
                     '  local policy_paths="" current=0 path=""',
@@ -7073,9 +7286,7 @@ def _render_detection_function(spec: DetectionSpec, *, cluster_id: str | None = 
                     '    done <<< "$policy_paths"',
                     "  fi",
                     '  if [[ -n "$found" && -n "$service" && "$current" == 1 ]]; then',
-                    '    LENS_DETECT_STATE="skipped-existing"',
-                    '    LENS_DETECT_DETAIL="Existing Gateway ext_authz $ns/$policy is reused"',
-                    '    if [[ -n "$legacy_ids" ]]; then LENS_DETECT_META="legacyAuthzClusterIds=${legacy_ids// /,};"; fi',
+                    *skip_lines,
                     "  else",
                     '    LENS_DETECT_STATE="absent"',
                     '    if [[ -n "$found" && -n "$service" ]]; then',
@@ -7085,16 +7296,34 @@ def _render_detection_function(spec: DetectionSpec, *, cluster_id: str | None = 
                 ]
             )
         else:
-            lines.extend(
-                [
-                    '  if [[ -n "$found" && -n "$service" ]]; then',
-                    '    LENS_DETECT_STATE="skipped-existing"',
-                    '    LENS_DETECT_DETAIL="Existing Gateway ext_authz $ns/$policy is reused"',
-                    "  else",
-                    '    LENS_DETECT_STATE="absent"',
-                    "  fi",
-                ]
-            )
+            if drift_enabled:
+                lines.extend(
+                    [
+                        '  if [[ -n "$found" && -n "$service" ]]; then',
+                        *drift_checks,
+                        '    if [[ "$drift" == "1" ]]; then',
+                        '      LENS_DETECT_STATE="absent"',
+                        '      LENS_DETECT_DETAIL="Existing Gateway ext_authz backend is stale ($drift_reason); Lens re-applies it"',
+                        "    else",
+                        '      LENS_DETECT_STATE="skipped-existing"',
+                        '      LENS_DETECT_DETAIL="Existing Gateway ext_authz $ns/$policy is reused"',
+                        "    fi",
+                        "  else",
+                        '    LENS_DETECT_STATE="absent"',
+                        "  fi",
+                    ]
+                )
+            else:
+                lines.extend(
+                    [
+                        '  if [[ -n "$found" && -n "$service" ]]; then',
+                        '    LENS_DETECT_STATE="skipped-existing"',
+                        '    LENS_DETECT_DETAIL="Existing Gateway ext_authz $ns/$policy is reused"',
+                        "  else",
+                        '    LENS_DETECT_STATE="absent"',
+                        "  fi",
+                    ]
+                )
         lines.append(
             '  if [[ -n "${GATEWAY_UID:-}" ]]; then LENS_DETECT_META="${LENS_DETECT_META}gatewayUid=$GATEWAY_UID;"; fi'
         )

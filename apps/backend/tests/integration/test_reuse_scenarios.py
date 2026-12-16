@@ -253,7 +253,25 @@ def _authz_runner(path_prefix: str):
                 return CommandResult(
                     tuple(argv),
                     0,
-                    json.dumps({"items": [{"metadata": {"name": "lens-authz", "namespace": LENS_NAMESPACE}}]}),
+                    json.dumps(
+                        {
+                            "items": [
+                                {
+                                    "metadata": {"name": "lens-authz", "namespace": LENS_NAMESPACE},
+                                    "spec": {
+                                        "ports": [
+                                            {
+                                                "name": "http",
+                                                "port": 8081,
+                                                "targetPort": 8084,
+                                                "protocol": "TCP",
+                                            }
+                                        ]
+                                    },
+                                }
+                            ]
+                        }
+                    ),
                     "",
                 )
             if argv[:3] == ["kubectl", "get", "endpoints"]:
@@ -265,7 +283,12 @@ def _authz_runner(path_prefix: str):
                             "items": [
                                 {
                                     "metadata": {"name": "lens-authz", "namespace": LENS_NAMESPACE},
-                                    "subsets": [{"addresses": [{"ip": "10.0.0.9"}], "ports": [{"port": 8084}]}],
+                                    "subsets": [
+                                        {
+                                            "addresses": [{"ip": "10.0.0.9"}],
+                                            "ports": [{"name": "http", "port": 8084, "protocol": "TCP"}],
+                                        }
+                                    ],
                                 }
                             ]
                         }
@@ -280,7 +303,8 @@ def _authz_runner(path_prefix: str):
 
 
 @pytest.mark.asyncio
-async def test_reused_namespace_gateway_authz_policy_path_must_belong_to_the_current_record():
+async def test_reused_namespace_gateway_authz_policy_path_must_belong_to_the_current_record(monkeypatch):
+    monkeypatch.setattr(hostinfo, "current_serving_port", lambda: 8084)
     plan = _plan(CLUSTER_C)
 
     stale = await component_detection.detect_components(
@@ -824,7 +848,25 @@ def _legacy_authz_runner(namespace: str, old_id: str, *, policy_readable: bool =
                 return CommandResult(
                     tuple(argv),
                     0,
-                    json.dumps({"items": [{"metadata": {"name": "lens-authz", "namespace": namespace}}]}),
+                    json.dumps(
+                        {
+                            "items": [
+                                {
+                                    "metadata": {"name": "lens-authz", "namespace": namespace},
+                                    "spec": {
+                                        "ports": [
+                                            {
+                                                "name": "http",
+                                                "port": 8081,
+                                                "targetPort": 8084,
+                                                "protocol": "TCP",
+                                            }
+                                        ]
+                                    },
+                                }
+                            ]
+                        }
+                    ),
                     "",
                 )
             if argv[:3] == ["kubectl", "get", "endpoints"]:
@@ -836,7 +878,12 @@ def _legacy_authz_runner(namespace: str, old_id: str, *, policy_readable: bool =
                             "items": [
                                 {
                                     "metadata": {"name": "lens-authz", "namespace": namespace},
-                                    "subsets": [{"addresses": [{"ip": "10.0.0.9"}], "ports": [{"port": 8084}]}],
+                                    "subsets": [
+                                        {
+                                            "addresses": [{"ip": "10.0.0.9"}],
+                                            "ports": [{"name": "http", "port": 8084, "protocol": "TCP"}],
+                                        }
+                                    ],
                                 }
                             ]
                         }
@@ -911,7 +958,25 @@ async def test_draft_reusing_a_uid_keyed_authz_policy_needs_no_admin_op(monkeypa
                 return CommandResult(
                     tuple(argv),
                     0,
-                    json.dumps({"items": [{"metadata": {"name": "lens-authz", "namespace": namespace}}]}),
+                    json.dumps(
+                        {
+                            "items": [
+                                {
+                                    "metadata": {"name": "lens-authz", "namespace": namespace},
+                                    "spec": {
+                                        "ports": [
+                                            {
+                                                "name": "http",
+                                                "port": 8081,
+                                                "targetPort": 8084,
+                                                "protocol": "TCP",
+                                            }
+                                        ]
+                                    },
+                                }
+                            ]
+                        }
+                    ),
                     "",
                 )
             if argv[:3] == ["kubectl", "get", "endpoints"]:
@@ -923,7 +988,12 @@ async def test_draft_reusing_a_uid_keyed_authz_policy_needs_no_admin_op(monkeypa
                             "items": [
                                 {
                                     "metadata": {"name": "lens-authz", "namespace": namespace},
-                                    "subsets": [{"addresses": [{"ip": "10.0.0.9"}], "ports": [{"port": 8084}]}],
+                                    "subsets": [
+                                        {
+                                            "addresses": [{"ip": "10.0.0.9"}],
+                                            "ports": [{"name": "http", "port": 8084, "protocol": "TCP"}],
+                                        }
+                                    ],
                                 }
                             ]
                         }
@@ -1188,6 +1258,190 @@ def test_gateway_authz_operation_is_a_permission_driven_lens_fallback(monkeypatc
     assert authz.lens_fallback is True
     rendered = "\n".join(json.dumps(document) for document in authz.apply.manifests)
     assert "__LENS_GATEWAY_UID__" in rendered
+
+
+def _drifted_authz_runner(
+    cluster_id: str,
+    *,
+    stale_port: int = 3003,
+    authz_host: str = "10.0.0.9",
+    live_uid: str = "11111111-1111-1111-1111-111111111111",
+):
+    """Live authz policy matches the record but its Service/Endpoints point at an old port."""
+    namespace = LENS_NAMESPACE
+    policy = {
+        "metadata": {"name": "lens-inference-gateway-authz", "namespace": namespace},
+        "spec": {
+            "workloadSelector": {"labels": {"gateway.networking.k8s.io/gateway-name": "lens-inference-gateway"}},
+            "configPatches": [
+                {
+                    "patch": {
+                        "value": {
+                            "typed_config": {
+                                "http_service": {
+                                    "path_prefix": f"/api/v1/internal/model-gateway/authorize/cluster/{cluster_id}"
+                                }
+                            }
+                        }
+                    }
+                }
+            ],
+        },
+    }
+    service = {
+        "metadata": {"name": "lens-authz", "namespace": namespace},
+        "spec": {"ports": [{"name": "http", "port": 8081, "targetPort": stale_port, "protocol": "TCP"}]},
+    }
+    endpoints = {
+        "metadata": {"name": "lens-authz", "namespace": namespace},
+        "subsets": [
+            {
+                "addresses": [{"ip": authz_host}],
+                "ports": [{"name": "http", "port": stale_port, "protocol": "TCP"}],
+            }
+        ],
+    }
+    destination_rule = {
+        "metadata": {"name": "lens-authz-tls", "namespace": namespace},
+        "spec": {"host": f"lens-authz.{namespace}.svc.cluster.local", "trafficPolicy": {}},
+    }
+
+    class _Runner:
+        async def run(self, argv, *, input=None, timeout=None, **_kwargs):  # noqa: A002
+            argv = [str(item) for item in argv]
+            if argv[:3] == ["kubectl", "get", "--raw"]:
+                return CommandResult(
+                    tuple(argv),
+                    0,
+                    json.dumps({"groups": [{"name": "networking.istio.io"}, {"name": "gateway.networking.k8s.io"}]}),
+                    "",
+                )
+            if argv[:3] == ["kubectl", "get", "envoyfilters.networking.istio.io"]:
+                return CommandResult(tuple(argv), 0, json.dumps({"items": [policy]}), "")
+            if argv[:4] == ["kubectl", "get", "destinationrule.networking.istio.io", "lens-authz-tls"]:
+                return CommandResult(tuple(argv), 0, json.dumps(destination_rule), "")
+            if argv[:3] == ["kubectl", "get", "destinationrules.networking.istio.io"]:
+                return CommandResult(tuple(argv), 0, json.dumps({"items": []}), "")
+            if argv[:4] == ["kubectl", "get", "service", "lens-authz"]:
+                return CommandResult(tuple(argv), 0, json.dumps(service), "")
+            if argv[:4] == ["kubectl", "get", "endpoints", "lens-authz"]:
+                return CommandResult(tuple(argv), 0, json.dumps(endpoints), "")
+            if argv[:3] == ["kubectl", "get", "services"]:
+                return CommandResult(tuple(argv), 0, json.dumps({"items": [service]}), "")
+            if argv[:3] == ["kubectl", "get", "endpoints"]:
+                return CommandResult(tuple(argv), 0, json.dumps({"items": [endpoints]}), "")
+            if argv[:3] == ["kubectl", "get", "gateway"]:
+                if any("metadata.uid" in item for item in argv):
+                    return CommandResult(tuple(argv), 0, live_uid, "")
+                if any(".status.conditions" in item for item in argv):
+                    return CommandResult(tuple(argv), 0, "True|True", "")
+                if any(".status.addresses" in item for item in argv):
+                    return CommandResult(tuple(argv), 0, "", "")
+                return CommandResult(tuple(argv), 0, json.dumps({"items": []}), "")
+            if argv[:2] == ["helm", "list"]:
+                return CommandResult(tuple(argv), 0, "[]", "")
+            return CommandResult(tuple(argv), 0, json.dumps({"items": []}), "")
+
+    return _Runner()
+
+
+@pytest.mark.asyncio
+async def test_drifted_authz_backend_detection_and_admin_script_apply_live_serving_port(monkeypatch):
+    monkeypatch.setattr(hostinfo, "current_serving_port", lambda: 3001)
+    monkeypatch.setattr(hostinfo, "current_serving_tls", lambda: False)
+    plan = _plan(CLUSTER_C)
+    runner = _drifted_authz_runner(CLUSTER_C, stale_port=3003)
+
+    results = await component_detection.detect_components(runner, plan, cluster_id=CLUSTER_C)
+
+    authz = results["gateway.authz"]
+    assert not authz.is_skipped
+    assert authz.state == component_detection.COMPONENT_STATE_ABSENT
+    assert "Service targetPort" in (authz.detail or "")
+    assert "Endpoints host/port" in (authz.detail or "")
+
+    operations = {operation.id: operation for operation in build_operations(plan, cluster_id=CLUSTER_C)}
+    manifests = operations["gateway.authz"].apply.manifests
+    by_kind = {document["kind"]: document for document in manifests}
+    assert by_kind["Service"]["spec"]["ports"][0]["port"] == 8081
+    assert by_kind["Service"]["spec"]["ports"][0]["targetPort"] == 3001
+    assert by_kind["Endpoints"]["subsets"][0]["addresses"] == [{"ip": "10.0.0.9"}]
+    assert by_kind["Endpoints"]["subsets"][0]["ports"][0]["port"] == 3001
+
+    import base64
+
+    from llm_d_lens.cluster.remediation import _heredoc_name, render_admin_operations_script
+
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_C,
+        plan=plan,
+        operations=list(operations.values()),
+        admin_operation_ids=["gateway.authz"],
+        completed_operation_ids=("gateway.crds", "gateway.provider.0", "gateway.manifests"),
+    )
+    delimiter = _heredoc_name("LENS_BASE64", "gateway.authz")
+    match = re.search(rf"<<'{delimiter}'\n([A-Za-z0-9+/=\n]+)\n{delimiter}", generated.script)
+    assert match is not None
+    decoded = base64.b64decode(match.group(1)).decode("utf-8")
+    assert "targetPort: 3001" in decoded
+    assert "kind: Endpoints" in decoded
+    assert "ip: 10.0.0.9" in decoded
+    assert "port: 3001" in decoded
+
+
+@pytest.mark.asyncio
+async def test_drifted_authz_backend_reconcile_and_status_require_gateway_repair(monkeypatch):
+    monkeypatch.setattr(hostinfo, "current_serving_port", lambda: 3001)
+    monkeypatch.setattr(hostinfo, "current_serving_tls", lambda: False)
+    cluster = registry.create_cluster(
+        "drifted-authz-repair",
+        "",
+        "apiVersion: v1\nkind: Config\nclusters: [{name: c, cluster: {server: https://10.0.0.80:6443}}]\n",
+        draft=False,
+        lens_namespace=LENS_NAMESPACE,
+        gateway_provider="istio",
+        gateway_namespace=LENS_NAMESPACE,
+        gateway_name="lens-inference-gateway",
+        gateway_authz_host="10.0.0.9",
+    )
+    _seed_model_service(cluster.id)
+    monkeypatch.setattr(gateway_ops_module, "get_cluster", lambda _cid: cluster)
+    monkeypatch.setattr(gateway_ops_module, "read_kubeconfig", lambda _cid: None)
+    monkeypatch.setattr(gateway_ops_module, "cluster_kubeconfig_namespace", lambda _cid: None)
+    runner = _drifted_authz_runner(cluster.id, stale_port=3003)
+    service = GatewayOpsService(runner_factory=lambda _cid: runner)
+    caps = ClusterGatewayCapabilities(
+        can_manage_gateway_infra=False,
+        can_manage_gateway_config=False,
+        can_reconcile_routes=False,
+        access_mode="non_admin",
+        can_read_gateway_namespace=False,
+        can_read_authz_policy=True,
+        permitted_member_namespaces=frozenset(),
+        probe_conclusive=True,
+    )
+    monkeypatch.setattr(service, "probe_capabilities", AsyncMock(return_value=caps))
+
+    operation = await service.reconcile_cluster_gateway(cluster.id, actor=None)
+
+    assert operation.status == "succeeded", operation.message
+    assert operation.detail_json["authzState"] == "stale"
+    assert operation.detail_json["mode"] == "gateway_repair"
+    handoff = service.handoff_from_operation(operation)
+    assert handoff is not None
+    assert handoff["mode"] == "gateway_repair"
+    script = handoff["adminScript"]
+    assert "kind: Service" in script
+    assert "targetPort: 3001" in script
+    assert "kind: Endpoints" in script
+    assert "ip: 10.0.0.9" in script
+    assert "port: 3001" in script
+
+    status = await service.status(cluster_id=cluster.id)
+    cluster_status = status.clusters[0]
+    assert cluster_status.authz_state == "stale"
+    assert cluster_status.gateway_repair_required is True
+    assert cluster_status.handoff_mode == "gateway_repair"
 
 
 def test_storage_source_resolves_from_the_admin_record_when_the_pv_is_unreadable(monkeypatch):
@@ -2576,6 +2830,7 @@ def _seed_strict_live_objects(runner: _StrictScopedKubectl, gateway_uid: str, le
             "apiVersion": "v1",
             "kind": "Service",
             "metadata": {"name": "lens-authz", "namespace": STRICT_LENS_NAMESPACE},
+            "spec": {"ports": [{"name": "http", "port": 8081, "targetPort": 3003, "protocol": "TCP"}]},
         }
     )
     runner.seed(
@@ -2583,7 +2838,12 @@ def _seed_strict_live_objects(runner: _StrictScopedKubectl, gateway_uid: str, le
             "apiVersion": "v1",
             "kind": "Endpoints",
             "metadata": {"name": "lens-authz", "namespace": STRICT_LENS_NAMESPACE},
-            "subsets": [{"addresses": [{"ip": "10.0.0.9"}], "ports": [{"port": 8084}]}],
+            "subsets": [
+                {
+                    "addresses": [{"ip": "10.0.0.9"}],
+                    "ports": [{"name": "http", "port": 3003, "protocol": "TCP"}],
+                }
+            ],
         }
     )
     runner.seed(
@@ -3068,6 +3328,7 @@ def _strict_admin_chain_state(plan, old_cluster_id: str):
                 "apiVersion": "v1",
                 "kind": "Service",
                 "metadata": {"name": "lens-authz", "namespace": STRICT_LENS_NAMESPACE},
+                "spec": {"ports": [{"name": "http", "port": 8081, "targetPort": 3003, "protocol": "TCP"}]},
             },
             f"{STRICT_MONITORING_NAMESPACE}/prometheus-operated": {
                 "apiVersion": "v1",
@@ -3087,7 +3348,12 @@ def _strict_admin_chain_state(plan, old_cluster_id: str):
                 "apiVersion": "v1",
                 "kind": "Endpoints",
                 "metadata": {"name": "lens-authz", "namespace": STRICT_LENS_NAMESPACE},
-                "subsets": [{"addresses": [{"ip": "10.0.0.9"}], "ports": [{"port": 8084}]}],
+                "subsets": [
+                    {
+                        "addresses": [{"ip": "10.0.0.9"}],
+                        "ports": [{"name": "http", "port": 3003, "protocol": "TCP"}],
+                    }
+                ],
             },
             f"{STRICT_MONITORING_NAMESPACE}/prometheus-operated": {
                 "apiVersion": "v1",

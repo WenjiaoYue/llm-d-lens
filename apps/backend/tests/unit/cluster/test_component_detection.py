@@ -12,6 +12,7 @@ import pytest
 
 from llm_d_lens.cluster import component_detection as detection
 from llm_d_lens.cluster.plan import normalize_plan
+from llm_d_lens.infrastructure.network import hostinfo
 from llm_d_lens.infrastructure.process import CommandResult
 
 
@@ -4007,7 +4008,88 @@ async def test_persist_admin_record_skips_an_unknown_detection(monkeypatch):
     assert not any(call[:2] == ["kubectl", "apply"] for call in runner.calls)
 
 
-def test_gateway_authz_spec_is_detected_live_for_a_configured_authz():
+def _set_authz_serving(monkeypatch, port=8084, *, tls=False, tls_insecure=None):
+    monkeypatch.setattr(hostinfo, "current_serving_port", lambda: port)
+    monkeypatch.setattr(hostinfo, "current_serving_tls", lambda: tls)
+    if tls_insecure is None:
+        monkeypatch.delenv("LENS_MODEL_GATEWAY_AUTHZ_TLS_INSECURE", raising=False)
+    else:
+        monkeypatch.setenv("LENS_MODEL_GATEWAY_AUTHZ_TLS_INSECURE", "1" if tls_insecure else "0")
+
+
+def _authz_service(namespace, *, target_port=8084, port=8081):
+    return {
+        "metadata": {"name": "lens-authz", "namespace": namespace},
+        "spec": {
+            "ports": [{"name": "http", "port": port, "targetPort": target_port, "protocol": "TCP"}],
+        },
+    }
+
+
+def _authz_endpoints(namespace, *, host="10.0.0.9", port=8084):
+    return {
+        "metadata": {"name": "lens-authz", "namespace": namespace},
+        "subsets": [
+            {
+                "addresses": [{"ip": host}],
+                "ports": [{"name": "http", "port": port, "protocol": "TCP"}],
+            }
+        ],
+    }
+
+
+def _authz_decoy_service(namespace, *, target_port=3001):
+    return {
+        "metadata": {"name": "lens-authz-legacy", "namespace": namespace},
+        "spec": {
+            "ports": [{"name": "http", "port": 8081, "targetPort": target_port, "protocol": "TCP"}],
+        },
+    }
+
+
+def _authz_decoy_endpoints(namespace, *, host="10.0.0.9", port=3001):
+    return {
+        "metadata": {"name": "lens-authz-legacy", "namespace": namespace},
+        "subsets": [
+            {
+                "addresses": [{"ip": host}],
+                "ports": [{"name": "http", "port": port, "protocol": "TCP"}],
+            }
+        ],
+    }
+
+
+def _authz_destination_rule(namespace, *, host=None, mode=None, insecure_skip_verify=None):
+    spec = {"host": host or f"lens-authz.{namespace}.svc.cluster.local"}
+    tls = {}
+    if mode is not None:
+        tls["mode"] = mode
+    if insecure_skip_verify is not None:
+        tls["insecureSkipVerify"] = insecure_skip_verify
+    if tls:
+        spec["trafficPolicy"] = {"tls": tls}
+    return {"metadata": {"name": "lens-authz-tls", "namespace": namespace}, "spec": spec}
+
+
+def _authz_runner_objects(
+    namespace,
+    *,
+    policy_path="/api/v1/internal/model-gateway/authorize/cluster/abc12345",
+    service=None,
+    endpoints=None,
+    destination_rules=None,
+):
+    items: dict = {
+        "envoyfilters.networking.istio.io": {"items": [_authz_policy(policy_path)]},
+        "destinationrules.networking.istio.io": {"items": destination_rules or []},
+        "services": {"items": [service if service is not None else _authz_service(namespace)]},
+        "endpoints": {"items": [endpoints if endpoints is not None else _authz_endpoints(namespace)]},
+    }
+    return items
+
+
+def test_gateway_authz_spec_is_detected_live_for_a_configured_authz(monkeypatch):
+    _set_authz_serving(monkeypatch, 8084)
     plan = _plan(
         gateway={
             "provider": "istio",
@@ -4023,13 +4105,17 @@ def test_gateway_authz_spec_is_detected_live_for_a_configured_authz():
     assert authz.api_group == "networking.istio.io"
     assert authz.preferred_name == "lens-inference-gateway-authz"
     assert authz.service_name_contains == ("lens-authz",)
+    assert authz.authz_host == "10.0.0.9"
+    assert authz.authz_port == 8084
+    assert authz.authz_tls_insecure is False
     reads = detection.lens_namespace_read_resources(plan, plan.lens_namespace)
     assert ("networking.istio.io", "envoyfilters") in reads
     assert ("networking.istio.io", "destinationrules") in reads
 
 
 @pytest.mark.asyncio
-async def test_authz_detection_requires_record_when_the_policy_is_forbidden():
+async def test_authz_detection_requires_record_when_the_policy_is_forbidden(monkeypatch):
+    _set_authz_serving(monkeypatch, 8084)
     namespace = "lens-system-abc12345"
     plan = _plan(
         gateway={
@@ -4041,19 +4127,8 @@ async def test_authz_detection_requires_record_when_the_policy_is_forbidden():
     spec = next(item for item in detection.component_specs(plan) if item.key == "gateway.authz")
     runner = FakeRunner(
         {
-            "services": {
-                "items": [
-                    {"metadata": {"name": "lens-authz", "namespace": namespace}},
-                ]
-            },
-            "endpoints": {
-                "items": [
-                    {
-                        "metadata": {"name": "lens-authz", "namespace": namespace},
-                        "subsets": [{"addresses": [{"ip": "10.0.0.9"}], "ports": [{"port": 8081}]}],
-                    }
-                ]
-            },
+            "services": {"items": [_authz_service(namespace)]},
+            "endpoints": {"items": [_authz_endpoints(namespace)]},
         },
         forbidden={"envoyfilters.networking.istio.io"},
     )
@@ -4343,8 +4418,367 @@ exit 1
     assert "STATE=skipped-existing" in result.stdout
 
 
+def _run_admin_bash_authz(
+    tmp_path,
+    *,
+    authz_host="10.0.0.9",
+    authz_port=3001,
+    tls_insecure=False,
+    services_list="lens-authz\n",
+    service_ports="8081|3001\n",
+    service_get_rc=0,
+    service_get_err="",
+    endpoint_rows="A 10.0.0.9 \nP 3001\n",
+    endpoints_get_rc=0,
+    endpoints_get_err="",
+    dr_raw="",
+    dr_stderr="",
+    dr_get_rc=0,
+    dr_get_err="",
+    name="detect-authz-drift.sh",
+):
+    spec = detection.DetectionSpec(
+        key="gateway.authz",
+        title="Gateway ext_authz",
+        namespace="lens-system-new",
+        kind="authz",
+        api_group="networking.istio.io",
+        names=("envoyfilters", "destinationrules"),
+        preferred_name="lens-inference-gateway-authz",
+        object_name="lens-inference-gateway",
+        service_name_contains=("lens-authz",),
+        managed_namespace=True,
+        authz_host=authz_host,
+        authz_port=authz_port,
+        authz_tls_insecure=tls_insecure,
+    )
+    script_lines = [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        'CLUSTER_ID="new-cluster"',
+        *detection.render_admin_detection_lines([spec], cluster_id="new-cluster"),
+        "lens_detect_gateway_authz",
+        'printf "STATE=%s\\nDETAIL=%s\\n" "$LENS_DETECT_STATE" "$LENS_DETECT_DETAIL"',
+    ]
+    script = tmp_path / name
+    script.write_text("\n".join(script_lines), encoding="utf-8")
+    script.chmod(0o755)
+    checked = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True, check=False)
+    assert checked.returncode == 0, checked.stderr
+
+    bindir = tmp_path / f"bin-{name}"
+    bindir.mkdir()
+    kubectl = bindir / "kubectl"
+    kubectl.write_text(
+        """#!/usr/bin/env bash
+set -e
+args="$*"
+if [[ "$1" == "get" && "$2" == "envoyfilters.networking.istio.io" ]]; then
+  if [[ "$args" == *"http_service.path_prefix"* ]]; then
+    printf '%s\\n' "/api/v1/internal/model-gateway/authorize/cluster/new-cluster"
+    exit 0
+  fi
+  printf 'lens-inference-gateway-authz\\n'
+  exit 0
+fi
+if [[ "$1" == "get" && "$2" == "gateway" ]]; then printf 'live-uid\\n'; exit 0; fi
+if [[ "$1" == "get" && "$2" == "services" ]]; then printf '%s' "$SERVICES_LIST"; exit 0; fi
+if [[ "$1" == "get" && "$2" == "service" ]]; then
+  if [[ "$3" != "lens-authz" ]]; then printf '8081|3001\\n'; exit 0; fi
+  if [[ "${SERVICE_GET_RC:-0}" != "0" ]]; then printf '%s' "$SERVICE_GET_ERR" >&2; exit "$SERVICE_GET_RC"; fi
+  if [[ "$args" == *".spec.ports"* ]]; then printf '%s' "$SERVICE_PORTS"; exit 0; fi
+  exit 1
+fi
+if [[ "$1" == "get" && "$2" == "endpoints" ]]; then
+  if [[ "$3" != "lens-authz" ]]; then printf 'A 10.0.0.9 \\nP 3001\\n'; exit 0; fi
+  if [[ "${ENDPOINTS_GET_RC:-0}" != "0" ]]; then printf '%s' "$ENDPOINTS_GET_ERR" >&2; exit "$ENDPOINTS_GET_RC"; fi
+  printf '%s' "$ENDPOINT_ROWS"; exit 0
+fi
+if [[ "$1" == "get" && "$2" == "destinationrule" ]]; then
+  if [[ "$3" != "lens-authz-tls" ]]; then printf 'DRlens-authz.lens-system-new.svc.cluster.local|SIMPLE|true'; exit 0; fi
+  if [[ "${DR_GET_RC:-0}" != "0" ]]; then printf '%s' "$DR_GET_ERR" >&2; exit "$DR_GET_RC"; fi
+  if [[ -n "$DR_STDERR" ]]; then printf '%s' "$DR_STDERR" >&2; fi
+  if [[ -n "$DR_RAW" ]]; then printf '%s' "$DR_RAW"; exit 0; fi
+  printf 'Error from server (NotFound): destinationrules.networking.istio.io "lens-authz-tls" not found\\n' >&2
+  exit 1
+fi
+exit 1
+""",
+        encoding="utf-8",
+    )
+    kubectl.chmod(0o755)
+
+    result = subprocess.run(
+        ["bash", str(script)],
+        env={
+            **os.environ,
+            "PATH": f"{bindir}:{os.environ['PATH']}",
+            "SERVICES_LIST": services_list,
+            "SERVICE_PORTS": service_ports,
+            "SERVICE_GET_RC": str(service_get_rc),
+            "SERVICE_GET_ERR": service_get_err,
+            "ENDPOINT_ROWS": endpoint_rows,
+            "ENDPOINTS_GET_RC": str(endpoints_get_rc),
+            "ENDPOINTS_GET_ERR": endpoints_get_err,
+            "DR_RAW": dr_raw,
+            "DR_STDERR": dr_stderr,
+            "DR_GET_RC": str(dr_get_rc),
+            "DR_GET_ERR": dr_get_err,
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    state = re.search(r"STATE=(.*)", result.stdout)
+    detail = re.search(r"DETAIL=(.*)", result.stdout)
+    return (state.group(1) if state else ""), (detail.group(1) if detail else "")
+
+
+def test_admin_bash_authz_detection_reuses_a_matching_backend(tmp_path):
+    state, detail = _run_admin_bash_authz(
+        tmp_path,
+        service_ports="80|80\n8081|3001\n",
+        endpoint_rows="A 10.0.0.9 \nP 3001\n",
+    )
+
+    assert state == "skipped-existing"
+    assert "is reused" in detail
+
+
+@pytest.mark.parametrize(
+    ("service_ports", "endpoint_rows", "reason"),
+    [
+        ("8081|3003\n", "A 10.0.0.9 \nP 3001\n", "Service targetPort"),
+        ("8081|\n", "A 10.0.0.9 \nP 3001\n", "Service targetPort"),
+        ("8081|3001\n", "A 10.0.0.8 \nP 3001\n", "Endpoints host/port"),
+        ("8081|3001\n", "A 10.0.0.9 \nP 3003\n", "Endpoints host/port"),
+        ("8081|3001\n", "A 10.0.0.8 \nP 3001\nA 10.0.0.9 \nP 3003\n", "Endpoints host/port"),
+    ],
+)
+def test_admin_bash_authz_detection_reports_stale_backend_resources(tmp_path, service_ports, endpoint_rows, reason):
+    state, detail = _run_admin_bash_authz(
+        tmp_path,
+        service_ports=service_ports,
+        endpoint_rows=endpoint_rows,
+    )
+
+    assert state == "absent"
+    assert "stale" in detail
+    assert reason in detail
+
+
+@pytest.mark.parametrize(
+    ("tls_insecure", "dr_raw", "expected"),
+    [
+        (True, "DRlens-authz.lens-system-new.svc.cluster.local|SIMPLE|true", "skipped-existing"),
+        (True, "", "absent"),
+        (True, "DRlens-authz.lens-system-new.svc.cluster.local|SIMPLE|false", "absent"),
+        (True, "DRlens-authz.other.svc.cluster.local|SIMPLE|true", "absent"),
+        (False, "", "skipped-existing"),
+        (False, "DRlens-authz.lens-system-new.svc.cluster.local|DISABLE|", "skipped-existing"),
+        (False, "DRlens-authz.lens-system-new.svc.cluster.local||", "skipped-existing"),
+        (False, "DRlens-authz.lens-system-new.svc.cluster.local|SIMPLE|", "absent"),
+        (False, "DRlens-authz.other.svc.cluster.local|DISABLE|", "absent"),
+    ],
+)
+def test_admin_bash_authz_detection_checks_destination_rule_tls(tmp_path, tls_insecure, dr_raw, expected):
+    state, detail = _run_admin_bash_authz(tmp_path, tls_insecure=tls_insecure, dr_raw=dr_raw)
+
+    assert state == expected
+    if expected == "absent":
+        assert "stale" in detail
+        assert "DestinationRule TLS" in detail
+
+
+@pytest.mark.parametrize(
+    ("tls_insecure", "dr_raw", "expected"),
+    [
+        (True, "DRlens-authz.lens-system-new.svc.cluster.local|SIMPLE|true", "skipped-existing"),
+        (False, "DRlens-authz.lens-system-new.svc.cluster.local|SIMPLE|", "absent"),
+    ],
+)
+def test_admin_bash_authz_detection_parses_destination_rule_with_stderr_warning(
+    tmp_path, tls_insecure, dr_raw, expected
+):
+    state, detail = _run_admin_bash_authz(
+        tmp_path,
+        tls_insecure=tls_insecure,
+        dr_raw=dr_raw,
+        dr_stderr="Warning: deprecated API version\n",
+    )
+
+    assert state == expected
+    if expected == "absent":
+        assert "stale" in detail
+        assert "DestinationRule TLS" in detail
+
+
+def test_admin_bash_authz_drift_destination_rule_host_follows_service_name_constant(monkeypatch):
+    monkeypatch.setattr(detection, "AUTHZ_SERVICE_NAME", "lens-authz-renamed")
+    spec = detection.DetectionSpec(
+        key="gateway.authz",
+        title="Gateway ext_authz",
+        namespace="lens-system-new",
+        kind="authz",
+        api_group="networking.istio.io",
+        names=("envoyfilters", "destinationrules"),
+        preferred_name="lens-inference-gateway-authz",
+        object_name="lens-inference-gateway",
+        service_name_contains=("lens-authz",),
+        managed_namespace=True,
+        authz_host="10.0.0.9",
+        authz_port=3001,
+        authz_tls_insecure=True,
+    )
+
+    rendered = "\n".join(detection.render_admin_detection_lines([spec], cluster_id="new-cluster"))
+
+    assert "authz_service_name='lens-authz-renamed'" in rendered
+    assert 'drift_dr_expected="$authz_service_name.$ns.svc.cluster.local"' in rendered
+    assert 'drift_dr_expected="lens-authz.$ns.svc.cluster.local"' not in rendered
+
+
+def test_admin_bash_authz_detection_unknown_port_preserves_existing_behavior(tmp_path):
+    state, _detail = _run_admin_bash_authz(
+        tmp_path,
+        authz_port=None,
+        service_ports="8081|3003\n",
+        endpoint_rows="A 10.0.0.8 \nP 3003\n",
+    )
+
+    assert state == "skipped-existing"
+
+
+def test_admin_bash_authz_detection_requires_exact_service_name(tmp_path):
+    state, detail = _run_admin_bash_authz(
+        tmp_path,
+        services_list="lens-authz-legacy\n",
+        service_get_rc=1,
+        service_get_err='Error from server (NotFound): services "lens-authz" not found\n',
+    )
+
+    assert state == "absent"
+    assert "stale" in detail
+    assert "Service missing" in detail
+
+
+@pytest.mark.parametrize(
+    ("service_ports", "endpoint_rows", "reason"),
+    [
+        ("8081|3003\n", "A 10.0.0.9 \nP 3001\n", "Service targetPort"),
+        ("8081|3001\n", "A 10.0.0.8 \nP 3001\n", "Endpoints host/port"),
+    ],
+)
+def test_admin_bash_authz_detection_decoy_does_not_mask_stale_exact_backend(
+    tmp_path, service_ports, endpoint_rows, reason
+):
+    state, detail = _run_admin_bash_authz(
+        tmp_path,
+        services_list="lens-authz-legacy\nlens-authz\n",
+        service_ports=service_ports,
+        endpoint_rows=endpoint_rows,
+    )
+
+    assert state == "absent"
+    assert "stale" in detail
+    assert reason in detail
+
+
+def test_admin_bash_authz_detection_reports_missing_exact_endpoints(tmp_path):
+    state, detail = _run_admin_bash_authz(
+        tmp_path,
+        endpoints_get_rc=1,
+        endpoints_get_err='Error from server (NotFound): endpoints "lens-authz" not found\n',
+    )
+
+    assert state == "absent"
+    assert "stale" in detail
+    assert "Endpoints missing" in detail
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "reason"),
+    [
+        (
+            {"service_get_rc": 1, "service_get_err": 'Error from server (NotFound): services "lens-authz" not found\n'},
+            "Service missing",
+        ),
+        (
+            {
+                "endpoints_get_rc": 1,
+                "endpoints_get_err": 'Error from server (NotFound): endpoints "lens-authz" not found\n',
+            },
+            "Endpoints missing",
+        ),
+        (
+            {
+                "tls_insecure": True,
+                "dr_get_rc": 1,
+                "dr_get_err": (
+                    'Error from server (NotFound): destinationrules.networking.istio.io "lens-authz-tls" not found\n'
+                ),
+            },
+            "DestinationRule TLS",
+        ),
+        (
+            {
+                "tls_insecure": True,
+                "dr_get_rc": 1,
+                "dr_get_err": 'error: the server doesn\'t have a resource type "destinationrule"\n',
+            },
+            "DestinationRule TLS",
+        ),
+    ],
+)
+def test_admin_bash_authz_detection_reports_not_found_backend_as_stale(tmp_path, kwargs, reason):
+    state, detail = _run_admin_bash_authz(tmp_path, **kwargs)
+
+    assert state == "absent"
+    assert "stale" in detail
+    assert reason in detail
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "tls_insecure"),
+    [
+        (
+            {"service_get_rc": 1, "service_get_err": "Error from server (Forbidden): services is forbidden\n"},
+            False,
+        ),
+        (
+            {"endpoints_get_rc": 1, "endpoints_get_err": "Error from server (Forbidden): endpoints is forbidden\n"},
+            False,
+        ),
+        (
+            {
+                "dr_get_rc": 1,
+                "dr_get_err": "Error from server (Forbidden): destinationrules.networking.istio.io is forbidden\n",
+            },
+            True,
+        ),
+    ],
+)
+def test_admin_bash_authz_detection_skips_unreadable_backend_resources(tmp_path, kwargs, tls_insecure):
+    state, _detail = _run_admin_bash_authz(tmp_path, tls_insecure=tls_insecure, **kwargs)
+
+    assert state == "skipped-existing"
+
+
+def test_admin_bash_authz_detection_accepts_missing_destinationrule_kind_without_tls(tmp_path):
+    state, _detail = _run_admin_bash_authz(
+        tmp_path,
+        tls_insecure=False,
+        dr_get_rc=1,
+        dr_get_err='error: the server doesn\'t have a resource type "destinationrule"\n',
+    )
+
+    assert state == "skipped-existing"
+
+
 @pytest.mark.asyncio
-async def test_authz_detection_accepts_a_gateway_uid_path_for_a_new_record():
+async def test_authz_detection_accepts_a_gateway_uid_path_for_a_new_record(monkeypatch):
+    _set_authz_serving(monkeypatch, 8084)
     namespace = "lens-system-abc12345"
     plan = _plan(
         gateway={
@@ -4362,15 +4796,8 @@ async def test_authz_detection_accepts_a_gateway_uid_path_for_a_new_record():
                 ]
             },
             "destinationrules.networking.istio.io": {"items": []},
-            "services": {"items": [{"metadata": {"name": "lens-authz", "namespace": namespace}}]},
-            "endpoints": {
-                "items": [
-                    {
-                        "metadata": {"name": "lens-authz", "namespace": namespace},
-                        "subsets": [{"addresses": [{"ip": "10.0.0.9"}], "ports": [{"port": 8081}]}],
-                    }
-                ]
-            },
+            "services": {"items": [_authz_service(namespace)]},
+            "endpoints": {"items": [_authz_endpoints(namespace)]},
         }
     )
 
@@ -4386,9 +4813,10 @@ async def test_authz_detection_accepts_a_gateway_uid_path_for_a_new_record():
 
 
 @pytest.mark.asyncio
-async def test_authz_detection_uses_the_live_gateway_uid_for_a_draft():
+async def test_authz_detection_uses_the_live_gateway_uid_for_a_draft(monkeypatch):
     from llm_d_lens.cluster import registry
 
+    _set_authz_serving(monkeypatch, 8084)
     namespace = "lens-system-abc12345"
     plan = _plan(
         gateway={
@@ -4418,15 +4846,8 @@ async def test_authz_detection_uses_the_live_gateway_uid_for_a_draft():
                 ]
             },
             "destinationrules.networking.istio.io": {"items": []},
-            "services": {"items": [{"metadata": {"name": "lens-authz", "namespace": namespace}}]},
-            "endpoints": {
-                "items": [
-                    {
-                        "metadata": {"name": "lens-authz", "namespace": namespace},
-                        "subsets": [{"addresses": [{"ip": "10.0.0.9"}], "ports": [{"port": 8084}]}],
-                    }
-                ]
-            },
+            "services": {"items": [_authz_service(namespace)]},
+            "endpoints": {"items": [_authz_endpoints(namespace)]},
         }
     )
 
@@ -4438,9 +4859,10 @@ async def test_authz_detection_uses_the_live_gateway_uid_for_a_draft():
 
 
 @pytest.mark.asyncio
-async def test_authz_detection_rejects_a_live_gateway_uid_owned_by_another_record():
+async def test_authz_detection_rejects_a_live_gateway_uid_owned_by_another_record(monkeypatch):
     from llm_d_lens.cluster import registry
 
+    _set_authz_serving(monkeypatch, 8084)
     namespace = "lens-system-abc12345"
     plan = _plan(
         gateway={
@@ -4473,15 +4895,8 @@ async def test_authz_detection_rejects_a_live_gateway_uid_owned_by_another_recor
                 ]
             },
             "destinationrules.networking.istio.io": {"items": []},
-            "services": {"items": [{"metadata": {"name": "lens-authz", "namespace": namespace}}]},
-            "endpoints": {
-                "items": [
-                    {
-                        "metadata": {"name": "lens-authz", "namespace": namespace},
-                        "subsets": [{"addresses": [{"ip": "10.0.0.9"}], "ports": [{"port": 8084}]}],
-                    }
-                ]
-            },
+            "services": {"items": [_authz_service(namespace)]},
+            "endpoints": {"items": [_authz_endpoints(namespace)]},
         }
     )
 
@@ -4491,9 +4906,10 @@ async def test_authz_detection_rejects_a_live_gateway_uid_owned_by_another_recor
 
 
 @pytest.mark.asyncio
-async def test_unreadable_uid_policy_is_proven_by_the_admin_record_for_a_draft():
+async def test_unreadable_uid_policy_is_proven_by_the_admin_record_for_a_draft(monkeypatch):
     from llm_d_lens.cluster import registry
 
+    _set_authz_serving(monkeypatch, 8084)
     namespace = "lens-system-abc12345"
     plan = _plan(
         gateway={
@@ -4527,23 +4943,14 @@ async def test_unreadable_uid_policy_is_proven_by_the_admin_record_for_a_draft()
                 return CommandResult(
                     tuple(argv),
                     0,
-                    json.dumps({"items": [{"metadata": {"name": "lens-authz", "namespace": namespace}}]}),
+                    json.dumps({"items": [_authz_service(namespace)]}),
                     "",
                 )
             if argv[:3] == ["kubectl", "get", "endpoints"]:
                 return CommandResult(
                     tuple(argv),
                     0,
-                    json.dumps(
-                        {
-                            "items": [
-                                {
-                                    "metadata": {"name": "lens-authz", "namespace": namespace},
-                                    "subsets": [{"addresses": [{"ip": "10.0.0.9"}], "ports": [{"port": 8084}]}],
-                                }
-                            ]
-                        }
-                    ),
+                    json.dumps({"items": [_authz_endpoints(namespace)]}),
                     "",
                 )
             if argv[:3] == ["kubectl", "get", "configmap"]:
@@ -4561,9 +4968,10 @@ async def test_unreadable_uid_policy_is_proven_by_the_admin_record_for_a_draft()
 
 
 @pytest.mark.asyncio
-async def test_authz_detection_accepts_a_legacy_cluster_path_for_a_deleted_record():
+async def test_authz_detection_accepts_a_legacy_cluster_path_for_a_deleted_record(monkeypatch):
     from llm_d_lens.cluster import registry
 
+    _set_authz_serving(monkeypatch, 8084)
     namespace = "lens-system-abc12345"
     plan = _plan(
         gateway={
@@ -4589,15 +4997,8 @@ async def test_authz_detection_accepts_a_legacy_cluster_path_for_a_deleted_recor
                 ]
             },
             "destinationrules.networking.istio.io": {"items": []},
-            "services": {"items": [{"metadata": {"name": "lens-authz", "namespace": namespace}}]},
-            "endpoints": {
-                "items": [
-                    {
-                        "metadata": {"name": "lens-authz", "namespace": namespace},
-                        "subsets": [{"addresses": [{"ip": "10.0.0.9"}], "ports": [{"port": 8084}]}],
-                    }
-                ]
-            },
+            "services": {"items": [_authz_service(namespace)]},
+            "endpoints": {"items": [_authz_endpoints(namespace)]},
         }
     )
 
@@ -4609,9 +5010,10 @@ async def test_authz_detection_accepts_a_legacy_cluster_path_for_a_deleted_recor
 
 
 @pytest.mark.asyncio
-async def test_authz_detection_rejects_an_alias_owned_by_another_record():
+async def test_authz_detection_rejects_an_alias_owned_by_another_record(monkeypatch):
     from llm_d_lens.cluster import registry
 
+    _set_authz_serving(monkeypatch, 8084)
     namespace = "lens-system-abc12345"
     plan = _plan(
         gateway={
@@ -4636,15 +5038,8 @@ async def test_authz_detection_rejects_an_alias_owned_by_another_record():
                 ]
             },
             "destinationrules.networking.istio.io": {"items": []},
-            "services": {"items": [{"metadata": {"name": "lens-authz", "namespace": namespace}}]},
-            "endpoints": {
-                "items": [
-                    {
-                        "metadata": {"name": "lens-authz", "namespace": namespace},
-                        "subsets": [{"addresses": [{"ip": "10.0.0.9"}], "ports": [{"port": 8084}]}],
-                    }
-                ]
-            },
+            "services": {"items": [_authz_service(namespace)]},
+            "endpoints": {"items": [_authz_endpoints(namespace)]},
         }
     )
 
@@ -4658,9 +5053,10 @@ async def test_authz_detection_rejects_an_alias_owned_by_another_record():
 
 
 @pytest.mark.asyncio
-async def test_authz_detection_rejects_a_live_or_untargeted_legacy_path():
+async def test_authz_detection_rejects_a_live_or_untargeted_legacy_path(monkeypatch):
     from llm_d_lens.cluster import registry
 
+    _set_authz_serving(monkeypatch, 8084)
     namespace = "lens-system-abc12345"
     plan = _plan(
         gateway={
@@ -4677,15 +5073,8 @@ async def test_authz_detection_rejects_a_live_or_untargeted_legacy_path():
             {
                 "envoyfilters.networking.istio.io": {"items": [policy]},
                 "destinationrules.networking.istio.io": {"items": []},
-                "services": {"items": [{"metadata": {"name": "lens-authz", "namespace": namespace}}]},
-                "endpoints": {
-                    "items": [
-                        {
-                            "metadata": {"name": "lens-authz", "namespace": namespace},
-                            "subsets": [{"addresses": [{"ip": "10.0.0.9"}], "ports": [{"port": 8084}]}],
-                        }
-                    ]
-                },
+                "services": {"items": [_authz_service(namespace)]},
+                "endpoints": {"items": [_authz_endpoints(namespace)]},
             }
         )
 
@@ -4719,7 +5108,8 @@ async def test_authz_detection_rejects_a_live_or_untargeted_legacy_path():
 
 
 @pytest.mark.asyncio
-async def test_authz_detection_rejects_a_policy_for_another_cluster():
+async def test_authz_detection_rejects_a_policy_for_another_cluster(monkeypatch):
+    _set_authz_serving(monkeypatch, 8084)
     namespace = "lens-system-abc12345"
     plan = _plan(
         gateway={
@@ -4737,15 +5127,8 @@ async def test_authz_detection_rejects_a_policy_for_another_cluster():
                 ]
             },
             "destinationrules.networking.istio.io": {"items": []},
-            "services": {"items": [{"metadata": {"name": "lens-authz", "namespace": namespace}}]},
-            "endpoints": {
-                "items": [
-                    {
-                        "metadata": {"name": "lens-authz", "namespace": namespace},
-                        "subsets": [{"addresses": [{"ip": "10.0.0.9"}], "ports": [{"port": 8081}]}],
-                    }
-                ]
-            },
+            "services": {"items": [_authz_service(namespace)]},
+            "endpoints": {"items": [_authz_endpoints(namespace)]},
         }
     )
 
@@ -4756,7 +5139,8 @@ async def test_authz_detection_rejects_a_policy_for_another_cluster():
 
 
 @pytest.mark.asyncio
-async def test_authz_detection_reuses_a_policy_for_the_current_cluster():
+async def test_authz_detection_reuses_a_policy_for_the_current_cluster(monkeypatch):
+    _set_authz_serving(monkeypatch, 8084)
     namespace = "lens-system-abc12345"
     plan = _plan(
         gateway={
@@ -4774,21 +5158,401 @@ async def test_authz_detection_reuses_a_policy_for_the_current_cluster():
                 ]
             },
             "destinationrules.networking.istio.io": {"items": []},
-            "services": {"items": [{"metadata": {"name": "lens-authz", "namespace": namespace}}]},
-            "endpoints": {
-                "items": [
-                    {
-                        "metadata": {"name": "lens-authz", "namespace": namespace},
-                        "subsets": [{"addresses": [{"ip": "10.0.0.9"}], "ports": [{"port": 8081}]}],
-                    }
-                ]
-            },
+            "services": {"items": [_authz_service(namespace)]},
+            "endpoints": {"items": [_authz_endpoints(namespace)]},
         }
     )
 
     result = await detection.detect_component(detection._Inventory(runner), spec, cluster_id="abc12345")
 
     assert result.state == detection.COMPONENT_STATE_SKIPPED
+
+
+def _authz_detection_spec(monkeypatch, *, serving_port=3001, tls_insecure=None):
+    _set_authz_serving(monkeypatch, serving_port, tls_insecure=tls_insecure)
+    plan = _plan(
+        gateway={
+            "provider": "istio",
+            "name": "lens-inference-gateway",
+            "authzHost": "10.0.0.9",
+        }
+    )
+    return next(item for item in detection.component_specs(plan) if item.key == "gateway.authz")
+
+
+@pytest.mark.asyncio
+async def test_authz_detection_reuses_a_matching_backend(monkeypatch):
+    spec = _authz_detection_spec(monkeypatch, serving_port=3001)
+    namespace = spec.namespace
+    runner = FakeRunner(
+        _authz_runner_objects(
+            namespace,
+            service=_authz_service(namespace, target_port=3001),
+            endpoints=_authz_endpoints(namespace, port=3001),
+            destination_rules=[_authz_destination_rule(namespace)],
+        )
+    )
+
+    result = await detection.detect_component(detection._Inventory(runner), spec, cluster_id="abc12345")
+
+    assert result.state == detection.COMPONENT_STATE_SKIPPED
+    assert result.detail and "is reused." in result.detail
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("service_kwargs", "endpoints_kwargs", "reason"),
+    [
+        ({"target_port": 3003}, {"port": 3001}, "Service targetPort"),
+        ({"target_port": 3001}, {"host": "10.0.0.8", "port": 3001}, "Endpoints host/port"),
+        ({"target_port": 3001}, {"port": 3003}, "Endpoints host/port"),
+    ],
+)
+async def test_authz_detection_reports_stale_backend_resources(monkeypatch, service_kwargs, endpoints_kwargs, reason):
+    spec = _authz_detection_spec(monkeypatch, serving_port=3001)
+    namespace = spec.namespace
+    runner = FakeRunner(
+        _authz_runner_objects(
+            namespace,
+            service=_authz_service(namespace, **service_kwargs),
+            endpoints=_authz_endpoints(namespace, **endpoints_kwargs),
+        )
+    )
+
+    result = await detection.detect_component(detection._Inventory(runner), spec, cluster_id="abc12345")
+
+    assert result.state == detection.COMPONENT_STATE_ABSENT
+    assert "stale" in (result.detail or "")
+    assert reason in (result.detail or "")
+
+
+@pytest.mark.asyncio
+async def test_authz_detection_rejects_decoy_service_without_exact_lens_authz(monkeypatch):
+    spec = _authz_detection_spec(monkeypatch, serving_port=3001)
+    namespace = spec.namespace
+    runner = FakeRunner(
+        {
+            "envoyfilters.networking.istio.io": {
+                "items": [_authz_policy("/api/v1/internal/model-gateway/authorize/cluster/abc12345")]
+            },
+            "destinationrules.networking.istio.io": {"items": []},
+            "services": {"items": [_authz_decoy_service(namespace)]},
+            "endpoints": {"items": [_authz_decoy_endpoints(namespace)]},
+        }
+    )
+
+    result = await detection.detect_component(detection._Inventory(runner), spec, cluster_id="abc12345")
+
+    assert result.state == detection.COMPONENT_STATE_ABSENT
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("services", "endpoints", "reason"),
+    [
+        (
+            [_authz_decoy_service("lens-system-abc12345")],
+            [_authz_endpoints("lens-system-abc12345", port=3001)],
+            "Service missing",
+        ),
+        (
+            [_authz_service("lens-system-abc12345", target_port=3001)],
+            [_authz_decoy_endpoints("lens-system-abc12345")],
+            "Endpoints missing",
+        ),
+    ],
+)
+async def test_authz_detection_reports_missing_exact_backend_despite_matching_decoy(
+    monkeypatch, services, endpoints, reason
+):
+    spec = _authz_detection_spec(monkeypatch, serving_port=3001)
+    runner = FakeRunner(
+        {
+            "envoyfilters.networking.istio.io": {
+                "items": [_authz_policy("/api/v1/internal/model-gateway/authorize/cluster/abc12345")]
+            },
+            "destinationrules.networking.istio.io": {"items": []},
+            "services": {"items": services},
+            "endpoints": {"items": endpoints},
+        },
+        forbidden={"envoyfilters.networking.istio.io"},
+    )
+
+    result = await detection.detect_component(detection._Inventory(runner), spec, cluster_id="abc12345")
+
+    assert result.state == detection.COMPONENT_STATE_ABSENT
+    assert "stale" in (result.detail or "")
+    assert reason in (result.detail or "")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("services", "endpoints", "reason"),
+    [
+        (
+            [
+                _authz_decoy_service("lens-system-abc12345"),
+                _authz_service("lens-system-abc12345", target_port=3003),
+            ],
+            [_authz_endpoints("lens-system-abc12345", port=3001)],
+            "Service targetPort",
+        ),
+        (
+            [_authz_service("lens-system-abc12345", target_port=3001)],
+            [
+                _authz_decoy_endpoints("lens-system-abc12345"),
+                _authz_endpoints("lens-system-abc12345", host="10.0.0.8", port=3001),
+            ],
+            "Endpoints host/port",
+        ),
+    ],
+)
+async def test_authz_detection_decoy_does_not_mask_stale_exact_backend(monkeypatch, services, endpoints, reason):
+    spec = _authz_detection_spec(monkeypatch, serving_port=3001)
+    runner = FakeRunner(
+        {
+            "envoyfilters.networking.istio.io": {
+                "items": [_authz_policy("/api/v1/internal/model-gateway/authorize/cluster/abc12345")]
+            },
+            "destinationrules.networking.istio.io": {"items": []},
+            "services": {"items": services},
+            "endpoints": {"items": endpoints},
+        }
+    )
+
+    result = await detection.detect_component(detection._Inventory(runner), spec, cluster_id="abc12345")
+
+    assert result.state == detection.COMPONENT_STATE_ABSENT
+    assert "stale" in (result.detail or "")
+    assert reason in (result.detail or "")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("service_items", "endpoints_items"),
+    [
+        ([], None),
+        (None, []),
+    ],
+)
+async def test_authz_detection_rejects_a_policy_without_a_ready_backend(monkeypatch, service_items, endpoints_items):
+    spec = _authz_detection_spec(monkeypatch, serving_port=3001)
+    namespace = spec.namespace
+    runner = FakeRunner(
+        {
+            "envoyfilters.networking.istio.io": {
+                "items": [_authz_policy("/api/v1/internal/model-gateway/authorize/cluster/abc12345")]
+            },
+            "destinationrules.networking.istio.io": {"items": []},
+            "services": {
+                "items": service_items if service_items is not None else [_authz_service(namespace, target_port=3001)]
+            },
+            "endpoints": {
+                "items": endpoints_items if endpoints_items is not None else [_authz_endpoints(namespace, port=3001)]
+            },
+        }
+    )
+
+    result = await detection.detect_component(detection._Inventory(runner), spec, cluster_id="abc12345")
+
+    assert result.state == detection.COMPONENT_STATE_ABSENT
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("service_items", "endpoints_items", "reason"),
+    [
+        ([], "endpoints", "Service missing"),
+        ("service", [], "Endpoints missing"),
+    ],
+)
+async def test_authz_detection_reports_missing_backend_as_stale_when_policy_is_unreadable(
+    monkeypatch, service_items, endpoints_items, reason
+):
+    spec = _authz_detection_spec(monkeypatch, serving_port=3001)
+    namespace = spec.namespace
+    service_list = [_authz_service(namespace, target_port=3001)] if service_items == "service" else []
+    endpoints_list = [_authz_endpoints(namespace, port=3001)] if endpoints_items == "endpoints" else []
+    runner = FakeRunner(
+        {
+            "envoyfilters.networking.istio.io": {
+                "items": [_authz_policy("/api/v1/internal/model-gateway/authorize/cluster/abc12345")]
+            },
+            "destinationrules.networking.istio.io": {"items": []},
+            "services": {"items": service_list},
+            "endpoints": {"items": endpoints_list},
+        },
+        forbidden={"envoyfilters.networking.istio.io"},
+    )
+
+    result = await detection.detect_component(detection._Inventory(runner), spec, cluster_id="abc12345")
+
+    assert result.state == detection.COMPONENT_STATE_ABSENT
+    assert "stale" in (result.detail or "")
+    assert reason in (result.detail or "")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("dr_spec", "expected"),
+    [
+        ({"mode": "SIMPLE", "insecure_skip_verify": True}, detection.COMPONENT_STATE_SKIPPED),
+        (None, detection.COMPONENT_STATE_ABSENT),
+        ({"mode": "SIMPLE", "insecure_skip_verify": False}, detection.COMPONENT_STATE_ABSENT),
+        (
+            {
+                "mode": "SIMPLE",
+                "insecure_skip_verify": True,
+                "host": "lens-authz.other.svc.cluster.local",
+            },
+            detection.COMPONENT_STATE_ABSENT,
+        ),
+    ],
+)
+async def test_authz_detection_checks_destination_rule_tls_insecure(monkeypatch, dr_spec, expected):
+    spec = _authz_detection_spec(monkeypatch, serving_port=3001, tls_insecure=True)
+    namespace = spec.namespace
+    destination_rules = [] if dr_spec is None else [_authz_destination_rule(namespace, **dr_spec)]
+    runner = FakeRunner(
+        _authz_runner_objects(
+            namespace,
+            service=_authz_service(namespace, target_port=3001),
+            endpoints=_authz_endpoints(namespace, port=3001),
+            destination_rules=destination_rules,
+        )
+    )
+
+    result = await detection.detect_component(detection._Inventory(runner), spec, cluster_id="abc12345")
+
+    assert result.state == expected
+    if expected == detection.COMPONENT_STATE_ABSENT:
+        assert "DestinationRule TLS" in (result.detail or "")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("dr_spec", "expected"),
+    [
+        (None, detection.COMPONENT_STATE_SKIPPED),
+        ({"mode": "DISABLE"}, detection.COMPONENT_STATE_SKIPPED),
+        ({}, detection.COMPONENT_STATE_SKIPPED),
+        ({"mode": "SIMPLE"}, detection.COMPONENT_STATE_ABSENT),
+        ({"mode": "DISABLE", "host": "lens-authz.other.svc.cluster.local"}, detection.COMPONENT_STATE_ABSENT),
+    ],
+)
+async def test_authz_detection_checks_destination_rule_tls_disabled(monkeypatch, dr_spec, expected):
+    spec = _authz_detection_spec(monkeypatch, serving_port=3001, tls_insecure=False)
+    namespace = spec.namespace
+    destination_rules = [] if dr_spec is None else [_authz_destination_rule(namespace, **dr_spec)]
+    runner = FakeRunner(
+        _authz_runner_objects(
+            namespace,
+            service=_authz_service(namespace, target_port=3001),
+            endpoints=_authz_endpoints(namespace, port=3001),
+            destination_rules=destination_rules,
+        )
+    )
+
+    result = await detection.detect_component(detection._Inventory(runner), spec, cluster_id="abc12345")
+
+    assert result.state == expected
+    if expected == detection.COMPONENT_STATE_ABSENT:
+        assert "DestinationRule TLS" in (result.detail or "")
+
+
+@pytest.mark.asyncio
+async def test_authz_detection_skips_backend_drift_when_serving_port_is_unknown(monkeypatch):
+    spec = _authz_detection_spec(monkeypatch, serving_port=None)
+    assert spec.authz_port is None
+    namespace = spec.namespace
+    runner = FakeRunner(
+        _authz_runner_objects(
+            namespace,
+            service={"metadata": {"name": "lens-authz", "namespace": namespace}},
+            endpoints={
+                "metadata": {"name": "lens-authz", "namespace": namespace},
+                "subsets": [{"addresses": [{"ip": "10.0.0.9"}], "ports": [{"port": 8081}]}],
+            },
+        )
+    )
+
+    result = await detection.detect_component(detection._Inventory(runner), spec, cluster_id="abc12345")
+
+    assert result.state == detection.COMPONENT_STATE_SKIPPED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("forbidden_kind", ["services", "endpoints"])
+async def test_authz_detection_reuses_when_backend_resources_are_unreadable(monkeypatch, forbidden_kind):
+    spec = _authz_detection_spec(monkeypatch, serving_port=3001)
+    namespace = spec.namespace
+    runner = FakeRunner(
+        _authz_runner_objects(
+            namespace,
+            service=_authz_service(namespace, target_port=3001),
+            endpoints=_authz_endpoints(namespace, port=3001),
+        ),
+        forbidden={forbidden_kind},
+    )
+
+    result = await detection.detect_component(detection._Inventory(runner), spec, cluster_id="abc12345")
+
+    assert result.state == detection.COMPONENT_STATE_SKIPPED
+
+
+@pytest.mark.asyncio
+async def test_authz_detection_readable_drift_is_not_masked_by_an_admin_record(monkeypatch):
+    _set_authz_serving(monkeypatch, 3001)
+    namespace = "lens-system-abc12345"
+    plan = _plan(
+        gateway={
+            "provider": "istio",
+            "name": "lens-inference-gateway",
+            "authzHost": "10.0.0.9",
+        }
+    )
+    record = {
+        "clusterId": "abc12345",
+        "completedAt": "2026-01-01T00:00:00Z",
+        "component.gateway.authz.key": "gateway.authz",
+        "component.gateway.authz.state": "skipped-existing",
+        "component.gateway.authz.clusterId": "abc12345",
+        "component.gateway.authz.namespace": namespace,
+    }
+
+    class _Runner:
+        async def run(self, argv, *, timeout=30, input=None):  # noqa: A002
+            argv = [str(item) for item in argv]
+            if argv[:3] == ["kubectl", "get", "--raw"]:
+                return CommandResult(tuple(argv), 0, json.dumps({"groups": []}), "")
+            if argv[:3] == ["kubectl", "get", "envoyfilters.networking.istio.io"]:
+                return CommandResult(tuple(argv), 1, "", "Error from server (Forbidden): forbidden")
+            if argv[:3] == ["kubectl", "get", "destinationrules.networking.istio.io"]:
+                return CommandResult(tuple(argv), 0, json.dumps({"items": []}), "")
+            if argv[:3] == ["kubectl", "get", "services"]:
+                return CommandResult(
+                    tuple(argv),
+                    0,
+                    json.dumps({"items": [_authz_service(namespace, target_port=3003)]}),
+                    "",
+                )
+            if argv[:3] == ["kubectl", "get", "endpoints"]:
+                return CommandResult(
+                    tuple(argv),
+                    0,
+                    json.dumps({"items": [_authz_endpoints(namespace, host="10.0.0.9", port=3003)]}),
+                    "",
+                )
+            if argv[:3] == ["kubectl", "get", "configmap"]:
+                return CommandResult(tuple(argv), 0, json.dumps({"data": record}), "")
+            return CommandResult(tuple(argv), 1, "", "NotFound")
+
+    results, _evidence = await detection.detect_components_with_admin_record_and_record(
+        _Runner(), plan, cluster_id="abc12345", persist_record=False
+    )
+
+    assert results["gateway.authz"].state == detection.COMPONENT_STATE_ABSENT
+    assert "stale" in (results["gateway.authz"].detail or "")
 
 
 def test_authz_record_proof_is_scoped_to_the_cluster_that_wrote_it():
