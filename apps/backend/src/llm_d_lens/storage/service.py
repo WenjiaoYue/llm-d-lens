@@ -60,6 +60,7 @@ from llm_d_lens.storage.contracts import (
     StorageVolumePurpose,
     StorageVolumeStatus,
     _validate_optional_namespace,
+    derived_storage_name,
 )
 from llm_d_lens.storage.store import StorageVolumeStore, StorageVolumeStoreError, default_store
 
@@ -239,16 +240,16 @@ def _pv_name(volume: StorageVolume) -> str:
     """The volume's PersistentVolume name.
 
     A recorded name wins: adoption reuses retained PV/PVC objects whose names
-    need not match ``prism-storage-<volume id>``. Deriving a fresh name here
+    need not match ``lens-<volume id>``. Deriving a fresh name here
     would make satellites and the deploy mount disagree with the recorded
     objects (and re-apply a cluster-scoped PV the edit identity cannot touch).
     """
-    return str(volume.pv_name or f"prism-storage-{volume.id}")
+    return str(volume.pv_name or derived_storage_name(volume.id))
 
 
 def _pvc_name(volume: StorageVolume) -> str:
     """The volume's PersistentVolumeClaim name; a recorded (adopted) name wins."""
-    return str(volume.pvc_name or f"prism-storage-{volume.id}")
+    return str(volume.pvc_name or derived_storage_name(volume.id))
 
 
 def _validated_dns1123_namespace(value: Any) -> str | None:
@@ -3285,7 +3286,7 @@ def build_storage_volume_from_plan(
     taken = {item.strip().lower() for item in (existing_names or set()) if item}
     name = f"{raw_name[:54]}-{volume_id[-8:]}"[:63] if raw_name.lower() in taken else raw_name
 
-    pvc_name = adopt.pvc_name if adopt is not None else f"prism-storage-{volume_id}"
+    pvc_name = adopt.pvc_name if adopt is not None else derived_storage_name(volume_id)
     pv_name = None if kind == StorageVolumeKind.DYNAMIC_PVC else (adopt.pv_name if adopt is not None else pvc_name)
 
     target_namespace = plan.storage.namespace or plan.lens_namespace or storage_namespace_for_cluster(cluster_id)
@@ -4354,7 +4355,7 @@ async def verify_create_volume(
                 suffix += 1
             name = f"{name}-{suffix}"
 
-    pvc_name = f"prism-storage-{request.volume_id}"
+    pvc_name = derived_storage_name(request.volume_id)
     pv_name = None if request.kind == StorageVolumeKind.DYNAMIC_PVC else pvc_name
     candidate = StorageVolume(
         id=request.volume_id,

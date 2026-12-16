@@ -754,8 +754,8 @@ def test_storage_identity_prefers_the_record_then_the_plan():
     )
     assert operations_module._storage_identity(plan) == (
         plan.storage.volume_id,
-        f"prism-storage-{plan.storage.volume_id}",
-        f"prism-storage-{plan.storage.volume_id}",
+        f"lens-{plan.storage.volume_id}",
+        f"lens-{plan.storage.volume_id}",
     )
 
 
@@ -774,13 +774,13 @@ def test_storage_identity_falls_back_for_a_pending_record_and_empty_plan_id():
 
     assert operations_module._storage_identity(plan, pending) == (
         pending.id,
-        f"prism-storage-{pending.id}",
-        f"prism-storage-{pending.id}",
+        f"lens-{pending.id}",
+        f"lens-{pending.id}",
     )
 
     unidentified = plan.model_copy(update={"storage": plan.storage.model_copy(update={"volume_id": None})})
     assert operations_module._storage_identity(unidentified) == (None, None, None)
-    assert "prism-storage-None" not in " ".join(str(part) for part in operations_module._storage_identity(unidentified))
+    assert "lens-None" not in " ".join(str(part) for part in operations_module._storage_identity(unidentified))
 
 
 def _storage_kind_plan(**overrides):
@@ -825,11 +825,11 @@ def test_static_storage_creates_namespace_pv_and_pvc():
     pv_manifest = pv.apply.manifests[0]
     assert pv_manifest["kind"] == "PersistentVolume"
     assert pv_manifest["metadata"] == {
-        "name": f"prism-storage-{volume_id}",
+        "name": f"lens-{volume_id}",
         "labels": {"prism.ai/storage-volume-id": volume_id},
     }
     assert pv_manifest["spec"]["hostPath"]["path"] == "/data/models"
-    assert pv_manifest["spec"]["claimRef"]["name"] == f"prism-storage-{volume_id}"
+    assert pv_manifest["spec"]["claimRef"]["name"] == f"lens-{volume_id}"
     assert _check_tuples(pv) == {
         ("get", "", "persistentvolumes", None, "cluster"),
         ("create", "", "persistentvolumes", None, "cluster"),
@@ -842,13 +842,13 @@ def test_static_storage_creates_namespace_pv_and_pvc():
     assert pvc.apply.wait == (
         OperationWait(
             kind="pvc-bound",
-            target=f"pvc/prism-storage-{volume_id}",
+            target=f"pvc/lens-{volume_id}",
             namespace=expected_ns,
         ),
     )
     pvc_manifest = pvc.apply.manifests[0]
     assert pvc_manifest["metadata"] == {
-        "name": f"prism-storage-{volume_id}",
+        "name": f"lens-{volume_id}",
         "namespace": expected_ns,
         "labels": {"prism.ai/storage-volume-id": volume_id},
         "annotations": {
@@ -856,7 +856,7 @@ def test_static_storage_creates_namespace_pv_and_pvc():
             "prism.ai/storage-source-host-path": "/data/models",
         },
     }
-    assert pvc_manifest["spec"]["volumeName"] == f"prism-storage-{volume_id}"
+    assert pvc_manifest["spec"]["volumeName"] == f"lens-{volume_id}"
     assert _check_tuples(pvc) == {
         ("get", "", "persistentvolumeclaims", None, "namespace"),
         ("create", "", "persistentvolumeclaims", None, "namespace"),
@@ -889,8 +889,8 @@ def test_static_storage_precreates_satellites_in_known_pool_namespaces(monkeypat
     assert satellite.lens_action == "storage-satellites"
     assert satellite.depends_on == ()
     script = satellite.apply.stdin
-    assert f"prism-storage-{volume_id}-mnt-lens-deploy-01" in script
-    assert f"prism-storage-{volume_id}-mnt-lens-deploy-02" in script
+    assert f"lens-{volume_id}-mnt-lens-deploy-01" in script
+    assert f"lens-{volume_id}-mnt-lens-deploy-02" in script
     assert '"namespace": "lens-deploy-01"' in script
     assert '"namespace": "lens-deploy-02"' in script
     # Released-PV recovery is embedded, reusing the deploy bootstrap block.
@@ -924,6 +924,27 @@ def test_static_storage_precreates_satellites_in_known_pool_namespaces(monkeypat
     assert "prism.ai/storage-source-host-path=$LENS_LIVE_HOST_PATH" in script
     # The home PV operation stays a single-PV manifest; satellites moved out.
     assert len(operations["storage.pv"].apply.manifests) == 1
+
+
+def test_custom_storage_volume_id_uses_the_lens_prefix_for_generated_names(monkeypatch):
+    monkeypatch.setattr(
+        "llm_d_lens.deploy.namespace_pool.standard_pool_namespaces",
+        lambda _cluster_id: ["lens-deploy-01"],
+    )
+    plan = _storage_kind_plan(
+        volumeId="vol-1",
+        namespaceMode="existing",
+        purposes=["model-cache"],
+        readOnly=False,
+    )
+    operations = _by_id(build_operations(plan, cluster_id=CLUSTER_ID))
+
+    assert operations["storage.pv"].apply.manifests[0]["metadata"]["name"] == "lens-vol-1"
+    assert operations["storage.pvc"].apply.manifests[0]["metadata"]["name"] == "lens-vol-1"
+    assert operations["storage.pvc"].apply.manifests[0]["spec"]["volumeName"] == "lens-vol-1"
+    assert operations["storage.pvc"].apply.wait[0].target == "pvc/lens-vol-1"
+    script = operations["storage.satellites"].apply.stdin
+    assert "lens-vol-1-mnt-lens-deploy-01" in script
 
 
 def _adopted_storage_plan(
@@ -1199,7 +1220,8 @@ def test_dynamic_storage_has_no_pv():
     assert pvc_manifest["spec"]["storageClassName"] == "standard"
     assert "volumeName" not in pvc_manifest["spec"]
     assert operations["storage.namespace"].apply.manifests[0]["metadata"]["name"] == LENS_NAMESPACE
-    assert f"prism-storage-{volume_id}" not in str(pvc_manifest.get("metadata", {}).get("labels", {}))
+    assert pvc_manifest["metadata"]["name"] == f"lens-{volume_id}"
+    assert f"lens-{volume_id}" not in str(pvc_manifest.get("metadata", {}).get("labels", {}))
 
 
 def test_storage_operations_are_absent_for_kind_none():
@@ -1253,8 +1275,8 @@ def test_pending_record_falls_back_to_derived_pvc_and_pv_names():
     )
     operations = _by_id(build_operations(plan, cluster_id=CLUSTER_ID, storage_volume=record))
 
-    assert operations["storage.pv"].apply.manifests[0]["metadata"]["name"] == "prism-storage-storage-pending1"
-    assert operations["storage.pvc"].apply.manifests[0]["metadata"]["name"] == "prism-storage-storage-pending1"
+    assert operations["storage.pv"].apply.manifests[0]["metadata"]["name"] == "lens-storage-pending1"
+    assert operations["storage.pvc"].apply.manifests[0]["metadata"]["name"] == "lens-storage-pending1"
 
 
 def test_dynamic_record_never_gets_a_pv_name():
@@ -1283,7 +1305,7 @@ def test_dynamic_record_never_gets_a_pv_name():
     operations = _by_id(build_operations(plan, cluster_id=CLUSTER_ID, storage_volume=record))
 
     assert "storage.pv" not in operations
-    assert operations["storage.pvc"].apply.manifests[0]["metadata"]["name"] == "prism-storage-storage-dyn12345"
+    assert operations["storage.pvc"].apply.manifests[0]["metadata"]["name"] == "lens-storage-dyn12345"
     assert "volumeName" not in operations["storage.pvc"].apply.manifests[0]["spec"]
 
 
@@ -2264,7 +2286,7 @@ def test_model_cache_job_uses_the_stable_entry_and_storage_identity():
     }
     assert len(manifest["metadata"]["labels"]["lens.llm-d.ai/plan-hash"]) <= 63
     assert manifest["spec"]["template"]["spec"]["volumes"] == [
-        {"name": "model-cache", "persistentVolumeClaim": {"claimName": f"prism-storage-{plan.storage.volume_id}"}}
+        {"name": "model-cache", "persistentVolumeClaim": {"claimName": f"lens-{plan.storage.volume_id}"}}
     ]
     assert operation.depends_on == ("storage.pvc", "model-cache.token-secret")
     assert operation.apply.apply_options == ApplyOptions(delete_before_apply=True)

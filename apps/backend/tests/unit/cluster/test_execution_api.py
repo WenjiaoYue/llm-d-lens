@@ -3511,8 +3511,8 @@ def test_complete_execution_registers_planned_storage_and_model_cache(monkeypatc
     assert vol.kind == StorageVolumeKind.NFS
     assert vol.status == StorageVolumeStatus.READY
     assert vol.purposes == [StorageVolumePurpose.MODEL_CACHE]
-    assert vol.pvc_name == f"prism-storage-storage-{cluster.id}"
-    assert vol.pv_name == f"prism-storage-storage-{cluster.id}"
+    assert vol.pvc_name == f"lens-storage-{cluster.id}"
+    assert vol.pv_name == f"lens-storage-{cluster.id}"
     assert storage_store.get_owner(vol.id) == owner.id
 
     mc_entry = default_mc_store().get(f"model-cache-{cluster.id}")
@@ -3766,6 +3766,8 @@ def test_complete_execution_pre_syncs_local_disk_model_cache_and_schedules_scan(
     vol = default_storage_store().get(f"storage-{cluster.id}")
     assert vol is not None
     assert vol.kind == StorageVolumeKind.LOCAL_DISK
+    assert vol.pvc_name == f"lens-storage-{cluster.id}"
+    assert vol.pv_name == f"lens-storage-{cluster.id}"
     assert vol.local_disk is not None and vol.local_disk.namespace == LENS_NAMESPACE
     mc_entry = default_mc_store().get(f"model-cache-{cluster.id}")
     assert mc_entry is not None

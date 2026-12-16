@@ -2452,8 +2452,185 @@ def test_satellite_storage_detection_script_requires_bound_phase():
 
     script = "\n".join(detection._render_detection_function(spec))
 
-    assert '"$phase" != "Bound"' in script
+    assert '[[ "$ok" == 1 && "$phase" == "Bound" ]]' in script
     assert "storage-satellites:storage-new" in script
+
+
+def test_satellite_storage_spec_uses_lens_primary_and_legacy_alias():
+    def spec_for(volume_id: str):
+        plan = _plan(
+            storage={
+                "kind": "local-disk",
+                "volumeId": volume_id,
+                "hostPath": "/data/models",
+                "capacity": "50Gi",
+                "purposes": ["model-cache"],
+                "readOnly": False,
+            }
+        )
+        return next(
+            item
+            for item in detection.component_specs(plan, cluster_id="abc12345")
+            if item.key.startswith("storage-satellites:")
+        )
+
+    default_spec = spec_for("storage-3e9a0f52")
+    assert default_spec.storage_pvc_name == "lens-storage-3e9a0f52"
+    assert default_spec.storage_pvc_aliases == ("prism-storage-storage-3e9a0f52",)
+    custom_spec = spec_for("vol-1")
+    assert custom_spec.storage_pvc_name == "lens-vol-1"
+    assert custom_spec.storage_pvc_aliases == ("prism-storage-vol-1",)
+
+
+def test_satellite_storage_spec_prefers_recorded_adoption_name_without_alias():
+    plan = _plan(
+        storage={
+            "kind": "local-disk",
+            "volumeId": "storage-new",
+            "namespaceMode": "existing",
+            "hostPath": "/data/models",
+            "capacity": "50Gi",
+            "accessMode": "ReadWriteMany",
+            "purposes": ["model-cache"],
+            "readOnly": False,
+            "adoptExisting": {
+                "pvcName": "prism-storage-storage-old",
+                "pvName": "prism-storage-storage-old",
+                "ownerId": "storage-old",
+                "capacity": "50Gi",
+                "accessMode": "ReadWriteMany",
+            },
+        }
+    )
+
+    spec = next(
+        item
+        for item in detection.component_specs(plan, cluster_id="abc12345")
+        if item.key.startswith("storage-satellites:")
+    )
+
+    assert spec.storage_pvc_name == "prism-storage-storage-old"
+    assert spec.storage_pvc_aliases == ()
+    assert "storage-new" in spec.storage_owner_ids
+    assert "storage-old" in spec.storage_owner_ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("pvc_name", "phase", "owner", "expected"),
+    [
+        ("prism-storage-storage-new", "Bound", "storage-new", detection.COMPONENT_STATE_SKIPPED),
+        ("lens-storage-new", "Bound", "storage-new", detection.COMPONENT_STATE_SKIPPED),
+        ("prism-storage-storage-new", "Pending", "storage-new", detection.COMPONENT_STATE_ABSENT),
+        ("prism-storage-storage-new", "Bound", "storage-other", detection.COMPONENT_STATE_ABSENT),
+        ("unrelated-pvc", "Bound", "storage-new", detection.COMPONENT_STATE_ABSENT),
+    ],
+)
+async def test_satellite_storage_detection_accepts_legacy_alias_only_when_bound_and_owned(
+    pvc_name,
+    phase,
+    owner,
+    expected,
+):
+    spec = detection.DetectionSpec(
+        key="storage-satellites:storage-new",
+        title="Model Cache storage satellites",
+        namespace="lens-system-a",
+        kind="satellite-storage",
+        storage_pvc_name="lens-storage-new",
+        storage_pvc_aliases=("prism-storage-storage-new",),
+        storage_owner_ids=("storage-new",),
+        storage_pool_namespaces=("lens-deploy-01", "lens-deploy-02"),
+    )
+
+    class Runner:
+        async def run(self, argv, **_kwargs):
+            namespace = argv[argv.index("--namespace") + 1]
+            item = {
+                "metadata": {
+                    "name": pvc_name,
+                    "namespace": namespace,
+                    "labels": {"prism.ai/storage-volume-id": owner},
+                },
+                "status": {"phase": phase},
+            }
+            return CommandResult(tuple(argv), 0, json.dumps({"items": [item]}), "")
+
+    result = await detection.detect_component(detection._Inventory(runner=Runner()), spec)
+    assert result.state == expected
+
+
+def test_admin_bash_satellite_storage_detection_accepts_legacy_alias_and_rejects_unbound_or_missing(tmp_path):
+    spec = detection.DetectionSpec(
+        key="storage-satellites:storage-3e9a0f52",
+        title="Model Cache storage satellites",
+        namespace="lens-system-a",
+        kind="satellite-storage",
+        storage_pvc_name="lens-storage-3e9a0f52",
+        storage_pvc_aliases=("prism-storage-storage-3e9a0f52",),
+        storage_owner_ids=("storage-3e9a0f52",),
+        storage_pool_namespaces=("lens-deploy-01",),
+    )
+    kubectl = tmp_path / "kubectl"
+    kubectl.write_text(
+        """#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$1" == "get" && "$2" == "namespace" ]]; then
+  exit "${NAMESPACE_RC:-0}"
+fi
+if [[ "$1" == "get" && "$2" == "pvc" ]]; then
+  if [[ "$3" == "${EXPECTED_PVC:-}" && "$5" == "lens-deploy-01" ]]; then
+    printf '%s|%s\\n' "${OWNER:-}" "${PHASE:-Bound}"
+    exit 0
+  fi
+  exit 1
+fi
+exit 1
+""",
+        encoding="utf-8",
+    )
+    kubectl.chmod(0o755)
+    script = (
+        "#!/usr/bin/env bash\nset -euo pipefail\n"
+        + "\n".join(detection.render_admin_detection_lines([spec]))
+        + "\n"
+        + "lens_detect_component 'storage-satellites:storage-3e9a0f52'\n"
+        + 'printf "STATE=%s\\n" "$LENS_DETECT_STATE"\n'
+    )
+
+    def run(**env):
+        return subprocess.run(
+            ["/bin/bash", "-c", script],
+            env={"PATH": f"{tmp_path}:{os.environ.get('PATH', '')}", **env},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    legacy_bound = run(EXPECTED_PVC="prism-storage-storage-3e9a0f52", OWNER="storage-3e9a0f52", PHASE="Bound")
+    assert legacy_bound.returncode == 0, legacy_bound.stderr
+    assert "STATE=skipped-existing" in legacy_bound.stdout
+
+    primary_bound = run(EXPECTED_PVC="lens-storage-3e9a0f52", OWNER="storage-3e9a0f52", PHASE="Bound")
+    assert primary_bound.returncode == 0, primary_bound.stderr
+    assert "STATE=skipped-existing" in primary_bound.stdout
+
+    legacy_pending = run(EXPECTED_PVC="prism-storage-storage-3e9a0f52", OWNER="storage-3e9a0f52", PHASE="Pending")
+    assert legacy_pending.returncode == 0, legacy_pending.stderr
+    assert "STATE=absent" in legacy_pending.stdout
+
+    legacy_missing = run(EXPECTED_PVC="other-pvc", OWNER="storage-3e9a0f52", PHASE="Bound")
+    assert legacy_missing.returncode == 0, legacy_missing.stderr
+    assert "STATE=absent" in legacy_missing.stdout
+
+    namespace_missing = run(
+        EXPECTED_PVC="prism-storage-storage-3e9a0f52",
+        OWNER="storage-3e9a0f52",
+        PHASE="Bound",
+        NAMESPACE_RC="1",
+    )
+    assert namespace_missing.returncode == 0, namespace_missing.stderr
+    assert "STATE=absent" in namespace_missing.stdout
 
 
 def test_controller_namespace_survives_authoritative_storage_and_merge():

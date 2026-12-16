@@ -36,6 +36,11 @@ def validate_storage_volume_id(value: str) -> str:
     return value
 
 
+def derived_storage_name(volume_id: str) -> str:
+    """Default PVC/PV name derived from a storage volume id (``lens-<id>``)."""
+    return f"lens-{volume_id}"
+
+
 def _validate_optional_namespace(value: str | None) -> str | None:
     """Validate an optional Kubernetes namespace (DNS-1123 label), coercing empty strings to ``None``."""
     if value is None or value == "":

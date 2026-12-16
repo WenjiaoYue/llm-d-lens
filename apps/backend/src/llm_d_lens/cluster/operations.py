@@ -72,6 +72,7 @@ from llm_d_lens.storage.contracts import (
     StorageVolume,
     StorageVolumeKind,
     StorageVolumePurpose,
+    derived_storage_name,
 )
 from llm_d_lens.versions import (
     LWS_CHART,
@@ -1584,11 +1585,11 @@ def _storage_identity(
     """``(volume_id, pvc_name, pv_name)`` for storage operations.
 
     A record is authoritative for an existing volume; otherwise the stable
-    plan id derives the same ``prism-storage-<id>`` names.
+    plan id derives the same ``lens-<id>`` names.
     """
 
     if storage_volume is not None:
-        derived = f"prism-storage-{storage_volume.id}"
+        derived = derived_storage_name(storage_volume.id)
         pv_name = None if storage_volume.kind == StorageVolumeKind.DYNAMIC_PVC else storage_volume.pv_name or derived
         return storage_volume.id, storage_volume.pvc_name or derived, pv_name
     adopt = getattr(plan.storage, "adopt_existing", None)
@@ -1598,9 +1599,9 @@ def _storage_identity(
     volume_id = plan.storage.volume_id
     if not volume_id:
         # An old plan may predate the stable identity; callers must not derive
-        # names like ``prism-storage-None``.
+        # names like ``lens-None``.
         return None, None, None
-    name = f"prism-storage-{volume_id}"
+    name = derived_storage_name(volume_id)
     pv_name = None if plan.storage.kind == "dynamic-pvc" else name
     return volume_id, name, pv_name
 
@@ -2077,11 +2078,11 @@ def _storage_volume_from_plan(plan: ProvisioningPlan, *, volume_id: str, cluster
         "capacity": storage.capacity or "",
         "read_only": storage.read_only,
         "purposes": storage.purposes,
-        "pvc_name": adopt.pvc_name if adopt is not None else f"prism-storage-{volume_id}",
+        "pvc_name": adopt.pvc_name if adopt is not None else derived_storage_name(volume_id),
         "pv_name": (
             None
             if storage.kind == "dynamic-pvc"
-            else (adopt.pv_name if adopt is not None else f"prism-storage-{volume_id}")
+            else (adopt.pv_name if adopt is not None else derived_storage_name(volume_id))
         ),
     }
     if storage.kind == "local-disk" and storage.host_path:

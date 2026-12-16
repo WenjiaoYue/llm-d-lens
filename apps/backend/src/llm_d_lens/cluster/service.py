@@ -6878,8 +6878,8 @@ async def _delete_storage_volumes(
 
     The volume's PVC/PV must go with it: dropping only the Lens record leaves
     the Kubernetes objects bound on the cluster with no record left to reach
-    them from (observed live as hundreds of orphaned ``prism-storage-*``
-    PVC/PVs accumulated from cancelled wizard runs).
+    them from (observed live as hundreds of orphaned storage satellite PVC/PVs
+    accumulated from cancelled wizard runs).
 
     ``keep_model_files=True`` preserves the previous data semantics -- Model
     Cache records are dropped but downloaded weights on the underlying

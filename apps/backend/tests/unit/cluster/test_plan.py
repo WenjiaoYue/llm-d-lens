@@ -800,6 +800,14 @@ def test_storage_volume_id_is_preserved_and_hashed_stably():
     assert plan_hash(changed) != plan_hash(plan)
 
 
+def test_custom_storage_volume_id_is_preserved_in_the_normalized_plan():
+    plan = _normalized(
+        storage={"kind": "local-disk", "volumeId": "vol-1", "hostPath": "/data/models", "capacity": "50Gi"}
+    )
+
+    assert plan.storage.volume_id == "vol-1"
+
+
 def test_storage_volume_id_may_stay_empty_without_a_cluster_id():
     data = {
         **_plan_data(),

@@ -125,8 +125,42 @@ def test_pvc_manifest_dynamic_pvc_references_storage_class():
 def test_pvc_manifest_local_disk_binds_to_static_pv():
     volume = _local_disk_volume()
     manifest = _pvc_manifest(volume)
-    assert manifest["spec"]["volumeName"] == f"prism-storage-{volume.id}"
+    assert manifest["spec"]["volumeName"] == f"lens-{volume.id}"
     assert manifest["spec"]["storageClassName"] == ""
+
+
+def test_generated_storage_names_use_lens_prefix_and_recorded_names_win():
+    generated = _local_disk_volume(id="storage-3e9a0f52")
+    assert _pv_manifest(generated)["metadata"]["name"] == "lens-storage-3e9a0f52"
+    assert _pvc_manifest(generated)["metadata"]["name"] == "lens-storage-3e9a0f52"
+
+    custom = _local_disk_volume(id="vol-1")
+    assert _pv_manifest(custom)["metadata"]["name"] == "lens-vol-1"
+    assert _pvc_manifest(custom)["metadata"]["name"] == "lens-vol-1"
+
+    dynamic = _dynamic_pvc_volume(id="storage-dyn1")
+    assert _pv_manifest(dynamic) is None
+    assert _pvc_manifest(dynamic)["metadata"]["name"] == "lens-storage-dyn1"
+
+    recorded = _local_disk_volume(
+        id="storage-3e9a0f52",
+        pvcName="prism-storage-storage-old",
+        pvName="prism-storage-storage-old",
+    )
+    assert _pv_manifest(recorded)["metadata"]["name"] == "prism-storage-storage-old"
+    assert _pvc_manifest(recorded)["metadata"]["name"] == "prism-storage-storage-old"
+    assert storage_service._pvc_name(recorded) == "prism-storage-storage-old"
+    assert storage_service._pv_name(recorded) == "prism-storage-storage-old"
+
+
+def test_satellite_names_follow_generated_lens_pvc():
+    volume = _nfs_volume(id="storage-3e9a0f52")
+    namespace = "lens-deploy-01"
+    pvc = storage_service._satellite_pvc_manifest(volume, namespace=namespace)
+    pv = storage_service._satellite_pv_manifest(volume, namespace=namespace)
+    assert pvc["metadata"]["name"] == "lens-storage-3e9a0f52"
+    assert pv["metadata"]["name"] == "lens-storage-3e9a0f52-mnt-lens-deploy-01"
+    assert pv["spec"]["claimRef"] == {"namespace": namespace, "name": "lens-storage-3e9a0f52"}
 
 
 @pytest.mark.asyncio
@@ -903,8 +937,8 @@ async def test_create_volume_objects_marks_ready_on_success(monkeypatch):
     volume = _local_disk_volume()
     result = await create_volume_objects(volume, cluster_id="cluster-1")
     assert result.status == StorageVolumeStatus.READY
-    assert result.pvc_name == f"prism-storage-{volume.id}"
-    assert result.pv_name == f"prism-storage-{volume.id}"
+    assert result.pvc_name == f"lens-{volume.id}"
+    assert result.pv_name == f"lens-{volume.id}"
     assert [call[:2] for call in runner.calls] == [
         ["kubectl", "get"],
         ["kubectl", "get"],
@@ -1216,8 +1250,8 @@ async def test_build_storage_volume_from_plan_and_disambiguation():
     assert vol is not None
     assert vol.id == "storage-c1abcd12"
     assert vol.name == "Shared Cache-c1abcd12"
-    assert vol.pvc_name == "prism-storage-storage-c1abcd12"
-    assert vol.pv_name == "prism-storage-storage-c1abcd12"
+    assert vol.pvc_name == "lens-storage-c1abcd12"
+    assert vol.pv_name == "lens-storage-c1abcd12"
     assert vol.known_nodes == ["node-a", "node-b"]
 
     dyn_plan = ProvisioningPlan.model_validate(
@@ -1234,8 +1268,25 @@ async def test_build_storage_volume_from_plan_and_disambiguation():
     )
     dyn_vol = storage_service.build_storage_volume_from_plan(dyn_plan, cluster_id="c1", known_nodes=["node-a"])
     assert dyn_vol is not None
+    assert dyn_vol.pvc_name == "lens-storage-dyn1"
     assert dyn_vol.pv_name is None
     assert dyn_vol.known_nodes == []
+
+    custom_plan = ProvisioningPlan.model_validate(
+        {
+            "storage": {
+                "kind": "local-disk",
+                "volumeId": "vol-1",
+                "capacity": "10Gi",
+                "readOnly": True,
+                "hostPath": "/data/custom",
+            }
+        }
+    )
+    custom_vol = storage_service.build_storage_volume_from_plan(custom_plan, cluster_id="c1")
+    assert custom_vol is not None
+    assert custom_vol.pvc_name == "lens-vol-1"
+    assert custom_vol.pv_name == "lens-vol-1"
 
 
 def test_build_storage_volume_prefers_the_previous_name_for_an_adopted_pair(monkeypatch):
@@ -2462,8 +2513,8 @@ async def test_verify_create_volume_non_admin_applies_pvc_and_polls_until_bound(
         phase = "Pending" if pvc_polls["count"] == 2 else "Bound"
         return [
             {
-                "metadata": {"name": "prism-storage-storage-edit1", "namespace": "team-inference"},
-                "spec": {"volumeName": "prism-storage-storage-edit1"},
+                "metadata": {"name": "lens-storage-edit1", "namespace": "team-inference"},
+                "spec": {"volumeName": "lens-storage-edit1"},
                 "status": {"phase": phase},
             }
         ]
@@ -2492,7 +2543,7 @@ async def test_verify_create_volume_non_admin_applies_pvc_and_polls_until_bound(
             raise storage_service.StoragePermissionError("403 pv")
         return [
             {
-                "metadata": {"name": "prism-storage-storage-edit2", "namespace": "team-inference"},
+                "metadata": {"name": "lens-storage-edit2", "namespace": "team-inference"},
                 "spec": {},
                 "status": {"phase": "Pending"},
             }
@@ -2743,7 +2794,7 @@ async def test_verify_create_volume_rejects_wrong_pv_and_wrong_claim_ref_in_k8s_
         readOnly=True,
         localDisk=LocalDiskSpec(hostPath="/data/models", namespace="lens-storage-283db094"),
     )
-    expected_name = "prism-storage-storage-spoof1"
+    expected_name = "lens-storage-spoof1"
 
     # 1. Kubernetes (not pv_forbidden): PVC bound to dynamic CSI PV while static PV is Bound elsewhere -> rejected
     async def list_wrong_vol_name(resource, *, namespace=None, **_kw):
@@ -3465,8 +3516,8 @@ async def test_create_volume_objects_does_not_adopt_a_kept_pv_with_a_different_s
     monkeypatch.setattr(storage_service, "_ensure_namespace", _no_op_namespace)
     result = await create_volume_objects(volume, cluster_id="cluster-1", store=store)
     assert result.status == StorageVolumeStatus.READY
-    assert result.pv_name == f"prism-storage-{volume.id}"
-    assert result.pvc_name == f"prism-storage-{volume.id}"
+    assert result.pv_name == f"lens-{volume.id}"
+    assert result.pvc_name == f"lens-{volume.id}"
 
 
 @pytest.mark.asyncio
@@ -3502,8 +3553,8 @@ async def test_create_volume_objects_does_not_adopt_a_pair_owned_by_a_live_volum
     monkeypatch.setattr(storage_service, "_ensure_namespace", _no_op_namespace)
     result = await create_volume_objects(volume, cluster_id="cluster-1", store=store)
     assert result.status == StorageVolumeStatus.READY
-    assert result.pv_name == f"prism-storage-{volume.id}"
-    assert result.pvc_name == f"prism-storage-{volume.id}"
+    assert result.pv_name == f"lens-{volume.id}"
+    assert result.pvc_name == f"lens-{volume.id}"
     assert any(call[:2] == ["kubectl", "apply"] for call in calls)
     assert not any(call[:2] == ["kubectl", "patch"] for call in calls)
 

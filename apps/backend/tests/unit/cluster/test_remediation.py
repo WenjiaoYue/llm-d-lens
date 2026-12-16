@@ -1986,6 +1986,9 @@ def test_render_admin_operations_script_emits_storage_rbac_for_sa_user_group_and
     kinds = [(doc["kind"], doc["metadata"]["name"], doc["metadata"].get("namespace")) for doc in docs]
     assert ("Role", storage_role, storage_ns) in kinds
     assert ("RoleBinding", storage_role, storage_ns) in kinds
+    generated_name = f"lens-{plan.storage.volume_id}"
+    assert ("PersistentVolume", generated_name, None) in kinds
+    assert ("PersistentVolumeClaim", generated_name, storage_ns) in kinds
     rb_doc = next(doc for doc in docs if doc["kind"] == "RoleBinding")
     assert rb_doc["subjects"] == [{"kind": "ServiceAccount", "name": "runner-sa", "namespace": "team-inference"}]
 
@@ -2088,6 +2091,7 @@ def test_admin_script_adopted_storage_satellites_accepts_plan_owner_id(monkeypat
 
     assert "Pre-creating Model Cache satellites" in script
     assert f"ACCEPTED_STORAGE_VOLUME_IDS='{volume_id} storage-old'" in script
+    assert "PVC_NAME=prism-storage-storage-old" in script
     syntax = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True, check=False)
     assert syntax.returncode == 0, syntax.stderr
 

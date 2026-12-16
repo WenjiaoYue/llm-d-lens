@@ -46,8 +46,8 @@ List Lens storage volumes and optionally filter by cluster, kind, readiness, pur
           "localDisk": {
             "hostPath": "/srv/model-cache"
           },
-          "pvcName": "prism-storage-storage-3e9a0f52",
-          "pvName": "prism-storage-storage-3e9a0f52",
+          "pvcName": "lens-storage-3e9a0f52",
+          "pvName": "lens-storage-3e9a0f52",
           "adoptedForeign": false,
           "knownNodes": [
             "worker-1",
@@ -113,8 +113,8 @@ Get one Lens storage volume by id, including its current node-drift and usage me
       "localDisk": {
         "hostPath": "/srv/model-cache"
       },
-      "pvcName": "prism-storage-storage-3e9a0f52",
-      "pvName": "prism-storage-storage-3e9a0f52",
+      "pvcName": "lens-storage-3e9a0f52",
+      "pvName": "lens-storage-3e9a0f52",
       "knownNodes": [
         "worker-1",
         "worker-2"
@@ -164,7 +164,7 @@ Get live PVC and PV status for selected storage volumes. Unknown ids are ignored
         "storage-3e9a0f52": {
           "persistentVolumeClaims": [
             {
-              "name": "prism-storage-storage-3e9a0f52",
+              "name": "lens-storage-3e9a0f52",
               "namespace": "lens-system-283db094",
               "phase": "Bound",
               "capacity": "500Gi",
@@ -175,9 +175,9 @@ Get live PVC and PV status for selected storage volumes. Unknown ids are ignored
               "volumeMode": "Filesystem",
               "createdAt": "2026-09-23T08:31:12Z",
               "uid": "6ac7d2ef-1b9f-48df-9006-e4dff0b6cc02",
-              "volumeName": "prism-storage-storage-3e9a0f52",
+              "volumeName": "lens-storage-3e9a0f52",
               "persistentVolume": {
-                "name": "prism-storage-storage-3e9a0f52",
+                "name": "lens-storage-3e9a0f52",
                 "namespace": null,
                 "phase": "Bound",
                 "capacity": "500Gi",
@@ -229,7 +229,7 @@ Create and provision a new Lens storage volume. The route registers the pending 
     Request body (`StorageVolumeCreateRequest`):
 
     - `clusterId` (`string`): owning cluster id.
-    - `name` (`string`): volume name; blank allows the route to auto-generate one. Names must be unique **within a cluster** and are compared case-insensitively, so two clusters may each hold an `a100-model-cache` while `Cache` and `cache` collide on one cluster. A collision returns a `409` `storage_volume_name_conflict` problem for an explicit name, or disambiguates an auto-generated name with a numeric suffix. The name is a display label only: the volume's `id` is its identity, and its PVC/PV are named `prism-storage-{id}`.
+    - `name` (`string`): volume name; blank allows the route to auto-generate one. Names must be unique **within a cluster** and are compared case-insensitively, so two clusters may each hold an `a100-model-cache` while `Cache` and `cache` collide on one cluster. A collision returns a `409` `storage_volume_name_conflict` problem for an explicit name, or disambiguates an auto-generated name with a numeric suffix. The name is a display label only: the volume's `id` is its identity, and its PVC/PV are named `lens-{id}` (a reused or adopted volume keeps its existing recorded PVC/PV names).
     - `kind` (`"local-disk" | "nfs" | "dynamic-pvc"`)
     - `capacity` (`string`): Kubernetes quantity like `500Gi`.
     - `readOnly` (`boolean`, default `true`)
@@ -509,8 +509,8 @@ Delete a Lens storage volume registration and, where relevant, its Kubernetes re
       "localDisk": {
         "hostPath": "/srv/model-cache"
       },
-      "pvcName": "prism-storage-storage-3e9a0f52",
-      "pvName": "prism-storage-storage-3e9a0f52",
+      "pvcName": "lens-storage-3e9a0f52",
+      "pvName": "lens-storage-3e9a0f52",
       "knownNodes": [
         "worker-1",
         "worker-2"

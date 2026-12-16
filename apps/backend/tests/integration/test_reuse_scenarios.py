@@ -623,6 +623,90 @@ def test_satellite_storage_labelled_with_an_older_volume_id_is_accepted_via_owne
     assert result.state == component_detection.COMPONENT_STATE_SKIPPED
 
 
+def test_satellite_storage_generates_lens_names_and_still_detects_legacy_prism_names(tmp_path, monkeypatch):
+    import os
+    import subprocess
+
+    monkeypatch.setattr(hostinfo, "current_serving_port", lambda: 8084)
+    cluster = registry.create_cluster("satellite-legacy-name", "", "kubeconfig: {}", draft=True)
+    plan = _plan(cluster.id)
+    spec = next(
+        item
+        for item in component_detection.component_specs(plan, cluster_id=cluster.id)
+        if item.key == "storage-satellites:storage-new"
+    )
+    assert spec.storage_pvc_name == "lens-storage-new"
+    assert spec.storage_pvc_aliases == ("prism-storage-storage-new",)
+
+    # New generation uses lens-* names; only detection accepts the legacy name.
+    operations = {operation.id: operation for operation in build_operations(plan, cluster_id=cluster.id)}
+    assert operations["storage.pv"].apply.manifests[0]["metadata"]["name"] == "lens-storage-new"
+    assert operations["storage.pvc"].apply.manifests[0]["metadata"]["name"] == "lens-storage-new"
+    satellite_script = operations["storage.satellites"].apply.stdin or ""
+    assert "lens-storage-new" in satellite_script
+    assert "prism-storage-storage-new" not in satellite_script
+
+    class _LegacySatelliteRunner:
+        async def run(self, argv, *, input=None, timeout=None, **_kwargs):  # noqa: A002
+            namespace = str(argv[argv.index("--namespace") + 1])
+            return CommandResult(
+                tuple(str(item) for item in argv),
+                0,
+                json.dumps(
+                    {
+                        "items": [
+                            {
+                                "metadata": {
+                                    "name": "prism-storage-storage-new",
+                                    "namespace": namespace,
+                                    "labels": {"prism.ai/storage-volume-id": "storage-new"},
+                                },
+                                "status": {"phase": "Bound"},
+                            }
+                        ]
+                    }
+                ),
+                "",
+            )
+
+    result = asyncio.run(
+        component_detection.detect_component(
+            component_detection._Inventory(_LegacySatelliteRunner()),
+            spec,
+        )
+    )
+    assert result.state == component_detection.COMPONENT_STATE_SKIPPED
+
+    fake_kubectl = tmp_path / "kubectl"
+    fake_kubectl.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        'if [[ "$1" == "get" && "$2" == "namespace" ]]; then exit 0; fi\n'
+        'if [[ "$1" == "get" && "$2" == "pvc" ]]; then\n'
+        '  if [[ "$3" == "prism-storage-storage-new" ]]; then printf "storage-new|Bound\\n"; exit 0; fi\n'
+        "  exit 1\n"
+        "fi\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    fake_kubectl.chmod(0o755)
+    script = (
+        "#!/usr/bin/env bash\nset -euo pipefail\n"
+        + "\n".join(component_detection.render_admin_detection_lines([spec]))
+        + "\nlens_detect_component 'storage-satellites:storage-new'\n"
+        + 'printf "STATE=%s\\n" "$LENS_DETECT_STATE"\n'
+    )
+    bash_result = subprocess.run(
+        ["/bin/bash", "-c", script],
+        env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bash_result.returncode == 0, bash_result.stderr
+    assert "STATE=skipped-existing" in bash_result.stdout
+
+
 # ---------------------------------------------------------------------------
 # (e) storage source: admin record resolves it; a PVC annotation is a prefill
 # ---------------------------------------------------------------------------

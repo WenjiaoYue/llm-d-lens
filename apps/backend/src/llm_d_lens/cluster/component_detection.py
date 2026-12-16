@@ -55,6 +55,7 @@ from llm_d_lens.model_service.gateway_providers import (
     authz_policy_targets_gateway,
     authz_service_matches,
 )
+from llm_d_lens.storage.contracts import derived_storage_name
 from llm_d_lens.versions import LWS_NAMESPACE
 
 logger = logging.getLogger(__name__)
@@ -256,10 +257,12 @@ class DetectionSpec:
     authz_host: str | None = None
     authz_port: int | None = None
     authz_tls_insecure: bool = False
-    #: Satellite-storage detection: the expected satellite PVC name, the volume
-    #: id plus recorded adoption aliases accepted as its owner label, and every
-    #: pool namespace the plan will have.
+    #: Satellite-storage detection: the expected satellite PVC name, any legacy
+    #: derived names still accepted, the volume id plus recorded adoption
+    #: aliases accepted as its owner label, and every pool namespace the plan
+    #: will have.
     storage_pvc_name: str | None = None
+    storage_pvc_aliases: tuple[str, ...] = ()
     storage_owner_ids: tuple[str, ...] = ()
     storage_pool_namespaces: tuple[str, ...] = ()
 
@@ -1295,7 +1298,9 @@ def _storage_satellites_spec(plan: Any, *, cluster_id: str | None) -> DetectionS
     Per-cluster/volume state, so it is never record-satisfiable. The expected
     owner label accepts the volume id and every recorded adoption alias, so a
     reused namespace whose satellites still carry the prior cluster's id is
-    recognized as satisfied.
+    recognized as satisfied. Unless an adopted PVC name is recorded, the legacy
+    derived ``prism-storage-<volume id>`` satellite name is still accepted so
+    pre-rename clusters remain detected as present.
     """
     storage = getattr(plan, "storage", None)
     if storage is None or storage.kind not in {"local-disk", "nfs"}:
@@ -1314,7 +1319,13 @@ def _storage_satellites_spec(plan: Any, *, cluster_id: str | None) -> DetectionS
     )
     if not volume_id:
         return None
-    pvc_name = (str(getattr(adopt, "pvc_name", "") or "") if adopt is not None else "") or f"prism-storage-{volume_id}"
+    adopt_pvc_name = str(getattr(adopt, "pvc_name", "") or "") if adopt is not None else ""
+    if adopt_pvc_name:
+        pvc_name = adopt_pvc_name
+        pvc_aliases: tuple[str, ...] = ()
+    else:
+        pvc_name = derived_storage_name(volume_id)
+        pvc_aliases = (f"prism-storage-{volume_id}",)
     owners = {str(volume_id)}
     try:
         from llm_d_lens.storage.contracts import StorageVolume, StorageVolumeKind  # noqa: PLC0415
@@ -1342,6 +1353,7 @@ def _storage_satellites_spec(plan: Any, *, cluster_id: str | None) -> DetectionS
         namespace=str(getattr(storage, "namespace", "") or getattr(plan, "lens_namespace", "") or ""),
         kind="satellite-storage",
         storage_pvc_name=pvc_name,
+        storage_pvc_aliases=pvc_aliases,
         storage_owner_ids=tuple(sorted(owners)),
         storage_pool_namespaces=tuple(standard_pool_namespaces(cluster_id)),
     )
@@ -4068,9 +4080,9 @@ async def _detect_authz(
 async def _detect_satellite_storage(inventory: _Inventory, spec: DetectionSpec) -> ComponentDetection:
     """Every pool namespace must hold a Bound satellite PVC owned by this volume."""
     owners = set(spec.storage_owner_ids)
-    pvc_name = spec.storage_pvc_name or ""
+    pvc_names = {name for name in (spec.storage_pvc_name, *spec.storage_pvc_aliases) if name}
     namespaces = list(spec.storage_pool_namespaces)
-    if not owners or not pvc_name or not namespaces:
+    if not owners or not pvc_names or not namespaces:
         return ComponentDetection(
             key=spec.key,
             title=spec.title,
@@ -4088,7 +4100,7 @@ async def _detect_satellite_storage(inventory: _Inventory, spec: DetectionSpec) 
         found = False
         for item in items:
             metadata = item.get("metadata") or {}
-            if str(metadata.get("name") or "") != pvc_name:
+            if str(metadata.get("name") or "") not in pvc_names:
                 continue
             owner = str((metadata.get("labels") or {}).get("prism.ai/storage-volume-id") or "")
             if owner in owners and str((item.get("status") or {}).get("phase") or "") == "Bound":
@@ -6869,20 +6881,25 @@ def _render_detection_function(spec: DetectionSpec, *, cluster_id: str | None = 
                 ]
             )
     elif spec.kind == "satellite-storage":
-        pvc = _bash_quote(spec.storage_pvc_name or "")
+        pvcs = " ".join(_bash_quote(name) for name in (spec.storage_pvc_name, *spec.storage_pvc_aliases) if name)
         owners = " ".join(_bash_quote(item) for item in spec.storage_owner_ids)
         nss = " ".join(_bash_quote(item) for item in spec.storage_pool_namespaces)
         lines.extend(
             [
-                f"  local pvc={pvc} owner='' phase='' ns='' missing=0 ok=0",
+                "  local pvc='' owner='' phase='' ns='' missing=0 ok=0 found=0",
                 "  local owners=( " + owners + " )",
+                "  local pvcs=( " + pvcs + " )",
                 "  for ns in " + nss + "; do",
                 '    if ! kubectl get namespace "$ns" >/dev/null 2>&1; then missing=1; continue; fi',
-                '    IFS=\'|\' read -r owner phase <<< "$(kubectl get pvc "$pvc" -n "$ns" '
+                "    found=0",
+                '    for pvc in ${pvcs[@]+"${pvcs[@]}"}; do',
+                '      IFS=\'|\' read -r owner phase <<< "$(kubectl get pvc "$pvc" -n "$ns" '
                 "-o jsonpath='{.metadata.labels.prism\\.ai/storage-volume-id}{\"|\"}{.status.phase}' "
                 '2>/dev/null || true)"',
-                '    ok=0; for accepted in ${owners[@]+"${owners[@]}"}; do [[ "$owner" == "$accepted" ]] && ok=1; done',
-                '    if [[ "$ok" != 1 || "$phase" != "Bound" ]]; then missing=1; fi',
+                '      ok=0; for accepted in ${owners[@]+"${owners[@]}"}; do [[ "$owner" == "$accepted" ]] && ok=1; done',
+                '      if [[ "$ok" == 1 && "$phase" == "Bound" ]]; then found=1; break; fi',
+                "    done",
+                '    if [[ "$found" != 1 ]]; then missing=1; fi',
                 "  done",
                 f"  ns={namespace}",
                 '  if [[ "$missing" == 1 ]]; then',

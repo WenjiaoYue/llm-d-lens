@@ -463,7 +463,7 @@ async def test_is_pvc_bound_uses_only_namespace_scoped_pvc_and_skips_satellite_p
                 "kubectl",
                 "get",
                 "pvc",
-                f"prism-storage-{volume.id}",
+                f"lens-{volume.id}",
                 "--namespace",
                 "llmd-bootstrapped-1",
                 "--ignore-not-found=true",
@@ -487,7 +487,7 @@ async def test_is_pvc_bound_uses_only_namespace_scoped_pvc_and_skips_satellite_p
         cluster_id="cluster-1",
         namespace="llmd-bootstrapped-1",
     )
-    assert mount["volume_source"] == {"persistentVolumeClaim": {"claimName": f"prism-storage-{volume.id}"}}
+    assert mount["volume_source"] == {"persistentVolumeClaim": {"claimName": f"lens-{volume.id}"}}
     assert len(observed_kubectl_cmds) == 1
 
     # Also verify ConfigurationManifestAdapter.deploy reuses the Bound PVC without calling ensure_mount_in_namespace
