@@ -342,10 +342,7 @@ class PrecisePrefixCacheRoutingAdapter:
                 if status != 0:
                     raise RuntimeError((stderr or stdout).strip())
             router_values_path = self._resolve_router_values(artifact)
-            helm_command = [
-                str(self._helm_path),
-                "upgrade",
-                "--install",
+            helm_args = [
                 _RELEASE_NAME,
                 _ROUTER_CHART,
                 "--namespace",
@@ -357,6 +354,21 @@ class PrecisePrefixCacheRoutingAdapter:
                 "--values",
                 str(router_values_path),
                 *router_data_plane_args(execution_context),
+            ]
+            status, rendered, stderr = await self._bundle_command_runner(["helm", "template", *helm_args])
+            if status:
+                raise RuntimeError((stderr or rendered or "Router render failed").strip())
+            await deployment_bundle.reconcile_namespaced_helm_rbac(
+                rendered,
+                namespace=namespace,
+                release_name=_RELEASE_NAME,
+                command_runner=self._bundle_command_runner,
+            )
+            helm_command = [
+                str(self._helm_path),
+                "upgrade",
+                "--install",
+                *helm_args,
             ]
             if strip_rbac:
                 with deployment_bundle.helm_metrics_auth_post_renderer(
@@ -637,9 +649,15 @@ class PrecisePrefixCacheRoutingAdapter:
                 str(calibrated_path),
                 *router_data_plane_args(execution),
             ]
-            status, stdout, stderr = await self._bundle_command_runner(["helm", "template", *common])
+            status, rendered, stderr = await self._bundle_command_runner(["helm", "template", *common])
             if status != 0:
-                raise RuntimeError((stderr or stdout or "calibrated Router Helm render failed").strip())
+                raise RuntimeError((stderr or rendered or "calibrated Router Helm render failed").strip())
+            await deployment_bundle.reconcile_namespaced_helm_rbac(
+                rendered,
+                namespace=execution["namespace"],
+                release_name=release_name,
+                command_runner=self._bundle_command_runner,
+            )
             if strip_rbac:
                 helm_bin = getattr(self._bundle_command_runner, "_helm_path", getattr(self, "_helm_path", "helm"))
                 with deployment_bundle.helm_metrics_auth_post_renderer(
@@ -676,10 +694,7 @@ class PrecisePrefixCacheRoutingAdapter:
                 }
             )
         else:
-            helm_command = [
-                str(self._helm_path),
-                "upgrade",
-                "--install",
+            helm_args = [
                 _RELEASE_NAME,
                 _ROUTER_CHART,
                 "--namespace",
@@ -691,6 +706,21 @@ class PrecisePrefixCacheRoutingAdapter:
                 "--values",
                 str(calibrated_path),
                 *router_data_plane_args(execution),
+            ]
+            status, rendered, stderr = await self._bundle_command_runner(["helm", "template", *helm_args])
+            if status != 0:
+                raise RuntimeError((stderr or rendered or "calibrated Router Helm render failed").strip())
+            await deployment_bundle.reconcile_namespaced_helm_rbac(
+                rendered,
+                namespace=execution["namespace"],
+                release_name=_RELEASE_NAME,
+                command_runner=self._bundle_command_runner,
+            )
+            helm_command = [
+                str(self._helm_path),
+                "upgrade",
+                "--install",
+                *helm_args,
             ]
             if strip_rbac:
                 with deployment_bundle.helm_metrics_auth_post_renderer(

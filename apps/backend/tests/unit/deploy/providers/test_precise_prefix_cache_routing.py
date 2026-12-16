@@ -749,6 +749,8 @@ async def test_calibrated_upgrade_patches_saved_effective_values_and_captures_in
 
     async def runner(command):
         commands.append(command)
+        if command[1] == "template":
+            return 0, "kind: Deployment\n", ""
         if command[1:3] == ["get", "manifest"]:
             return 0, "kind: Deployment\nmetadata:\n  name: calibrated-router\n", ""
         return 0, "ok", ""
@@ -1078,12 +1080,18 @@ async def test_precise_routing_deploy_and_calibration_wire_post_renderer(tmp_pat
     _write_router_values(values_path, "Qwen/Saved")
     manifest = tmp_path / "manifest.yaml"
     manifest.write_text(yaml.safe_dump_all(_upstream_deployment_documents()), encoding="utf-8")
+    direct_commands: list[list[str]] = []
+
+    async def direct_bundle_runner(command):
+        direct_commands.append(command)
+        return 0, "kind: Deployment\n", ""
 
     # __new__-constructed adapter without _environment
     adapter = PrecisePrefixCacheRoutingAdapter.__new__(PrecisePrefixCacheRoutingAdapter)
     adapter._runner = _ReadinessRunner()
     adapter._namespace_prefix = "llmd-"
     adapter._helm_path = Path("helm")
+    adapter._bundle_command_runner = direct_bundle_runner
     adapter._render_source = tmp_path
     adapter._baseline_source = tmp_path
     adapter._router_base_values = values_path
@@ -1115,6 +1123,8 @@ async def test_precise_routing_deploy_and_calibration_wire_post_renderer(tmp_pat
         artifact,
         {"namespace": "llmd-run", "provenance": {"cluster_server_id": "cluster-pp"}},
     )
+    assert direct_commands[0][:2] == ["helm", "template"]
+    assert "--post-renderer" not in direct_commands[0]
     assert "--post-renderer" in helm_commands[0]
     render_manifest = tmp_path / "render.yaml"
     tokenizer = yaml.safe_load(render_manifest.read_text(encoding="utf-8"))
@@ -1136,7 +1146,10 @@ async def test_precise_routing_deploy_and_calibration_wire_post_renderer(tmp_pat
 
     # Direct calibration upgrade path
     helm_commands.clear()
+    direct_commands.clear()
     await adapter._apply_calibrated_router_values(execution, 9876)
+    assert direct_commands[0][:2] == ["helm", "template"]
+    assert "--post-renderer" not in direct_commands[0]
     assert "--post-renderer" in helm_commands[0]
 
     # Bundle calibration upgrade path
@@ -1184,3 +1197,177 @@ async def test_precise_routing_deploy_and_calibration_wire_post_renderer(tmp_pat
     assert helm_commands[0][-2:] == ("--post-renderer", "strip-metrics-auth-rbac")
     assert helm_envs[0] is not None
     assert "HELM_PLUGINS" in helm_envs[0]
+
+
+@pytest.mark.asyncio
+async def test_direct_deploy_reconciles_namespaced_rbac_before_upgrade(tmp_path: Path, monkeypatch):
+    import llm_d_lens.deploy.providers.precise_prefix_cache_routing as precise
+    from llm_d_lens.deploy import capabilities
+    from llm_d_lens.deploy.providers import deployment_bundle
+
+    monkeypatch.setattr(deployment_bundle, "resolve_helm_rbac_mode", AsyncMock(return_value=False))
+    namespace = "llmd-run"
+    rendered_role = {
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "Role",
+        "metadata": {"name": "router-epp", "namespace": namespace},
+        "rules": [{"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get"]}],
+    }
+    live_role = {
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "Role",
+        "metadata": {
+            "name": "router-epp",
+            "namespace": namespace,
+            "labels": capabilities.deployment_rbac_labels(namespace),
+        },
+        "rules": rendered_role["rules"],
+    }
+    values_path = tmp_path / "router-values.yaml"
+    _write_router_values(values_path, "Qwen/Saved")
+    manifest = tmp_path / "manifest.yaml"
+    manifest.write_text(yaml.safe_dump_all(_upstream_deployment_documents()), encoding="utf-8")
+    commands: list[list[str]] = []
+
+    async def bundle_runner(command):
+        commands.append(command)
+        if command[:2] == ["helm", "template"]:
+            return 0, yaml.safe_dump(rendered_role, sort_keys=False), ""
+        if command[:3] == ["kubectl", "get", "role/router-epp"]:
+            return 0, json.dumps(live_role), ""
+        if command[:2] == ["kubectl", "delete"]:
+            return 0, "deleted", ""
+        return 0, "ok", ""
+
+    async def fake_exec(*command, **kwargs):
+        commands.append(list(command))
+        proc = Mock(returncode=0)
+        proc.communicate = AsyncMock(return_value=(b"", b""))
+        return proc
+
+    monkeypatch.setattr(precise.asyncio, "create_subprocess_exec", fake_exec)
+    adapter = PrecisePrefixCacheRoutingAdapter.__new__(PrecisePrefixCacheRoutingAdapter)
+    adapter._runner = _ReadinessRunner()
+    adapter._namespace_prefix = "llmd-"
+    adapter._helm_path = Path("helm")
+    adapter._bundle_command_runner = bundle_runner
+    adapter._render_source = tmp_path
+    adapter._baseline_source = tmp_path
+    adapter._router_base_values = values_path
+    adapter._router_values = values_path
+    adapter._kustomize_build = AsyncMock(
+        return_value=[
+            {
+                "kind": "Deployment",
+                "metadata": {"name": "precise-prefix-cache-routing-tokenizer"},
+                "spec": {
+                    "template": {
+                        "spec": {
+                            "containers": [
+                                {
+                                    "name": "tokenizer",
+                                    "command": ["vllm", "launch", "render"],
+                                    "args": ["Qwen/Qwen3-32B", "--port=8000"],
+                                }
+                            ]
+                        }
+                    }
+                },
+            }
+        ]
+    )
+    artifact = GuideDeploymentArtifact("precise-prefix-cache-routing", "hash", manifest_ref=str(manifest))
+
+    await adapter.deploy(artifact, {"namespace": namespace})
+
+    template_index = next(index for index, command in enumerate(commands) if command[:2] == ["helm", "template"])
+    get_index = next(
+        index for index, command in enumerate(commands) if command[:3] == ["kubectl", "get", "role/router-epp"]
+    )
+    delete_index = next(
+        index for index, command in enumerate(commands) if command[:3] == ["kubectl", "delete", "role/router-epp"]
+    )
+    upgrade_index = next(index for index, command in enumerate(commands) if command[:2] == ["helm", "upgrade"])
+    assert template_index < get_index < delete_index < upgrade_index
+    assert "--post-renderer" not in commands[template_index]
+    assert commands[template_index][2:] == commands[upgrade_index][3:]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("router_chart", [None, "saved-chart"])
+async def test_calibrated_router_upgrade_reconciles_namespaced_rbac_before_upgrade(
+    tmp_path: Path, monkeypatch, router_chart
+):
+    import llm_d_lens.deploy.providers.precise_prefix_cache_routing as precise
+    from llm_d_lens.deploy import capabilities
+    from llm_d_lens.deploy.providers import deployment_bundle
+
+    monkeypatch.setattr(deployment_bundle, "resolve_helm_rbac_mode", AsyncMock(return_value=False))
+    namespace = "llmd-run"
+    rendered_role = {
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "Role",
+        "metadata": {"name": "router-epp", "namespace": namespace},
+        "rules": [{"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get"]}],
+    }
+    live_role = {
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "Role",
+        "metadata": {
+            "name": "router-epp",
+            "namespace": namespace,
+            "labels": capabilities.deployment_rbac_labels(namespace),
+        },
+        "rules": rendered_role["rules"],
+    }
+    commands: list[list[str]] = []
+
+    async def bundle_runner(command):
+        commands.append(command)
+        if command[:2] == ["helm", "template"]:
+            return 0, yaml.safe_dump(rendered_role, sort_keys=False), ""
+        if command[:3] == ["kubectl", "get", "role/router-epp"]:
+            return 0, json.dumps(live_role), ""
+        if command[:2] == ["kubectl", "delete"]:
+            return 0, "deleted", ""
+        if command[1:3] == ["get", "manifest"]:
+            return 0, "kind: Deployment\nmetadata:\n  name: calibrated-router\n", ""
+        return 0, "ok", ""
+
+    async def fake_exec(*command, **kwargs):
+        commands.append(list(command))
+        proc = Mock(returncode=0)
+        proc.communicate = AsyncMock(return_value=(b"", b""))
+        return proc
+
+    monkeypatch.setattr(precise.asyncio, "create_subprocess_exec", fake_exec)
+    source_values = tmp_path / "router-effective.yaml"
+    _write_router_values(source_values, "Qwen/Saved")
+    adapter = PrecisePrefixCacheRoutingAdapter.__new__(PrecisePrefixCacheRoutingAdapter)
+    adapter._helm_path = Path("helm")
+    adapter._bundle_command_runner = bundle_runner
+    adapter._router_base_values = source_values
+    adapter._router_values = source_values
+    execution = {
+        "namespace": namespace,
+        "model": "Qwen/Saved",
+        "router_values_path": str(source_values),
+        "router_release_name": "precise-prefix-cache-routing",
+        "provenance": {"cluster_server_id": "cluster-pp"},
+    }
+    if router_chart is not None:
+        execution.update({"router_chart": router_chart, "router_version": "v1.0.0"})
+
+    await adapter._apply_calibrated_router_values(execution, 12345)
+
+    template_index = next(index for index, command in enumerate(commands) if command[:2] == ["helm", "template"])
+    get_index = next(
+        index for index, command in enumerate(commands) if command[:3] == ["kubectl", "get", "role/router-epp"]
+    )
+    delete_index = next(
+        index for index, command in enumerate(commands) if command[:3] == ["kubectl", "delete", "role/router-epp"]
+    )
+    upgrade_index = next(index for index, command in enumerate(commands) if command[:2] == ["helm", "upgrade"])
+    assert template_index < get_index < delete_index < upgrade_index
+    assert "--post-renderer" not in commands[template_index]
+    assert commands[template_index][2:] == commands[upgrade_index][3:]

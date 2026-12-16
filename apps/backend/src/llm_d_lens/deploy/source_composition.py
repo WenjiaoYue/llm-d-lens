@@ -1832,6 +1832,19 @@ async def render_router(catalog: dict, body: dict) -> list[dict]:
             )
         )
         rendered_docs = documents(await command(args))
+        from llm_d_lens.deploy.capabilities import deployment_rbac_labels
+
+        labels = deployment_rbac_labels(body["namespace"])
+        for doc in rendered_docs:
+            if doc.get("kind") not in {"Role", "RoleBinding", "ServiceAccount"}:
+                continue
+            metadata = doc.get("metadata")
+            if not isinstance(metadata, dict):
+                continue
+            metadata["labels"] = {
+                **(metadata.get("labels") if isinstance(metadata.get("labels"), dict) else {}),
+                **labels,
+            }
         _reconcile_envoy_ext_proc_transport(rendered_docs)
         return rendered_docs
 

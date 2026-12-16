@@ -573,6 +573,32 @@ def pool_bootstrap_digest(namespace: str) -> str:
 
 
 DEPLOY_ROLE_NAME = "lens-deployment-operator"
+DEPLOYMENT_RBAC_MANAGED_BY = "llm-d-prism"
+DEPLOYMENT_RBAC_NAMESPACE_LABEL = "llm-d-prism.io/namespace"
+
+
+def deployment_rbac_labels(namespace: str) -> dict[str, str]:
+    """Labels marking namespaced RBAC created for one deployment namespace."""
+    return {
+        "app.kubernetes.io/managed-by": DEPLOYMENT_RBAC_MANAGED_BY,
+        DEPLOYMENT_RBAC_NAMESPACE_LABEL: namespace,
+    }
+
+
+def is_deployment_rbac_owned(item: Mapping[str, Any], *, namespace: str) -> bool:
+    """Whether ``item`` carries deployment RBAC labels for ``namespace``.
+
+    Ownership requires both the managed-by and matching namespace labels.
+    """
+    metadata = item.get("metadata")
+    labels = metadata.get("labels") if isinstance(metadata, Mapping) else None
+    if not isinstance(labels, Mapping):
+        return False
+    return (
+        labels.get("app.kubernetes.io/managed-by") == DEPLOYMENT_RBAC_MANAGED_BY
+        and labels.get(DEPLOYMENT_RBAC_NAMESPACE_LABEL) == namespace
+    )
+
 
 #: Objects cluster-wide controllers inject into every namespace. Their presence
 #: never makes a namespace "in use".

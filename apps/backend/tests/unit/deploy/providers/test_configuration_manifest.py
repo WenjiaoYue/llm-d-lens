@@ -10,7 +10,10 @@ import pytest
 import yaml
 
 import llm_d_lens.deploy.providers.configuration_manifest as configuration_manifest
-from llm_d_lens.deploy.providers.configuration_manifest import ConfigurationManifestAdapter
+from llm_d_lens.deploy.providers.configuration_manifest import (
+    ConfigurationManifestAdapter,
+    SourceCompositionAdapter,
+)
 from llm_d_lens.deploy.providers.guide_adapter import GuideDefinition, GuideDeploymentArtifact
 from llm_d_lens.deploy.providers.target_node import apply_placement
 
@@ -1747,3 +1750,130 @@ async def test_configuration_manifest_adapter_applies_runtime_class_under_restri
     )
     rendered = yaml.safe_load(Path(artifact.manifest_ref).read_text(encoding="utf-8"))
     assert rendered["spec"].get("runtimeClassName") == expected
+
+
+@pytest.mark.asyncio
+async def test_validate_prepared_router_reconciles_rbac_before_validating_frozen_bundle(monkeypatch):
+    from llm_d_lens.deploy.providers import deployment_bundle
+
+    calls = []
+
+    async def reconcile(*args, **kwargs):
+        calls.append(("reconcile", args, kwargs))
+
+    async def validate(*args, **kwargs):
+        calls.append(("validate", args, kwargs))
+
+    monkeypatch.setattr(deployment_bundle, "resolve_helm_rbac_mode", AsyncMock(return_value=False))
+    monkeypatch.setattr(deployment_bundle, "reconcile_deployment_bundle_namespaced_rbac", reconcile)
+    monkeypatch.setattr(deployment_bundle, "validate_frozen_bundle", validate)
+    runner = AsyncMock()
+    delegate = SimpleNamespace(_bundle_command_runner=runner)
+    adapter = ConfigurationManifestAdapter.__new__(ConfigurationManifestAdapter)
+    adapter._delegate = delegate
+    bundle = {"schemaVersion": "guide-deployment-bundle.v1"}
+    artifact = GuideDeploymentArtifact(
+        "optimized-baseline",
+        "hash",
+        source_ref="a" * 40,
+        deployment_contract={"deploymentBundle": bundle},
+    )
+
+    await adapter.validate_prepared_router(artifact, "llmd-owned", cluster_id="cluster-a")
+
+    assert [call[0] for call in calls] == ["reconcile", "validate"]
+    reconcile_call, validate_call = calls
+    assert reconcile_call[1] == (bundle,)
+    assert reconcile_call[2] == {
+        "guide": "optimized-baseline",
+        "source_commit": "a" * 40,
+        "namespace": "llmd-owned",
+        "command_runner": runner,
+    }
+    assert validate_call[1] == (bundle,)
+    assert validate_call[2] == {
+        "guide": "optimized-baseline",
+        "source_commit": "a" * 40,
+        "namespace": "llmd-owned",
+        "command_runner": runner,
+        "strip_metrics_auth_rbac": False,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("already_marked", [False, True])
+async def test_source_deploy_stamps_namespaced_rbac_only_when_missing(tmp_path, already_marked):
+    from llm_d_lens.deploy.capabilities import deployment_rbac_labels
+    from llm_d_lens.infrastructure.artifacts.manifests import text_checksum
+
+    namespace = "llmd-owned"
+    labels = deployment_rbac_labels(namespace)
+    documents = [
+        {"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "model"}},
+        {
+            "apiVersion": "v1",
+            "kind": "ServiceAccount",
+            "metadata": {
+                "name": "router",
+                **({"labels": dict(labels)} if already_marked else {}),
+            },
+        },
+        {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "Role",
+            "metadata": {
+                "name": "reader",
+                "labels": {"keep": "yes", **(labels if already_marked else {})},
+            },
+            "rules": [{"apiGroups": [""], "resources": ["services"], "verbs": ["get"]}],
+        },
+        {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "RoleBinding",
+            "metadata": {
+                "name": "binding",
+                **({"labels": dict(labels)} if already_marked else {}),
+            },
+            "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "reader"},
+            "subjects": [{"kind": "ServiceAccount", "name": "router"}],
+        },
+    ]
+    content = yaml.safe_dump_all(documents, sort_keys=False)
+    source = tmp_path / "source.yaml"
+    source.write_text(content, encoding="utf-8")
+    artifact = GuideDeploymentArtifact(
+        "source-composition",
+        "hash",
+        manifest_ref=str(source),
+        source_ref="a" * 40,
+        manifest_checksum=text_checksum(content),
+        deployment_contract={
+            "readinessDeployments": ["model"],
+            "endpoint": {"protocol": "http", "serviceName": "model", "port": 8000},
+        },
+    )
+    runner = AsyncMock(return_value=(0, "ok", ""))
+    output_root = tmp_path / "output"
+    adapter = SourceCompositionAdapter(runner, "llmd-", 30, output_root=output_root)
+
+    await adapter.deploy(artifact, {"namespace": namespace})
+
+    commands = [call.args[0] for call in runner.await_args_list]
+    applied = Path(commands[-1][-1])
+    if already_marked:
+        assert applied == source
+        assert not output_root.exists()
+        assert source.read_text(encoding="utf-8") == content
+    else:
+        assert applied.name == "source-owned-namespaced.yaml"
+        assert applied.is_relative_to(output_root)
+        rewritten = list(yaml.safe_load_all(applied.read_text(encoding="utf-8")))
+        by_kind = {doc["kind"]: doc for doc in rewritten}
+        assert by_kind["Deployment"]["metadata"].get("labels") is None
+        assert by_kind["ServiceAccount"]["metadata"]["labels"] == labels
+        assert by_kind["Role"]["metadata"]["labels"] == {"keep": "yes", **labels}
+        assert by_kind["RoleBinding"]["metadata"]["labels"] == labels
+        assert source.read_text(encoding="utf-8") == content
+        manifest = json.loads((applied.parent / "manifest.json").read_text(encoding="utf-8"))
+        assert manifest["owner_id"] == text_checksum(applied.read_text(encoding="utf-8")).removeprefix("sha256:")
+        assert commands[-1] == ["kubectl", "apply", "--namespace", namespace, "--filename", str(applied)]

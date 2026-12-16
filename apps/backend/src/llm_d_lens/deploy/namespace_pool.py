@@ -585,20 +585,23 @@ def _is_live_bound_satellite_pvc(item: Mapping[str, Any], volume_id: str) -> boo
     return str((item.get("status") or {}).get("phase") or "") == "Bound"
 
 
-def is_baseline_object(item: Mapping[str, Any], *, claimed_at: datetime | None = None) -> bool:
+def is_baseline_object(
+    item: Mapping[str, Any], *, claimed_at: datetime | None = None, namespace: str | None = None
+) -> bool:
     """True for objects that do not make a pool namespace "non-empty".
 
     Kubernetes creates the ``default`` ServiceAccount, its token Secret and the
     ``kube-root-ca.crt`` ConfigMap. Lens keeps its marker ConfigMap and claim
     Lease. Roles and RoleBindings are the namespace's authorization (by Lens or
-    an administrator) unless Helm installed them or, when the claim time is
-    known, they were created by the deployment after the claim. A Bound
+    an administrator) unless labelled as deployment RBAC, installed by Helm, or,
+    when the claim time is known, created by the deployment after the claim. A Bound
     satellite PVC of a live ready Lens volume is baseline storage of the
     namespace, not deployment content.
     """
     from llm_d_lens.deploy.capabilities import (
         DEPLOY_ROLE_NAME,
         is_cluster_baseline_object,
+        is_deployment_rbac_owned,
     )
 
     kind = str(item.get("kind") or "")
@@ -619,6 +622,8 @@ def is_baseline_object(item: Mapping[str, Any], *, claimed_at: datetime | None =
     if kind in {"Role", "RoleBinding"}:
         if name == DEPLOY_ROLE_NAME or _labels(item).get("app.kubernetes.io/managed-by") == "lens":
             return True
+        if namespace is not None and is_deployment_rbac_owned(item, namespace=namespace):
+            return False
         if _helm_managed(item):
             return False
         created = _parse_time(metadata.get("creationTimestamp"))
@@ -684,7 +689,13 @@ async def _checked_blockers(runner, namespace, *, types=None, claimed_at=None, d
             forbidden=bool(discovery_error and "forbidden" in discovery_error.lower()),
         )
     items = await _list_objects(runner, namespace, types)
-    return sorted({_object_ref(item) for item in items if not is_baseline_object(item, claimed_at=claimed_at)})
+    return sorted(
+        {
+            _object_ref(item)
+            for item in items
+            if not is_baseline_object(item, claimed_at=claimed_at, namespace=namespace)
+        }
+    )
 
 
 def deployment_reference(
@@ -805,7 +816,7 @@ async def clean_namespace_resources(
         {
             _delete_ref(item)
             for item in items
-            if not is_baseline_object(item, claimed_at=claimed_at)
+            if not is_baseline_object(item, claimed_at=claimed_at, namespace=namespace)
             and (not lens_only or _is_lens_storage_leftover(item))
         },
         key=lambda ref: (ref.split("/", 1)[0] in _DELETE_LAST_KINDS, ref),

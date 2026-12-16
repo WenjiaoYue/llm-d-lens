@@ -626,6 +626,129 @@ async def test_released_namespace_with_a_foreign_pvc_is_marked_unavailable():
     assert _states()[namespace] == "unavailable"
 
 
+def test_deployment_rbac_markers_make_old_objects_release_content():
+    from llm_d_lens.deploy.capabilities import DEPLOY_ROLE_NAME, deployment_rbac_labels, is_deployment_rbac_owned
+
+    namespace = "lens-deploy-04"
+    old = datetime.now(UTC) - timedelta(minutes=5)
+    marked = deployment_rbac_labels(namespace)
+    for kind in ("Role", "RoleBinding"):
+        item = _object(kind, "rel-epp", labels=marked, creationTimestamp="2025-01-01T00:00:00Z")
+        assert is_deployment_rbac_owned(item, namespace=namespace) is True
+        assert pool.is_baseline_object(item, namespace=namespace) is False
+        assert pool.is_baseline_object(item, claimed_at=old, namespace=namespace) is False
+
+    old_grant = _object("RoleBinding", "admin-granted", creationTimestamp="2025-01-01T00:00:00Z")
+    assert pool.is_baseline_object(old_grant, claimed_at=old, namespace=namespace) is True
+    lens_authz = _object(
+        "RoleBinding",
+        "lens-authz",
+        labels={"app.kubernetes.io/managed-by": "lens"},
+        creationTimestamp="2025-01-01T00:00:00Z",
+    )
+    assert pool.is_baseline_object(lens_authz, claimed_at=old, namespace=namespace) is True
+    assert pool.is_baseline_object(_object("Role", DEPLOY_ROLE_NAME), claimed_at=old, namespace=namespace) is True
+    helm = _object("RoleBinding", "chart-rbac", labels={"app.kubernetes.io/managed-by": "Helm"})
+    assert pool.is_baseline_object(helm, namespace=namespace) is False
+    assert pool.is_baseline_object(_object("ServiceAccount", "rel-epp"), claimed_at=old, namespace=namespace) is False
+
+    wrong_namespace = _object(
+        "RoleBinding",
+        "wrong-ns",
+        labels=deployment_rbac_labels("other-ns"),
+        creationTimestamp="2025-01-01T00:00:00Z",
+    )
+    assert is_deployment_rbac_owned(wrong_namespace, namespace=namespace) is False
+    assert pool.is_baseline_object(wrong_namespace, claimed_at=old, namespace=namespace) is True
+    partial_managed_by = _object(
+        "RoleBinding",
+        "partial-managed",
+        labels={"app.kubernetes.io/managed-by": "llm-d-prism"},
+        creationTimestamp="2025-01-01T00:00:00Z",
+    )
+    assert is_deployment_rbac_owned(partial_managed_by, namespace=namespace) is False
+    assert pool.is_baseline_object(partial_managed_by, claimed_at=old, namespace=namespace) is True
+    only_namespace_label = _object(
+        "RoleBinding",
+        "only-ns",
+        labels={"llm-d-prism.io/namespace": namespace},
+        creationTimestamp="2025-01-01T00:00:00Z",
+    )
+    assert is_deployment_rbac_owned(only_namespace_label, namespace=namespace) is False
+    assert pool.is_baseline_object(only_namespace_label, claimed_at=old, namespace=namespace) is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held", [False, True])
+async def test_clean_namespace_resources_deletes_marked_chart_rbac_but_keeps_authorization(held):
+    from llm_d_lens.deploy.capabilities import DEPLOY_ROLE_NAME, deployment_rbac_labels
+
+    cluster = FakeCluster(admin=True)
+    namespace = "lens-deploy-04"
+    labels = deployment_rbac_labels(namespace)
+    old_timestamp = "2025-01-01T00:00:00Z"
+    cluster.add(
+        namespace,
+        _object("Role", "rel-epp", labels=labels, creationTimestamp=old_timestamp),
+        _object("RoleBinding", "rel-epp", labels=labels, creationTimestamp=old_timestamp),
+        _object("ServiceAccount", "rel-epp", labels=labels, creationTimestamp=old_timestamp),
+        _object("RoleBinding", "admin-granted", creationTimestamp=old_timestamp),
+        _object(
+            "RoleBinding",
+            "lens-authz",
+            labels={"app.kubernetes.io/managed-by": "lens"},
+            creationTimestamp=old_timestamp,
+        ),
+        _object("Role", DEPLOY_ROLE_NAME, creationTimestamp=old_timestamp),
+        _object(
+            "RoleBinding",
+            "chart-helm",
+            labels={"app.kubernetes.io/managed-by": "Helm"},
+            creationTimestamp=old_timestamp,
+        ),
+        _object(
+            "RoleBinding",
+            "wrong-namespace",
+            labels=deployment_rbac_labels("other-ns"),
+            creationTimestamp=old_timestamp,
+        ),
+        _object(
+            "RoleBinding",
+            "partial-marker",
+            labels={"app.kubernetes.io/managed-by": "llm-d-prism"},
+            creationTimestamp=old_timestamp,
+        ),
+        _object(
+            "RoleBinding",
+            "namespace-only-marker",
+            labels={"llm-d-prism.io/namespace": namespace},
+            creationTimestamp=old_timestamp,
+        ),
+    )
+    if held:
+        cluster.put_lease(
+            namespace,
+            f"{INSTANCE}/{CLUSTER}/draft",
+            state="occupied",
+            renewed=datetime.now(UTC) - timedelta(minutes=5),
+        )
+
+    result = await pool.clean_namespace_resources(cluster, namespace)
+
+    assert result["cleaned_up"] is True
+    remaining = {(o["kind"], o["metadata"]["name"]) for o in cluster.namespaces[namespace]}
+    assert ("Role", "rel-epp") not in remaining
+    assert ("RoleBinding", "rel-epp") not in remaining
+    assert ("ServiceAccount", "rel-epp") not in remaining
+    assert ("RoleBinding", "chart-helm") not in remaining
+    assert ("RoleBinding", "admin-granted") in remaining
+    assert ("RoleBinding", "lens-authz") in remaining
+    assert ("Role", DEPLOY_ROLE_NAME) in remaining
+    assert ("RoleBinding", "wrong-namespace") in remaining
+    assert ("RoleBinding", "partial-marker") in remaining
+    assert ("RoleBinding", "namespace-only-marker") in remaining
+
+
 @pytest.mark.asyncio
 async def test_clean_namespace_resources_keeps_namespace_authorization_and_claim():
     cluster = FakeCluster(admin=True)

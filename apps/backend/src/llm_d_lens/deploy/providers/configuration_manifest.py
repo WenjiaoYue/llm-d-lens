@@ -958,8 +958,17 @@ class ConfigurationManifestAdapter:
             environment=environment,
             kubectl_path=kubectl_path,
         )
+        bundle = artifact.deployment_contract["deploymentBundle"]
+        if artifact.guide_id != "source-composition":
+            await deployment_bundle.reconcile_deployment_bundle_namespaced_rbac(
+                bundle,
+                guide=artifact.guide_id,
+                source_commit=str(artifact.source_ref or ""),
+                namespace=namespace,
+                command_runner=self._delegate._bundle_command_runner,
+            )
         await deployment_bundle.validate_frozen_bundle(
-            artifact.deployment_contract["deploymentBundle"],
+            bundle,
             guide=artifact.guide_id,
             source_commit=str(artifact.source_ref or ""),
             namespace=namespace,
@@ -1904,6 +1913,37 @@ class SourceCompositionAdapter(ConfigurationManifestAdapter):
                     raise RuntimeError(
                         redact_kubectl_error(stderr or stdout or "Namespace labels could not be applied")
                     )
+        from llm_d_lens.deploy.capabilities import deployment_rbac_labels
+
+        applied = list(yaml.safe_load_all(Path(artifact.manifest_ref).read_text(encoding="utf-8")))
+        rbac_labels = deployment_rbac_labels(namespace)
+        changed = False
+        for doc in applied:
+            if not isinstance(doc, dict) or doc.get("kind") not in {"Role", "RoleBinding", "ServiceAccount"}:
+                continue
+            metadata = doc.get("metadata")
+            if not isinstance(metadata, dict):
+                metadata = {}
+                doc["metadata"] = metadata
+            labels = metadata.get("labels") if isinstance(metadata.get("labels"), dict) else {}
+            if any(labels.get(key) != value for key, value in rbac_labels.items()):
+                metadata["labels"] = {**labels, **rbac_labels}
+                changed = True
+        if changed:
+            content = yaml_dumps_all(applied, sort_keys=False)
+            checksum = text_checksum(content)
+            directory = self._output_root / checksum.removeprefix("sha256:")
+            directory.mkdir(parents=True, exist_ok=True)
+            path = directory / "source-owned-namespaced.yaml"
+            path.write_text(content, encoding="utf-8")
+            artifact = replace(artifact, manifest_ref=str(path), manifest_checksum=checksum)
+            register_artifacts(
+                path.parent,
+                owner_type="deployment-manifest",
+                owner_id=artifact.manifest_checksum.removeprefix("sha256:"),
+                source_version=artifact.source_ref,
+                retention_class="configuration",
+            )
         return await super().deploy(artifact, execution_context, namespace_created=bool(rbac))
 
     async def cleanup(self, execution, artifact, *, force=False):

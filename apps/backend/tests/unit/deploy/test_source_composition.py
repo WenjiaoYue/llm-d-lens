@@ -1585,6 +1585,131 @@ async def test_render_router_applies_provider_transport_after_overrides(tmp_path
 
 
 @pytest.mark.asyncio
+async def test_render_router_marks_namespaced_rbac_only(tmp_path, monkeypatch):
+    from llm_d_lens.deploy.capabilities import deployment_rbac_labels
+
+    archive = tmp_path / "llm-d-router-standalone-1.0.0.tgz"
+    archive.write_bytes(b"tgz")
+    chart_labels = {"app.kubernetes.io/component": "router"}
+    chart_annotations = {"chart.example/keep": "true"}
+    rendered = [
+        {
+            "apiVersion": "v1",
+            "kind": "ServiceAccount",
+            "metadata": {
+                "name": "rel-epp",
+                "namespace": "models",
+                "labels": {"app.kubernetes.io/name": "router"},
+                "annotations": chart_annotations,
+            },
+        },
+        {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "Role",
+            "metadata": {
+                "name": "rel-epp",
+                "namespace": "models",
+                "labels": chart_labels,
+                "annotations": chart_annotations,
+            },
+            "rules": [{"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get"]}],
+        },
+        {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "RoleBinding",
+            "metadata": {
+                "name": "rel-epp",
+                "namespace": "models",
+                "labels": chart_labels,
+                "annotations": chart_annotations,
+            },
+            "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "rel-epp"},
+            "subjects": [{"kind": "ServiceAccount", "name": "rel-epp", "namespace": "models"}],
+        },
+        {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "ClusterRole",
+            "metadata": {"name": "rel-auth", "labels": chart_labels, "annotations": chart_annotations},
+            "rules": [{"apiGroups": ["authentication.k8s.io"], "resources": ["tokenreviews"], "verbs": ["create"]}],
+        },
+        {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "ClusterRoleBinding",
+            "metadata": {"name": "rel-auth", "labels": chart_labels, "annotations": chart_annotations},
+            "roleRef": {
+                "apiGroup": "rbac.authorization.k8s.io",
+                "kind": "ClusterRole",
+                "name": "rel-auth",
+            },
+            "subjects": [{"kind": "ServiceAccount", "name": "rel-epp", "namespace": "models"}],
+        },
+        {
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {
+                "name": "rel-epp",
+                "namespace": "models",
+                "labels": chart_labels,
+                "annotations": chart_annotations,
+            },
+            "spec": {"template": {"spec": {"containers": [{"name": "epp", "image": "router:pinned"}]}}},
+        },
+        {
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "rel-config", "namespace": "models", "labels": chart_labels},
+            "data": {"key": "value"},
+        },
+    ]
+    rendered_text = composition.dump(rendered)
+
+    async def fake_chart_archive(chart, version):
+        return archive
+
+    async def fake_command(argv, timeout=90):
+        return rendered_text
+
+    monkeypatch.setattr(composition, "chart_archive", fake_chart_archive)
+    monkeypatch.setattr(composition, "command", fake_command)
+    catalog = {"assets": [{"path": "router.yaml", "kind": "values", "content": "router: {}\n"}]}
+    body = {
+        "namespace": "models",
+        "router": {"mode": "standalone", "release": "rel", "values": [{"path": "router.yaml"}]},
+    }
+
+    docs = await composition.render_router(catalog, body)
+    by_ref = {(doc["kind"], doc["metadata"]["name"]): doc for doc in docs}
+    marker = deployment_rbac_labels("models")
+    assert by_ref[("ServiceAccount", "rel-epp")]["metadata"]["labels"] == {
+        "app.kubernetes.io/name": "router",
+        **marker,
+    }
+    for kind, name in (("Role", "rel-epp"), ("RoleBinding", "rel-epp")):
+        metadata = by_ref[(kind, name)]["metadata"]
+        assert metadata["annotations"] == chart_annotations
+        assert metadata["labels"] == {**chart_labels, **marker}
+    assert by_ref[("ServiceAccount", "rel-epp")]["metadata"]["annotations"] == chart_annotations
+    for kind, name in (("ClusterRole", "rel-auth"), ("ClusterRoleBinding", "rel-auth")):
+        metadata = by_ref[(kind, name)]["metadata"]
+        assert metadata == {
+            "name": name,
+            "labels": chart_labels,
+            "annotations": chart_annotations,
+        }
+    assert by_ref[("Deployment", "rel-epp")]["metadata"] == {
+        "name": "rel-epp",
+        "namespace": "models",
+        "labels": chart_labels,
+        "annotations": chart_annotations,
+    }
+    assert by_ref[("ConfigMap", "rel-config")]["metadata"] == {
+        "name": "rel-config",
+        "namespace": "models",
+        "labels": chart_labels,
+    }
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("chart_name", ["llm-d-router-standalone", "llm-d-router-gateway"])
 async def test_render_unit_applies_plaintext_epp_ignoring_chart_defaults(tmp_path, monkeypatch, chart_name):
     from llm_d_lens.deploy.data_plane import PLAINTEXT_EPP_VALUES_PATH
