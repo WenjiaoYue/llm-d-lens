@@ -129,7 +129,7 @@ export const MultiSelectDropdown = ({ label, options, selected = new Set(), onCh
                          <span className="text-xs">{clearLabel || `All ${label}`}</span>
                          <span className="text-[10px] text-slate-500 ml-auto font-mono">{options.length}</span>
                     </Button>
-                    
+
                     <div className="h-px bg-slate-800/30 my-1.5 mx-1" />
 
                     {visibleOptions.length === 0 && (

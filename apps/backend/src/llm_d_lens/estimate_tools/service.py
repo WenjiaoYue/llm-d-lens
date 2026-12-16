@@ -461,10 +461,19 @@ class EstimateService:
     async def _recommend_blis(self, request: RecommendationRequest, deadline: float) -> ToolRecommendations:
         from .blis import service as blis
 
+        if request.workload.distribution != "constant":
+            return ToolRecommendations(
+                tool="blis",
+                status="unsupported",
+                reason=Problem(
+                    code="workload_not_representable", message="BLIS recommendation requires constant tokens"
+                ),
+            )
         if (
             request.space.mode != "find_configuration"
             or request.configuration.mode != "agg"
             or request.space.role_grids
+            or request.space.engine_settings
             or any(role.pp != 1 or role.dp != 1 or role.expert_parallel for role in request.configuration.roles)
         ):
             return ToolRecommendations(
@@ -494,7 +503,9 @@ class EstimateService:
         if remaining <= 0:
             raise TimeoutError
         sweep = OptimizeRequest.model_validate(
-            request.model_dump(include=set(OptimizeRequest.model_fields), exclude={"space": {"role_grids"}})
+            request.model_dump(
+                include=set(OptimizeRequest.model_fields), exclude={"space": {"role_grids", "engine_settings"}}
+            )
         )
         sweep.run = RunControls.model_validate(
             {**profile.verified_request.run.model_dump(), **request.run.model_dump(exclude_none=True)}

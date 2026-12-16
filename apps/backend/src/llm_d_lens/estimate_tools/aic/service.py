@@ -6,18 +6,23 @@
 #
 #     https://www.apache.org/licenses/LICENSE-2.0
 
-"""Engine replay estimation/search and separately named legacy experiment support."""
+"""AISimulate capability checks and engine replay estimation and search."""
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
+import os
 from time import monotonic
 from typing import Any
 
+from pydantic import ValidationError
+
 from .models import (
     AICEstimateRequest,
+    AICPlanningSearchResponse,
     AICRequest,
     AICSearchResponse,
     AICSupportResponse,
@@ -36,6 +41,71 @@ class AICError(RuntimeError):
 
 class AICPerformanceDataMissingError(AICError):
     """The native runner has no measured data for the requested geometry."""
+
+
+class AICPlanningPolicyError(AICError):
+    """Invalid server-side configuration, not an unavailable prediction."""
+
+
+PLANNING_SEARCH_ENV = "LENS_AISIMULATE_PLANNING_OPTIONS"
+_PLANNING_OPTION_KEYS = {
+    "search_space": {
+        f"{role}_{axis}"
+        for role in ("agg", "prefill", "decode")
+        for axis in ("block_size", "max_num_seqs", "max_num_batched_tokens", "gpu_memory_utilization")
+    }
+    | {
+        "database_mode",
+        "estimation_mode",
+        "backend_version",
+        "moe_backend",
+        "attention_backend",
+        "moe_kernel_source",
+        "enable_eplb",
+        "wideep_num_slots",
+        "speculation",
+        "kv_transfer_bytes_per_token",
+        "kv_transfer_bandwidth",
+        "kv_transfer_timing_mode",
+    },
+    "goal": {"target", "pareto_objectives", "strict_sla", "min_goodput_rps"},
+    "sweep": {"algorithm", "candidates_per_round", "max_rounds", "seed"},
+}
+
+
+def planning_search_options() -> dict[str, dict[str, Any]]:
+    raw = os.getenv(PLANNING_SEARCH_ENV, "").strip()
+    if not raw:
+        return {}
+    try:
+        options = json.loads(raw)
+    except ValueError as error:
+        raise AICPlanningPolicyError(f"{PLANNING_SEARCH_ENV} must contain a JSON object", public=True) from error
+    if (
+        not isinstance(options, dict)
+        or options.keys() - _PLANNING_OPTION_KEYS.keys()
+        or any(
+            not isinstance(values, dict) or values.keys() - _PLANNING_OPTION_KEYS[section]
+            for section, values in options.items()
+        )
+    ):
+        raise AICPlanningPolicyError(f"{PLANNING_SEARCH_ENV} contains unsupported sections or fields", public=True)
+    for key, value in options.get("search_space", {}).items():
+        role, _, setting = key.partition("_")
+        if role in {"agg", "prefill", "decode"} and (
+            not isinstance(value, list)
+            or not 1 <= len(value) <= 256
+            or any(vllm_settings_problem({setting: item}) for item in value)
+            or len(set(value)) != len(value)
+        ):
+            raise AICPlanningPolicyError(
+                f"{PLANNING_SEARCH_ENV} requires a list of distinct valid values for {key}", public=True
+            )
+    for key in ("max_rounds", "candidates_per_round"):
+        sweep = options.get("sweep", {})
+        if key in sweep and (type(sweep[key]) is not int or not 1 <= sweep[key] <= 256):
+            raise AICPlanningPolicyError(f"{PLANNING_SEARCH_ENV} requires {key} between 1 and 256", public=True)
+    return {section: values for section, values in options.items() if values}
 
 
 BATCH_SIZE_FIELDS = ("batch_size", "prefill_batch_size", "decode_batch_size")
@@ -167,6 +237,10 @@ def search_sync(
     search_space: dict[str, Any] | None = None,
     load_domain: tuple[str, list] | None = None,
     e2e_target_ms: float | None = None,
+    workload_options: dict[str, Any] | None = None,
+    goal_options: dict[str, Any] | None = None,
+    sweep_options: dict[str, Any] | None = None,
+    planning_options: dict[str, dict[str, Any]] | None = None,
 ) -> AICSearchResponse:
     """Recommend only configurations evaluated by the native engine replay sweeper."""
     deadline = monotonic() + 60.0
@@ -191,10 +265,12 @@ def search_sync(
         concurrency = request.target_concurrency
         if concurrency is not None and not concurrency.is_integer():
             raise AICError("Engine replay requires an integer concurrency target")
-        request_count = max(request.num_requests, 2 * int(concurrency or 1))
+        min_request_count = 2 * int(concurrency or 1)
         if load_domain is not None:
             field, choices = load_domain
-            request_count = max(request.num_requests, 2 * max(choices) if field == "concurrency" else 0)
+            min_request_count = 2 * max(choices) if field == "concurrency" else 0
+        workload_options = {key: value for key, value in (workload_options or {}).items() if value is not None}
+        request_count = max(workload_options.pop("request_count", request.num_requests), min_request_count)
         if request_count > 100000:
             raise AICError("Engine replay request count exceeds 100000")
         workload = {
@@ -207,6 +283,7 @@ def search_sync(
                 if request.target_request_rate is not None
                 else {"concurrency": int(concurrency or 1)}
             ),
+            **workload_options,
         }
         if load_domain is not None:
             workload.pop("concurrency", None)
@@ -217,44 +294,64 @@ def search_sync(
                 load_choices=choices,
                 load_integer=field == "concurrency",
             )
-        config = SmartSearchConfig.model_validate(
-            {
-                "search_space": {
-                    "model_name": request.model_name,
-                    "hardware_sku": request.aic_system_name,
-                    "backend": [request.aic_backend_name.lower()],
-                    "deployment_mode": ["agg", "disagg"] if request.gpu_count > 1 else ["agg"],
-                    "database_mode": request.aic_database_mode.upper(),
-                    "gpu_budget": request.gpu_count,
-                    **(search_space or {}),
-                },
-                "adapters": {},
-                "workload": workload,
-                "goal": {
-                    "target": "min_gpus" if has_load else "throughput",
-                    "strict_sla": True,
-                    "sla": (
-                        {"e2e_ms": e2e_target_ms}
-                        if e2e_target_ms is not None
-                        else {"ttft_ms": request.ttft_target_ms or 2000.0, "itl_ms": request.tpot_target_ms or 30.0}
-                    ),
-                    **(
-                        {"min_goodput_rps": request.target_request_rate}
-                        if has_load and request.target_request_rate is not None
-                        else {}
-                    ),
-                },
-                "sweep": {
-                    "algorithm": "random",
-                    "parallel_evals": 1,
-                    "max_rounds": request.max_evaluations,
-                    "max_trials": request.max_evaluations,
-                    "candidates_per_round": 1,
-                    "max_eval_seconds": 20.0,
-                    "seed": 42,
-                },
-            }
-        )
+        policy = planning_options or {}
+        goal_overrides = {
+            key: value for key, value in {**(goal_options or {}), **policy.get("goal", {})}.items() if value is not None
+        }
+        goal_target = goal_overrides.get("target", "min_gpus" if has_load else "throughput")
+        goal_config = {
+            "target": goal_target,
+            "strict_sla": True,
+            "sla": (
+                {"e2e_ms": e2e_target_ms}
+                if e2e_target_ms is not None
+                else {"ttft_ms": request.ttft_target_ms or 2000.0, "itl_ms": request.tpot_target_ms or 30.0}
+            ),
+            **(
+                {"min_goodput_rps": request.target_request_rate}
+                if goal_target == "min_gpus" and has_load and request.target_request_rate is not None
+                else {}
+            ),
+            **goal_overrides,
+        }
+        strict_sla = bool(goal_config.get("strict_sla", True))
+        sweep_config = {
+            "algorithm": "random",
+            "parallel_evals": 1,
+            "max_rounds": request.max_evaluations,
+            "max_trials": request.max_evaluations,
+            "candidates_per_round": 1,
+            "max_eval_seconds": 20.0,
+            "seed": 42,
+            **{key: value for key, value in (sweep_options or {}).items() if value is not None},
+            **policy.get("sweep", {}),
+        }
+        try:
+            config = SmartSearchConfig.model_validate(
+                {
+                    "search_space": {
+                        "model_name": request.model_name,
+                        "hardware_sku": request.aic_system_name,
+                        "backend": [request.aic_backend_name.lower()],
+                        "deployment_mode": ["agg", "disagg"] if request.gpu_count > 1 else ["agg"],
+                        "database_mode": request.aic_database_mode.upper(),
+                        "gpu_budget": request.gpu_count,
+                        **(search_space or {}),
+                        **policy.get("search_space", {}),
+                    },
+                    "adapters": {},
+                    "workload": workload,
+                    "goal": goal_config,
+                    "sweep": sweep_config,
+                }
+            )
+        except ValidationError as error:
+            if not policy:
+                raise
+            fields = ", ".join(sorted({".".join(map(str, item["loc"])) or "configuration" for item in error.errors()}))
+            raise AICPlanningPolicyError(
+                f"{PLANNING_SEARCH_ENV} is invalid for this search: {fields}", public=True
+            ) from error
         records = []
         budget_exceeded = False
 
@@ -298,7 +395,8 @@ def search_sync(
                 or metrics.get("num_ttft_samples", 0) <= 0
                 or metrics.get("num_tpot_samples", 0) <= 0
                 or (
-                    e2e_target_ms is None
+                    strict_sla
+                    and e2e_target_ms is None
                     and (
                         metrics["mean_ttft_ms"] > (request.ttft_target_ms or 2000)
                         or metrics["mean_tpot_ms"] > (request.tpot_target_ms or 30)
@@ -315,9 +413,13 @@ def search_sync(
                 for shape in grid
             ):
                 continue
-            if e2e_target_ms is not None and not (
-                metrics.get("num_e2e_latency_samples", 0) > 0
-                and 0 < metrics.get("mean_e2e_latency_ms", math.inf) <= e2e_target_ms
+            if (
+                strict_sla
+                and e2e_target_ms is not None
+                and not (
+                    metrics.get("num_e2e_latency_samples", 0) > 0
+                    and 0 < metrics.get("mean_e2e_latency_ms", math.inf) <= e2e_target_ms
+                )
             ):
                 continue
             prefixes = ("",) if mode == "agg" else ("prefill_", "decode_")
@@ -343,7 +445,19 @@ def search_sync(
                 "engine_configuration": {
                     key: value
                     for key, value in topology.items()
-                    if key == "backend_version"
+                    if key
+                    in {
+                        "backend_version",
+                        "moe_backend",
+                        "attention_backend",
+                        "moe_kernel_source",
+                        "enable_eplb",
+                        "wideep_num_slots",
+                        "speculation",
+                        "kv_transfer_bytes_per_token",
+                        "kv_transfer_bandwidth",
+                        "kv_transfer_timing_mode",
+                    }
                     or any(
                         key.startswith(f"{role}_")
                         and key.removeprefix(f"{role}_")
@@ -355,6 +469,7 @@ def search_sync(
                             "enable_prefix_caching",
                             "num_gpu_blocks",
                             "kv_bytes_per_token",
+                            "native_host_offload",
                         }
                         for role in ("agg", "prefill", "decode")
                     )
@@ -390,14 +505,14 @@ def search_sync(
                 item["ttft_ms"],
             )
         )
-        if not configs and search_space is None:
+        if not configs and search_space is None and not policy:
             raise AICError(
                 "AISimulate engine replay found no complete configuration meeting the TTFT/TPOT SLOs "
                 f"within the {request.gpu_count}-GPU budget and {request.max_evaluations}-evaluation search limit. "
                 + ("The 60-second wall-clock budget was exhausted. " if budget_exceeded else "")
                 + "This bounded search does not prove that no feasible configuration exists."
             )
-        return AICSearchResponse(
+        response = AICSearchResponse(
             configs=configs if search_space is not None else configs[: request.max_candidates],
             chosen_mode=configs[0]["mode"] if configs else None,
             search_complete=search_space is not None and not budget_exceeded,
@@ -412,14 +527,26 @@ def search_sync(
                 else []
             ),
         )
+        if not policy:
+            return response
+        effective = config.model_dump(mode="json")
+        return AICPlanningSearchResponse(
+            **response.model_dump(),
+            planning_search_options={
+                section: {key: effective[section][key] for key in values} for section, values in policy.items()
+            },
+        )
     except AICError:
         raise
     except Exception as error:
         raise AICError(str(error)) from error
 
 
-async def search(request: AICRequest) -> AICSearchResponse:
-    return await asyncio.to_thread(search_sync, request)
+async def search(request: AICRequest, *, for_planning: bool = False) -> AICSearchResponse:
+    options = planning_search_options() if for_planning else {}
+    if not options:
+        return await asyncio.to_thread(search_sync, request)
+    return await asyncio.to_thread(search_sync, request, planning_options=options)
 
 
 def estimate_sync(payload: AICEstimateRequest) -> dict[str, Any]:
