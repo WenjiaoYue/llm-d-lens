@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { OptimizationTable } from './OptimizationTable.jsx';
-import { optimizationRows } from '../model/deploymentPlan.js';
+import { isPlanAutoscalingEnabled, optimizationRows } from '../model/deploymentPlan.js';
 import { OPTIMIZATIONS } from '@repo/shared/inference/optimizations';
 
 const choice = (capability_id, extra = {}) => ({ capability_id, label: capability_id, checked: true, auto: false, intended: true, reason: 'Planned.', ...extra });
@@ -31,10 +31,35 @@ test('rows separate enabled, turned off, Auto off and degraded optimizations', (
     assert.deepEqual(rows.prefix_routing.parameters, [['Scorer', 'Prefix affinity + load']]);
     assert.equal(rows.chunked_prefill.state, 'Off');
     assert.equal(rows.pd_disaggregation.state, 'Auto: off');
+    assert.equal(rows.pd_disaggregation.checked, false);
     assert.equal(rows.external_kv_cache.state, 'Degraded');
+    assert.equal(rows.external_kv_cache.checked, false);
     assert.equal(rows.external_kv_cache.reason, 'No host-memory budget.');
     assert.equal(rows['flow-control'].selectable, false);
     assert.equal(rows.tracing, undefined);
+});
+
+test('P/D checkbox reflects whether the plan established the split topology', () => {
+    const reason = 'Changes the prefill/decode topology.';
+    const blockedPlan = {
+        ...plan,
+        optimization_choices: plan.optimization_choices.map(item => item.capability_id === 'pd_disaggregation'
+            ? { ...item, auto: false, intended: true }
+            : item),
+        decisions: [...plan.decisions, { capability_id: 'pd_disaggregation', status: 'blocked', reason }],
+    };
+    const blocked = optimizationRows(blockedPlan, { prefill_replicas: 1, replicas: 1 }).find(row => row.id === 'pd_disaggregation');
+    assert.equal(blocked.checked, false);
+    assert.equal(blocked.state, 'Degraded');
+    assert.equal(blocked.reason, reason);
+
+    const appliedPlan = {
+        ...blockedPlan,
+        decisions: [...plan.decisions, { capability_id: 'pd_disaggregation', status: 'enabled', reason: 'Established by the plan.' }],
+    };
+    const applied = optimizationRows(appliedPlan, { prefill_replicas: 1, replicas: 1 }).find(row => row.id === 'pd_disaggregation');
+    assert.equal(applied.checked, true);
+    assert.equal(applied.state, 'Enabled');
 });
 
 test('unchecked plans report pending checks and Agentic reports unselected optimizations neutrally', () => {
@@ -50,18 +75,18 @@ test('legacy plans without choices fall back to forbidden features', () => {
     assert.equal(rows.find(row => row.id === 'pd_disaggregation').state, 'Off');
 });
 
-test('P/D automatically disables CPU offload even for a cached legacy candidate', () => {
+test('P/D CPU offload remains selectable while source validation is pending', () => {
     const candidate = { provider_ref: 'pd-disaggregation', prefill_replicas: 1, replicas: 1, native_cpu_cache_gib: 8 };
-    const row = optimizationRows(plan, candidate).find(item => item.id === 'external_kv_cache');
+    const pending = { ...plan, validation: { status: 'planning_checked' } };
+    const row = optimizationRows(pending, candidate).find(item => item.id === 'external_kv_cache');
     assert.equal(row.checked, false);
-    assert.equal(row.toggleable, false);
-    assert.equal(row.configurable, false);
-    assert.equal(row.state, 'Off');
-    assert.deepEqual(row.parameters, []);
-    const html = renderToStaticMarkup(<OptimizationTable plan={plan} candidate={candidate} onOpen={() => {}} onToggle={async () => true} />);
-    assert.match(html, /automatically disabled for P\/D deployments/);
-    assert.match(html, /<input[^>]*aria-label="Enable KV cache offload"[^>]*disabled=""/);
-    assert.match(html, /<button[^>]*disabled=""[^>]*aria-label="Adjust KV cache offload"|<button[^>]*aria-label="Adjust KV cache offload"[^>]*disabled=""/);
+    assert.equal(row.toggleable, true);
+    assert.notEqual(row.configurable, false);
+    assert.deepEqual(row.parameters, [['CPU cache', '8 GiB per replica']]);
+    const html = renderToStaticMarkup(<OptimizationTable plan={pending} candidate={candidate} onOpen={() => {}} onToggle={async () => true} />);
+    assert.match(html, /aria-label="Enable KV cache offload"/);
+    assert.match(html, /aria-label="Adjust KV cache offload"/);
+    assert.doesNotMatch(html, /automatically disabled for P\/D deployments/);
     assert.equal(optimizationRows(plan, { replicas: 1, native_cpu_cache_gib: 8 }).find(item => item.id === 'external_kv_cache').toggleable, true);
 });
 
@@ -75,6 +100,9 @@ test('the table lists every optimization with a checkbox and explains the ones n
     assert.match(table, /aria-label="Disable Admission \/ fair queuing"/);
     assert.match(html, /3 of 6 optimizations enabled/);
     assert.match(table, /KV cache offload[\s\S]*Not applied[\s\S]*No host-memory budget\./);
+    const cacheCheckbox = table.match(/<input[^>]*aria-label="Enable KV cache offload"[^>]*>/)?.[0];
+    assert.ok(cacheCheckbox);
+    assert.doesNotMatch(cacheCheckbox, /checked=""/);
     assert.match(table, /Not needed[\s\S]*AIC predicts combined serving is faster\./);
     assert.doesNotMatch(table, />Status<|>Why<|Turn on/);
     assert.doesNotMatch(html, /is not used in this plan|role="dialog"/);
@@ -98,4 +126,21 @@ test('recipe-controlled capabilities expose settings instead of enabled no-op ch
     const inputs = html.match(/<input[^>]*title="Controlled by source settings[^>]*>/g) || [];
     assert.equal(inputs.length, recipes.length);
     assert.ok(inputs.every(input => input.includes('disabled=""')));
+});
+
+test('automatic scaling is excluded from the optimizations table and tracked via plan state', () => {
+    for (const autoscalingEnabled of [false, true]) {
+        const scaledPlan = {
+            ...plan,
+            source_draft: { autoscalingEnabled },
+            decisions: [
+                ...plan.decisions,
+                { capability_id: 'autoscaling', catalog_id: 'scaling', label: 'Workload autoscaling', status: autoscalingEnabled ? 'enabled' : 'unknown' },
+                { capability_id: 'guide:workload-autoscaling/keda-epp', label: 'KEDA EPP', status: autoscalingEnabled ? 'enabled' : 'user_disabled' },
+            ],
+        };
+        const ids = optimizationRows(scaledPlan, { replicas: 1, tensor_parallel_size: 1 }).map(row => row.id);
+        assert.ok(!ids.includes('autoscaling') && !ids.includes('scaling') && !ids.some(id => id.startsWith('guide:workload-autoscaling/')));
+        assert.equal(isPlanAutoscalingEnabled(scaledPlan), autoscalingEnabled);
+    }
 });

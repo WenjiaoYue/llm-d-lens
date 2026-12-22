@@ -1,11 +1,12 @@
 """The shared adapter reuses, rather than replaces, native AIC operations."""
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
 from llm_d_lens.estimate_tools.aic import adapter, service
-from llm_d_lens.estimate_tools.aic.models import AICExperimentRequest, AICRequest, AICSupportResponse
+from llm_d_lens.estimate_tools.aic.models import AICRequest, AICSupportResponse
 from llm_d_lens.estimate_tools.models import EstimateRequest
 
 
@@ -17,6 +18,26 @@ def request(**changes):
             **changes,
         }
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "diagnostic",
+    [
+        "aisim: error: no configured backend can run the pinned parallel_configs",
+        "aisim: error: /tmp/input.json: no deployment_mode has a viable parallel config "
+        "(skipped ['agg']); check backends / model / hardware / gpu_budget=8",
+    ],
+)
+async def test_dynamo_recommend_classifies_unsupported_topology(monkeypatch, diagnostic):
+    async def create_process(*_args, **kwargs):
+        kwargs["stdout"].write(diagnostic.encode())
+        return SimpleNamespace(returncode=2, wait=AsyncMock(return_value=2))
+
+    monkeypatch.setattr(service.asyncio, "create_subprocess_exec", create_process)
+
+    with pytest.raises(service.AICDynamoUnsupportedTopologyError):
+        await service.dynamo_recommend({})
 
 
 @pytest.mark.parametrize(
@@ -188,17 +209,12 @@ async def test_invalid_batch_sizes_do_not_invoke_native_estimate(monkeypatch, va
 
 
 @pytest.mark.asyncio
-async def test_native_search_and_experiments_delegate_unchanged(monkeypatch):
+async def test_native_search_delegates_unchanged(monkeypatch):
     search = AsyncMock(return_value=object())
-    experiments = AsyncMock(return_value=object())
     monkeypatch.setattr(service, "search", search)
-    monkeypatch.setattr(service, "experiments", experiments)
     legacy = AICRequest(model_name="model", aic_system_name="system")
-    yaml_request = AICExperimentRequest(yaml_text="manual: {}")
     assert await adapter.search_native(legacy) is search.return_value
-    assert await adapter.experiments_native(yaml_request) is experiments.return_value
     search.assert_awaited_once_with(legacy)
-    experiments.assert_awaited_once_with(yaml_request)
 
 
 @pytest.mark.asyncio
@@ -216,7 +232,19 @@ async def test_native_search_and_experiments_delegate_unchanged(monkeypatch):
         ({"model": {"name": "model", "precision": "fp8"}}, "precision_mapping_missing"),
         ({"configuration": {"engine_settings": {"max_num_seqs": True}}}, "settings_not_representable"),
         ({"configuration": {"router_settings": {"policy": "least_loaded"}}}, "settings_not_representable"),
-        ({"configuration": {"offload": {"tiers": [{"bytes": 1073741824}]}}}, "offload_not_representable"),
+        (
+            {"configuration": {"engine": "sglang", "offload": {"tiers": [{"bytes": 1073741824}]}}},
+            "offload_not_representable",
+        ),
+        (
+            {
+                "configuration": {
+                    "engine_settings": {"enable_prefix_caching": False},
+                    "offload": {"tiers": [{"bytes": 1073741824}]},
+                }
+            },
+            "offload_not_representable",
+        ),
         ({"configuration": {"pod_placement": "same-node"}}, "placement_not_representable"),
         ({"run": {"num_requests": 0}}, "run_controls_not_representable"),
         ({"run": {"request_deadline_s": 60}}, "run_controls_not_representable"),
@@ -352,3 +380,168 @@ async def test_estimate_sanitizes_and_surfaces_aic_replay_error(monkeypatch):
     assert key_eval.status == "failed"
     assert key_eval.error is not None
     assert key_eval.error.message == "AISimulate engine replay failed"
+
+
+@pytest.mark.asyncio
+async def test_dynamo_recommend_handles_exit_statuses_and_cancellation(monkeypatch):
+    import asyncio
+    import json
+    import signal
+
+    async def run_with_fake_proc(returncode, ledger_content, *, cancel=False):
+        killed = []
+
+        class FakeProc:
+            def __init__(self):
+                self.pid = 424242
+                self.returncode = None
+
+            async def wait(self):
+                if cancel and self.returncode is None:
+                    await asyncio.sleep(10)
+                self.returncode = returncode
+                return returncode
+
+        proc = FakeProc()
+
+        async def fake_exec(*args, **_kwargs):
+            out_dir = args[args.index("--output-dir") + 1]
+            if ledger_content is not None:
+                from pathlib import Path
+
+                ledger_path = Path(out_dir) / "recommendation.json"
+                ledger_path.parent.mkdir(parents=True, exist_ok=True)
+                ledger_path.write_text(ledger_content, encoding="utf-8")
+            return proc
+
+        def fake_killpg(pid, sig):
+            killed.append((pid, sig))
+            proc.returncode = -sig
+
+        monkeypatch.setattr(service.asyncio, "create_subprocess_exec", fake_exec)
+        monkeypatch.setattr(service.os, "killpg", fake_killpg)
+
+        if cancel:
+            task = asyncio.create_task(service.dynamo_recommend({"model": "example/model"}))
+            await asyncio.sleep(0.05)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            return killed
+        return await service.dynamo_recommend({"model": "example/model"})
+
+    ok = await run_with_fake_proc(0, json.dumps({"candidates": [{"id": 1}]}))
+    assert ok == {"candidates": [{"id": 1}]}
+
+    infeasible = await run_with_fake_proc(1, json.dumps({"candidates": [], "counts": {"feasible": 0}}))
+    assert infeasible["counts"]["feasible"] == 0
+
+    with pytest.raises(service.AICError, match="unreadable recommendation"):
+        await run_with_fake_proc(1, "{not-valid-json")
+
+    killed = await run_with_fake_proc(0, None, cancel=True)
+    assert (424242, signal.SIGINT) in killed
+
+
+@pytest.mark.asyncio
+async def test_dynamo_recommend_missing_binary_raises_not_installed(monkeypatch):
+    monkeypatch.setenv("LENS_DYNAMO_PYTHON", "/nonexistent/dynamo/python")
+    with pytest.raises(service.AICError, match="not installed"):
+        await service.dynamo_recommend({"model": "example/model"})
+
+
+@pytest.mark.asyncio
+async def test_adapter_uses_aisim_distribution_for_availability_and_revision(monkeypatch):
+    from llm_d_lens.estimate_tools.models import EstimateRequest
+
+    assert adapter.availability().available is True
+    monkeypatch.setattr(
+        adapter.service,
+        "estimate",
+        AsyncMock(
+            return_value={
+                "execution_mode": "engine_replay",
+                "ttft_ms": 10.0,
+                "tpot_ms": 2.0,
+                "throughput_tokens_per_sec": 50.0,
+                "replay_metrics": {"num_requests": 8, "completed_requests": 8, "duration_ms": 500.0},
+            }
+        ),
+    )
+    req = EstimateRequest.model_validate(
+        {
+            "tools": ["aisimulate"],
+            "model": {"name": "Qwen/Qwen3-32B"},
+            "hardware": {"profile_id": "nvidia", "model": "NVIDIA H100", "nodes": 1, "devices_per_node": 1},
+            "configuration": {"roles": [{"role": "colocated", "tp": 1, "replicas": 1}]},
+        }
+    )
+    ev = await adapter.estimate(req)
+    assert ev.status == "succeeded"
+    assert "aisimulate" in ev.revisions
+    assert ev.revisions["aisimulate"] != "unknown"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("offload_enabled", "prefix_reuse", "first_admission"),
+    [(True, 0.65, 0.4), (True, None, 0.0), (True, 0.65, None), (False, 0.0, 0.4), (False, None, None)],
+)
+async def test_estimate_reports_prefix_reuse_independently_of_offload(
+    monkeypatch, offload_enabled, prefix_reuse, first_admission
+):
+    captured = []
+
+    async def fake_estimate(payload):
+        captured.append(payload)
+        return {
+            "execution_mode": "engine_replay",
+            "ttft_ms": 20.0,
+            "tpot_ms": 10.0,
+            "throughput_tokens_per_sec": 100.0,
+            "replay_metrics": {
+                "num_requests": 1,
+                "completed_requests": 1,
+                "num_ttft_samples": 1,
+                "num_tpot_samples": 1,
+                "num_e2e_latency_samples": 1,
+                "num_itl_samples": 1,
+                "duration_ms": 1000.0,
+                "request_throughput_rps": 1.0,
+                "first_admission_host_reuse_ratio": 0.125,
+                **({"prefix_cache_reused_ratio": prefix_reuse} if prefix_reuse is not None else {}),
+                **(
+                    {"first_admission_prefix_cache_reused_ratio": first_admission}
+                    if first_admission is not None
+                    else {}
+                ),
+            },
+        }
+
+    monkeypatch.setattr(service, "estimate", fake_estimate)
+    offload = {"tiers": [{"bytes": 1073741824}]} if offload_enabled else None
+    result = await adapter.estimate(request(configuration={"offload": offload}))
+    assert result.status == "succeeded"
+    assert captured[0].offload_bytes == (1073741824 if offload_enabled else None)
+    by_name = {metric.name: metric for metric in result.metrics}
+    if prefix_reuse is not None:
+        metric = by_name["prefix_cache_reused_ratio"]
+        assert metric.value == pytest.approx(prefix_reuse)
+        assert (metric.unit, metric.statistic, metric.population) == ("ratio", "rate", "queried_prompt_tokens")
+        assert metric.formula == "aisimulate_engine_replay_prefix_cache_reused_ratio"
+    else:
+        assert "prefix_cache_reused_ratio" not in by_name
+    if offload_enabled and first_admission is not None:
+        metric = by_name["cache_hit_rate"]
+        assert metric.value == pytest.approx(first_admission)
+        assert (metric.unit, metric.statistic, metric.population) == ("ratio", "rate", "total_input_tokens")
+        assert metric.formula == "aisimulate_engine_replay_first_admission_prefix_cache_reused_ratio"
+    else:
+        assert "cache_hit_rate" not in by_name
+    if offload_enabled:
+        metric = by_name["cpu_tier_hit_rate"]
+        assert metric.value == 0.125
+        assert metric.population == "first_admission_input_tokens"
+        assert metric.formula == "aisimulate_engine_replay_first_admission_host_reuse_ratio"
+    else:
+        assert "cpu_tier_hit_rate" not in by_name

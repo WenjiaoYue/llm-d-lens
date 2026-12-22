@@ -4,11 +4,13 @@ import pytest
 from fastapi.testclient import TestClient
 
 from llm_d_lens.api.main import app
-from llm_d_lens.estimate_tools.aic.models import AICExperimentResponse, AICSearchResponse, AICSupportResponse
+from llm_d_lens.estimate_tools.aic.models import AICSearchResponse, AICSupportResponse
 from llm_d_lens.simulation import candidate_search as candidates
 
 
-def test_aic_candidate_search_serializes_service_models(monkeypatch):
+@pytest.mark.parametrize("path", ["/api/candidate-search", "/api/candidate-search/relaxed"])
+@pytest.mark.parametrize("planning", [False, True])
+def test_aic_candidate_search_serializes_service_models(monkeypatch, path, planning):
     support = AsyncMock(
         return_value=AICSupportResponse(
             supported=True,
@@ -37,11 +39,15 @@ def test_aic_candidate_search_serializes_service_models(monkeypatch):
     monkeypatch.setattr(candidates.aic_service, "search", search)
 
     response = TestClient(app).post(
-        "/api/candidate-search",
+        path,
         json={
             "sourceIds": ["aic"],
             "workload": {"model": "Qwen/Qwen3-0.6B"},
-            "searchConfig": {"totalGpus": 4, "aicSystemName": "b60"},
+            "searchConfig": {
+                "totalGpus": 4,
+                "aicSystemName": "b60",
+                **({"usePlanningOptions": True} if planning else {}),
+            },
         },
     )
 
@@ -52,6 +58,7 @@ def test_aic_candidate_search_serializes_service_models(monkeypatch):
     assert result["totalGpus"] == 4
     support.assert_awaited_once()
     search.assert_awaited_once()
+    assert search.call_args.kwargs == ({"for_planning": True} if planning else {})
 
 
 @pytest.mark.parametrize("supported", [True, False])
@@ -178,18 +185,7 @@ def test_relaxed_retries_no_feasible_and_rejects_over_budget(monkeypatch):
     assert search.call_args_list[1].args[0].ttft_target_ms == 125
 
 
-def test_manual_yaml_preserves_chosen_and_replica_inference(monkeypatch):
-    monkeypatch.setattr(
-        candidates.aic_service,
-        "experiments",
-        AsyncMock(
-            return_value=AICExperimentResponse(
-                experiments=[
-                    {"mode": "agg", "tp": 2, "pp": 2, "num_total_gpus": 8, "is_chosen": True, "name": "chosen config"},
-                ]
-            )
-        ),
-    )
+def test_manual_yaml_input_mode_is_rejected():
     response = TestClient(app).post(
         "/api/candidate-search",
         json={
@@ -197,12 +193,8 @@ def test_manual_yaml_preserves_chosen_and_replica_inference(monkeypatch):
             "manualConfig": {"inputMode": "yaml", "yamlText": "experiments: []"},
         },
     )
-    assert response.status_code == 200
-    candidate = response.json()["candidates"][0]
-    assert candidate["decodeReplicas"] == 2
-    assert candidate["pipelineParallel"] == 2
-    assert candidate["isChosenExperiment"] is True
-    assert candidate["id"] == "manual-chosen-config-0"
+    assert response.status_code == 400
+    assert "no longer supported" in response.json()["error"]
 
 
 def test_unknown_sources_are_ignored():

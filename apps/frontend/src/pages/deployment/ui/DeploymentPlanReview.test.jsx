@@ -15,7 +15,7 @@ test('manual plan restores independent AISimulate and BLIS estimates before depl
     assert.match(html, /^<details aria-label="Manual plan estimates"><summary class="cursor-pointer text-sm text-theme-muted">Estimate performance<\/summary>/);
     assert.match(html, /Estimate configuration/);
     assert.doesNotMatch(html, /Exact estimates/);
-    assert.match(html, /AISimulate/);
+    assert.match(html, /aria-label="Simulator"[^>]*>.*BLIS \(llm-d-supported\)/);
     assert.match(html, /BLIS/);
     assert.match(html, /aria-label="blis estimate result"/);
     assert.doesNotMatch(html, /aria-label="aisimulate estimate result"/);
@@ -26,14 +26,25 @@ test('manual plan restores independent AISimulate and BLIS estimates before depl
         { role: 'prefill', tp: 1, replicas: 1 }, { role: 'decode', tp: 2, replicas: 1 },
     ]);
     assert.equal(context.configuration.engine_settings.max_model_len, 4096);
+    const comparison = manualPlanEstimateContext({ ...run, configuration_plan: { source_draft: {
+        maxModelLen: 8192,
+        runtimeConfiguration: { blockSize: '32', maxNumSeqs: 48, customParameters: [
+            { kind: 'argument', target: 'both', name: '--no-enable-prefix-caching', value: '' },
+            { kind: 'argument', target: 'decode', name: 'max-model-len', value: '16384' },
+        ] },
+    } } });
+    assert.deepEqual(comparison.comparisonEngineSettings, {
+        max_model_len: 8192, max_num_seqs: 48, block_size: 32, enable_prefix_caching: false,
+    });
+    assert.equal(comparison.configuration.engine_settings.max_model_len, 4096);
     assert.equal(context.configuration.offload, null);
     const cached = manualPlanEstimateContext({ ...run, selected_candidate: { ...run.selected_candidate, native_cpu_cache_gib: 8 } });
-    assert.equal(cached.configuration.offload, null);
     const aggregatedCache = manualPlanEstimateContext({ ...run, selected_candidate: { replicas: 1, tensor_parallel_size: 2, native_cpu_cache_gib: 8 } });
     assert.deepEqual(aggregatedCache.configuration.offload, {
         tiers: [{ tier: 'cpu_dram', bytes: 8589934592 }],
         connector: 'OffloadingConnector', spec: 'CPUOffloadingSpec', eviction_policy: 'lru',
     });
+    assert.deepEqual(cached.configuration.offload, aggregatedCache.configuration.offload);
     assert.equal(manualPlanEstimateContext({ ...run, selected_candidate: { replicas: 2, tensor_parallel_size: 4, native_cpu_cache_gib: 0.5 } }).configuration.offload.tiers[0].bytes, 536870912);
     assert.equal(manualPlanEstimateContext({ ...run, selected_candidate: { replicas: 2, tensor_parallel_size: 4, native_cpu_cache_gib: 8 } }).configuration.offload.tiers[0].bytes, 8589934592);
     assert.equal(manualPlanEstimateContext({ ...run, selected_candidate: { ...run.selected_candidate, native_cpu_cache_gib: null } }).configuration.offload, null);
@@ -168,13 +179,18 @@ test('creation asks for business needs and lists default-on optimizations', asyn
     const { DeploymentRequirementsForm } = await import('./DeploymentRequirementsForm.jsx');
     const html = renderToStaticMarkup(<DeploymentRequirementsForm />);
     assert.match(html, /Manual setup/);
-    assert.match(html, /AIC decides P\/D and checks the SLA/);
+    assert.match(html, /Manual starts with CPU KV offload and prefix-aware routing selected as automatic optimizations, not requirements/);
     assert.match(html, /SLA targets/);
     assert.doesNotMatch(html, /P95 E2E|Shared prompts|Long inputs with short answers/);
     assert.match(html, /resource limit constrains the topology/);
     assert.match(html, /Optimizations <span[^>]*>\/ all on/);
-    assert.equal((html.match(/type="checkbox"[^>]*checked=""/g) || []).length, 4);
-    assert.doesNotMatch(html, /KV cache offload/);
+    const items = html.split('</li>');
+    assert.match(items.find(item => item.includes('KV cache offload')), /On/);
+    assert.match(items.find(item => item.includes('Prefix-aware routing')), /On/);
+    assert.doesNotMatch(items.find(item => item.includes('KV cache offload')), /Required/);
+    assert.doesNotMatch(items.find(item => item.includes('Prefix-aware routing')), /Required/);
+    assert.match(items.find(item => item.includes('Prefill / Decode separation')), /Automatic/);
+    assert.equal((html.match(/type="checkbox"[^>]*checked=""/g) || []).length, 5);
     assert.doesNotMatch(html, /placeholder="Unknown"/);
     assert.doesNotMatch(html, /Deployment method|Optimize for|General chat|1024|256/);
 });
@@ -204,7 +220,87 @@ test('optimization workflow includes all decisions and direct edit/disable actio
     />);
     const cacheButtons = pd.match(/<button[^>]*aria-label="(?:Enable|Disable|Edit) CPU KV cache"[^>]*>/g) || [];
     assert.ok(cacheButtons.length > 0);
-    assert.ok(cacheButtons.every(button => button.includes('disabled=""')));
+    assert.ok(cacheButtons.every(button => !button.includes('disabled=""')));
+    assert.doesNotMatch(pd, /automatically disabled for P\/D deployments/);
+});
+
+test('P/D deployment settings allow CPU KV offload and show rejected source reasons', async (t) => {
+    await withWorkflowDom(t, async () => { throw new Error('Unexpected fetch'); }, async ({ root, doc, clickButton }) => {
+        await act(async () => {
+            root.render(
+                <DeploymentPlanReview
+                    candidate={{ provider_ref: 'pd-disaggregation', replicas: 1, tensor_parallel_size: 1, prefill_replicas: 1, prefill_tensor_parallel_size: 1, native_cpu_cache_gib: 8 }}
+                    requirements={{ requiredFeatures: [], forbiddenFeatures: [] }}
+                    onRequirementsChange={async () => true}
+                    onEdit={async () => {}}
+                    validation={{ status: 'resources_checked', coverage: { rejected: [{ candidate_id: 'pd-cache-variant', reason: 'Decode requires a supported NixlConnector.' }] } }}
+                />,
+            );
+        });
+
+        await clickButton(/^Edit plan$/);
+        let cachePreference = findElements(doc.body, (el) => el.tagName === 'SELECT' && el.parentNode?.textContent.includes('KV cache offload'))[0];
+        assert.ok(cachePreference, 'Expected a CPU KV offload preference');
+        assert.equal(reactProps(cachePreference).value, 'auto');
+        assert.equal(Boolean(reactProps(cachePreference).disabled), false);
+        await act(async () => { reactProps(cachePreference).onChange({ target: { value: 'required' } }); });
+        cachePreference = findElements(doc.body, (el) => el.tagName === 'SELECT' && el.parentNode?.textContent.includes('KV cache offload'))[0];
+        assert.equal(reactProps(cachePreference).value, 'required');
+        await clickButton(/^Cancel$/);
+
+        await clickButton(/^Edit plan$/);
+        await clickButton(/^Components$/);
+        const cacheCapacity = findElements(doc.body, (el) => el.tagName === 'INPUT' && el.parentNode?.textContent.includes('CPU KV cache'))[0];
+        assert.ok(cacheCapacity, 'Expected editable P/D CPU KV cache capacity');
+        assert.equal(Boolean(reactProps(cacheCapacity).disabled), false);
+        await clickButton(/^Cancel$/);
+
+        await clickButton(/^Checks$/);
+        assert.match(doc.body.textContent, /pd-cache-variant: Decode requires a supported NixlConnector\./);
+    });
+});
+
+test('Edit plan exposes a direct automatic scaling toggle that survives apply', async (t) => {
+    const prevAct = globalThis.IS_REACT_ACT_ENVIRONMENT;
+    const prevDoc = globalThis.document;
+    const prevWin = globalThis.window;
+    const prevHtml = globalThis.HTMLElement;
+    const prevSvg = globalThis.SVGElement;
+    const { doc, win } = createTestDom();
+    globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+    globalThis.document = doc;
+    globalThis.window = win;
+    globalThis.HTMLElement = win.HTMLElement;
+    globalThis.SVGElement = win.SVGElement;
+    const container = doc.createElement('div');
+    doc.body.appendChild(container);
+    const root = createRoot(container);
+    t.after(async () => {
+        await act(async () => { root.unmount(); });
+        globalThis.IS_REACT_ACT_ENVIRONMENT = prevAct;
+        if (prevDoc === undefined) delete globalThis.document; else globalThis.document = prevDoc;
+        if (prevWin === undefined) delete globalThis.window; else globalThis.window = prevWin;
+        if (prevHtml === undefined) delete globalThis.HTMLElement; else globalThis.HTMLElement = prevHtml;
+        if (prevSvg === undefined) delete globalThis.SVGElement; else globalThis.SVGElement = prevSvg;
+    });
+    let applied = null;
+    const requirements = { objective: 'balanced', requiredFeatures: [], forbiddenFeatures: [] };
+    await act(async () => {
+        root.render(<DeploymentPlanReview
+            candidate={{ replicas: 1, tensor_parallel_size: 1 }}
+            requirements={requirements}
+            onRequirementsChange={async (next) => { applied = next; return true; }}
+        />);
+    });
+    const findButton = (labelPattern) => findElements(doc.body, (el) => el.tagName === 'BUTTON' && labelPattern.test(el.textContent.trim()))[0] || null;
+    await act(async () => { await reactProps(findButton(/Edit plan/)).onClick?.({ preventDefault() {} }); });
+    const checkbox = findElements(doc.body, (el) => el.tagName === 'INPUT'
+        && el.parentNode?.textContent?.includes('Automatic scaling (in-flight signal)'))[0];
+    assert.ok(checkbox, 'Expected the Automatic scaling checkbox inside Edit plan');
+    assert.equal(reactProps(checkbox).checked, false);
+    await act(async () => { await reactProps(checkbox).onChange?.({ target: { checked: true } }); });
+    await act(async () => { await reactProps(findButton(/Apply and check/)).onClick?.(); });
+    assert.deepEqual(applied?.requiredFeatures, ['autoscaling']);
 });
 
 test('workload overrides display actual context and capacity without inventing traffic', async () => {
@@ -1565,5 +1661,249 @@ test('DeploymentWorkflow releases on pagehide and reclaims after a bfcache resto
         assert.equal(claimCount, 2);
         assert.match(doc.body.textContent, /lens-deploy-02/);
         assert.doesNotMatch(doc.body.textContent, /Could not renew the deployment namespace lock/);
+    });
+});
+
+test('InferenceDesigner preserves keda-epp when autoscalingEnabled is on and Reset to baseline keeps it', async (t) => {
+    const { registerHooks } = await import('node:module');
+    const hook = registerHooks({
+        load(url, context, nextLoad) {
+            if (url.endsWith('.css')) return { format: 'module', shortCircuit: true, source: '' };
+            return nextLoad(url, context);
+        },
+    });
+    t.after(() => hook.deregister?.());
+    const { InferenceDesigner } = await import('./inference-designer/InferenceDesigner.jsx');
+    const { InferenceGuidePresets } = await import('./inference-designer/InferenceGuidePresets.jsx');
+    const catalog = {
+        commit: 'a'.repeat(40),
+        environment: { ROUTER_STANDALONE_CHART: 'oci://example.test/llm-d-router-standalone', ROUTER_CHART_VERSION: '1.0.0' },
+        officialGuides: [
+            { id: 'optimized-baseline', title: 'Optimized baseline' },
+            { id: 'runtime-inventory', title: 'Runtime inventory' },
+            { id: 'workload-autoscaling/keda-epp', title: 'KEDA EPP' },
+        ],
+        guides: [
+            {
+                id: 'optimized-baseline',
+                title: 'Optimized baseline',
+                variables: { GUIDE_NAME: 'optimized-baseline', ACCELERATOR_TYPE: { default: 'gpu' }, MODEL_SERVER: { default: 'vllm' }, INFRA_PROVIDER: { default: 'base' } },
+                steps: { deploy: {
+                    values: [{ run: 'export VALUES="${REPO_ROOT}/guides/${GUIDE_NAME}/router/values.yaml"' }],
+                    standalone: [{ run: 'helm install ${GUIDE_NAME} ${ROUTER_STANDALONE_CHART} -f ${REPO_ROOT}/guides/recipes/router/base.values.yaml -f ${VALUES}' }],
+                    modelserver: [{ run: 'kubectl apply -k ${REPO_ROOT}/guides/${GUIDE_NAME}/modelserver/${ACCELERATOR_TYPE}/${MODEL_SERVER}/${INFRA_PROVIDER}' }],
+                } },
+            },
+            { id: 'runtime-inventory', title: 'Runtime inventory', steps: { deploy: {} } },
+            {
+                id: 'workload-autoscaling/keda-epp',
+                title: 'KEDA EPP',
+                variables: { SIGNAL: { default: 'inflight', values: ['inflight', 'queue'] } },
+                steps: { deploy: { inflight: [{ when: { SIGNAL: ['inflight'] }, run: 'kubectl apply -k SOURCE/guides/workload-autoscaling/keda-epp/inflight' }] } },
+            },
+        ],
+        assets: [
+            { path: 'guides/optimized-baseline/modelserver/gpu/vllm/base', guide: 'optimized-baseline', kind: 'kustomize' },
+            { path: 'guides/optimized-baseline/router/values.yaml', guide: 'optimized-baseline', kind: 'values', content: '{}' },
+            { path: 'guides/recipes/router/base.values.yaml', guide: 'recipes', kind: 'values', content: '{}' },
+            { path: 'guides/runtime-inventory/chart', guide: 'runtime-inventory', kind: 'chart', version: '0.1.0' },
+            { path: 'guides/workload-autoscaling/keda-epp/inflight', guide: 'workload-autoscaling/keda-epp', kind: 'kustomize' },
+        ],
+    };
+    const initialDraft = {
+        clusterId: 'cluster-a',
+        model: 'test/model',
+        accelerator: 'gpu',
+        sourceNamespace: 'lens-deploy-01',
+        sourceCommit: catalog.commit,
+        autoscalingEnabled: true,
+        selectedGuides: ['optimized-baseline', 'runtime-inventory', 'workload-autoscaling/keda-epp'],
+        capabilityOverrides: {},
+        guideChoices: {},
+        sourceVariables: {},
+        sourceUnits: [],
+        sourceRouter: { mode: 'standalone', values: [] },
+    };
+    await withWorkflowDom(t, async (url) => {
+        if (String(url).includes('/api/guide-planning/source-catalog')) return jsonResponse(catalog);
+        if (String(url).includes('/api/cluster/session')) return jsonResponse({ sessionId: 'session-1' });
+        if (String(url).includes('/api/guide-planning/source-preview')) return jsonResponse({ files: [] });
+        throw new Error(`Unexpected fetch: ${url}`);
+    }, async ({ root, doc, clickButton }) => {
+        await act(async () => {
+            root.render(
+                <AuthContext.Provider value={{ can: () => true }}>
+                    <InferenceDesigner
+                        initialDraft={initialDraft}
+                        clusterName="Fixture"
+                        review={{ open: true, tab: 'parameters', onTab: () => {}, onClose: () => {} }}
+                    />
+                </AuthContext.Provider>,
+            );
+        });
+        await act(async () => {});
+        assert.match(doc.body.textContent, /KEDA EPP/);
+        assert.doesNotMatch(doc.body.textContent, /Enable automatic scaling before adding workload-autoscaling\/keda-epp/);
+
+        let latestPatch = null;
+        await act(async () => {
+            root.render(
+                <InferenceGuidePresets
+                    catalog={catalog}
+                    draft={initialDraft}
+                    includedGuides={initialDraft.selectedGuides}
+                    change={(patch) => { latestPatch = patch; }}
+                />,
+            );
+        });
+        await clickButton(/Reset to baseline/);
+        assert.deepEqual(latestPatch?.selectedGuides, ['workload-autoscaling/keda-epp']);
+    });
+});
+
+test('DeploymentSummary displays automatic scaling status only when enabled on the plan', () => {
+    const base = summaryRun();
+    base.selected_candidate = { replicas: 2, tensor_parallel_size: 2 };
+    base.configuration_plan.source_draft = { autoscalingEnabled: false };
+    const withoutScaling = renderToStaticMarkup(<DeploymentSummary run={base} draft={summaryDraft} />);
+    assert.doesNotMatch(withoutScaling, /Auto-scaling|KEDA · in-flight/);
+
+    const scaled = summaryRun();
+    scaled.selected_candidate = { replicas: 2, tensor_parallel_size: 2 };
+    scaled.configuration_plan.source_draft = { autoscalingEnabled: true };
+    const withScaling = renderToStaticMarkup(<DeploymentSummary run={scaled} draft={summaryDraft} />);
+    assert.match(withScaling, /2 × TP2 · Auto-scaling/);
+    assert.match(withScaling, /KEDA · in-flight signal/);
+    assert.match(withScaling, /aria-label="Automatic scaling status"[\s\S]*KEDA · in-flight/);
+});
+
+test('ModelMarketPage syncs automatic scaling on return from plan and regenerates from current form instead of stale sessionStorage', async (t) => {
+    const { registerHooks } = await import('node:module');
+    const hook = registerHooks({
+        load(url, context, nextLoad) {
+            if (url.endsWith('.css')) return { format: 'module', shortCircuit: true, source: '' };
+            return nextLoad(url, context);
+        },
+    });
+    t.after(() => hook.deregister?.());
+    const { MODELS } = await import('@repo/shared/catalog');
+    const { default: ModelMarketPage } = await import('../../model-market/ui/ModelMarketPage.jsx');
+    const targetModel = MODELS[0];
+    const streamPayloads = [];
+    const runs = new Map();
+    const sseResponse = (run) => new Response(
+        `event: complete\ndata: ${JSON.stringify(run)}\n\n`,
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+    );
+
+    await withWorkflowDom(t, async (url, options = {}) => {
+        const path = String(url);
+        if (path.startsWith('/api/v1/model-catalog')) return jsonResponse({ items: [targetModel] });
+        if (path === '/api/cluster/clusters') return jsonResponse({ items: [{ id: 'cluster-a', name: 'Cluster A', ready: true }] });
+        if (path.startsWith('/api/cluster/overview')) return jsonResponse({ kubernetes: { hardware: { usableGpuCount: 4 }, nodes: [] } });
+        if (path.startsWith('/api/v1/storage/volumes') || path.startsWith('/api/storage/volumes')) {
+            return jsonResponse({ items: [{ id: 'vol-1', name: 'Cache Volume', status: 'ready', purpose: 'model-cache', namespace: 'lens-system' }] });
+        }
+        if (path.startsWith('/api/v1/model-cache') || path.startsWith('/api/model-cache')) {
+            return jsonResponse({ items: [{ id: 'entry-1', status: 'ready', source: { kind: 'huggingface', huggingface: { repoId: targetModel.repository, revision: targetModel.revision || 'main' } } }] });
+        }
+        if (path.includes('ai-providers')) return jsonResponse({ items: [] });
+        if (path.startsWith('/api/v1/hardware/capabilities') || path.startsWith('/api/hardware')) return jsonResponse({ profiles: [] });
+        if (path.includes('node-labels')) return jsonResponse({ items: [] });
+        if (path === '/api/agentic-deployments/optimizations/preview') return jsonResponse({ items: [] });
+        if (path.startsWith('/api/cluster/session')) return jsonResponse({ sessionId: 'session-1' });
+        if (path.startsWith('/api/guide-planning/source-catalog')) {
+            throw new Error('Skip source catalog in unit test');
+        }
+        if (path === '/api/agentic-deployments/stream') {
+            const payload = JSON.parse(options.body || '{}');
+            streamPayloads.push(payload);
+            const runId = `run-${streamPayloads.length}`;
+            const isFirst = streamPayloads.length === 1;
+            // Simulate user switching the first generated plan to automatic scaling before returning to Create deployment.
+            const effectiveRequirements = isFirst
+                ? { ...payload.requirements, required_features: ['autoscaling'], forbidden_features: ['pd_disaggregation'], pd_before_autoscaling: { pinned: false, feature: 'auto' } }
+                : payload.requirements;
+            const run = {
+                ...makeRestoredPlanRun(),
+                id: runId,
+                request: {
+                    ...payload,
+                    requirements: effectiveRequirements,
+                },
+                configuration_plan: {
+                    ...makeRestoredPlanRun().configuration_plan,
+                    source_bundle: null,
+                    source_draft: { autoscalingEnabled: effectiveRequirements.required_features.includes('autoscaling') },
+                },
+            };
+            runs.set(runId, run);
+            return sseResponse(run);
+        }
+        const runMatch = /^\/api\/agentic-deployments\/([^/]+)$/.exec(path);
+        if (runMatch && runs.has(decodeURIComponent(runMatch[1]))) {
+            return jsonResponse(runs.get(decodeURIComponent(runMatch[1])));
+        }
+        throw new Error(`Unexpected fetch: ${path}`);
+    }, async ({ root, doc, findButton, clickButton }) => {
+        globalThis.sessionStorage.setItem('prism_model_market_return_draft', JSON.stringify({ model: targetModel.repository }));
+        await act(async () => {
+            root.render(
+                <AuthContext.Provider value={{ can: () => true }}>
+                    <ModelMarketPage onNavigate={() => {}} />
+                </AuthContext.Provider>,
+            );
+        });
+        // Flush async cluster / storage / model-cache readiness effects.
+        for (let i = 0; i < 6; i++) await act(async () => {});
+
+        const findScalingCheckbox = () => findElements(
+            doc.body,
+            (el) => el.tagName === 'INPUT' && el.type === 'checkbox'
+                && el.parentNode?.textContent?.includes('Automatic scaling (in-flight signal)'),
+        )[0] || null;
+
+        const initialCheckbox = findScalingCheckbox();
+        assert.ok(initialCheckbox, 'Expected Automatic scaling checkbox inside Workload & limits');
+        assert.equal(reactProps(initialCheckbox).checked, false);
+
+        const form = findElements(doc.body, (el) => el.tagName === 'FORM')[0];
+        assert.ok(form, 'Expected Create deployment form');
+        await act(async () => {
+            await reactProps(form).onSubmit?.({ preventDefault() {} });
+        });
+        for (let i = 0; i < 6; i++) await act(async () => {});
+        assert.equal(streamPayloads.length, 1);
+        assert.deepEqual(streamPayloads[0].requirements.required_features, []);
+
+        // Return to Create deployment via "Change setup" after the plan switched to automatic scaling.
+        const backBtn = findElements(doc.body, (el) => el.tagName === 'BUTTON' && el.getAttribute('aria-label') === 'Change setup')[0];
+        assert.ok(backBtn, 'Expected Change setup back button');
+        await act(async () => {
+            await reactProps(backBtn).onClick?.({ preventDefault() {}, stopPropagation() {} });
+        });
+        await act(async () => {});
+
+        const syncedCheckbox = findScalingCheckbox();
+        assert.ok(syncedCheckbox, 'Expected Automatic scaling checkbox after returning to Create deployment');
+        assert.equal(reactProps(syncedCheckbox).checked, true, 'Returning from an auto-scaling plan must show Automatic scaling as checked');
+        assert.match(doc.body.textContent, /Automatic scaling on/);
+
+        // Uncheck Automatic scaling on Create deployment and click Generate plan: must generate a fresh non-autoscaling plan.
+        await act(async () => {
+            await reactProps(syncedCheckbox).onChange?.({ target: { checked: false } });
+        });
+        assert.equal(reactProps(findScalingCheckbox()).checked, false);
+
+        const updatedForm = findElements(doc.body, (el) => el.tagName === 'FORM')[0];
+        await act(async () => {
+            await reactProps(updatedForm).onSubmit?.({ preventDefault() {} });
+        });
+        for (let i = 0; i < 6; i++) await act(async () => {});
+        assert.equal(streamPayloads.length, 2, 'Generate plan must start a new planning run instead of reusing stale sessionStorage');
+        assert.deepEqual(streamPayloads[1].requirements.required_features, []);
+        assert.ok(!streamPayloads[1].requirements.forbidden_features.includes('pd_disaggregation'));
+        void findButton;
+        void clickButton;
     });
 });

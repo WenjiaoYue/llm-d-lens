@@ -43,11 +43,6 @@ class AICRequest(BaseModel):
         return self
 
 
-class AICExperimentRequest(BaseModel):
-    yaml_text: str = Field(min_length=1)
-    top_n: int = Field(default=10, ge=1, le=50)
-
-
 class AICEstimateRequest(BaseModel):
     model_name: str = Field(min_length=1)
     scenario: Literal["inference_scheduling", "pd_disaggregation"]
@@ -82,6 +77,7 @@ class AICEstimateRequest(BaseModel):
     decode_dp: int = Field(default=1, ge=1)
     decode_replicas: int = Field(default=1, ge=1)
     engine_version: str | None = None
+    offload_bytes: int | None = Field(default=None, ge=1)
     engine_settings: dict[str, JsonValue] = Field(default_factory=dict)
     role_engine_settings: dict[Literal["prefill", "decode"], dict[str, JsonValue]] = Field(default_factory=dict)
 
@@ -115,5 +111,5 @@ class AICSearchResponse(BaseModel):
     warnings: list[str] = Field(default_factory=list)
 
 
-class AICExperimentResponse(BaseModel):
-    experiments: list[dict[str, Any]] = Field(default_factory=list)
+class AICPlanningSearchResponse(AICSearchResponse):
+    planning_search_options: dict[str, JsonValue]

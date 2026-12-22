@@ -32,6 +32,7 @@ from llm_d_lens.capacity import (
     wrap_config,
 )
 from llm_d_lens.estimate_tools.aic.models import DEFAULT_INPUT_TOKENS, DEFAULT_OUTPUT_TOKENS
+from llm_d_lens.estimate_tools.aic.service import PLANNING_SEARCH_ENV
 from llm_d_lens.hardware.registry import all_profiles
 
 from .facts import (
@@ -88,6 +89,7 @@ ProviderRef = Literal[
     "pd-disaggregation",
     "tiered-prefix-cache",
     "precise-prefix-cache-routing",
+    "predicted-latency-routing",
 ]
 ProgressCallback = Callable[[dict[str, Any]], Awaitable[None]]
 
@@ -636,6 +638,9 @@ class AICandidateGenerator:
                             config["aicSystemName"] = next(iter(systems))
                         else:
                             config.pop("aicSystemName", None)
+                        config.pop("usePlanningOptions", None)
+                        if os.getenv(PLANNING_SEARCH_ENV, "").strip():
+                            config["usePlanningOptions"] = True
                         arguments["searchConfig"] = config
                         call = call.model_copy(update={"arguments": arguments})
                     other_calls.append(call)
@@ -980,7 +985,7 @@ class AICandidateGenerator:
             "Soft preferences only rank eligible options.\n"
             "Generate 1 to 10 materially useful deployment candidates using only these provider_ref values: "
             "optimized-baseline, pd-disaggregation, tiered-prefix-cache, "
-            "precise-prefix-cache-routing.\n"
+            "precise-prefix-cache-routing, predicted-latency-routing.\n"
             "Provider semantics:\n"
             f"{provider_guidance()}\n"
             "Mandatory constraints:\n"
@@ -1219,6 +1224,9 @@ class CandidateValidator:
             candidate = PlannedCandidate(
                 id=self._candidate_id(proposal),
                 provider_ref=proposal.provider_ref,
+                streaming_admission=facts.streaming_admission
+                if proposal.provider_ref == "predicted-latency-routing"
+                else None,
                 replicas=proposal.replicas,
                 tensor_parallel_size=proposal.tensor_parallel_size,
                 prefill_replicas=proposal.prefill_replicas,

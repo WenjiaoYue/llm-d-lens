@@ -8,7 +8,7 @@ from llm_d_lens.estimate_tools.aic import service
 
 
 def test_fixed_estimate_uses_engine_replay(monkeypatch):
-    from aisimulate.runner import EngineReplayRunner
+    from aisim.runner import EngineReplayRunner
 
     captured = []
 
@@ -81,8 +81,153 @@ def estimate_request(**kwargs):
     return service.AICEstimateRequest(aic_system_name="test-system", **kwargs)
 
 
+@pytest.mark.parametrize(
+    ("records", "ratio"),
+    [
+        (
+            [
+                {"first_admit_ms": 0.0, "input_length": 64, "first_admission_host_reused_input_tokens": 32},
+                {"first_admit_ms": 5.0, "input_length": 192, "first_admission_host_reused_input_tokens": 0},
+                {"first_admit_ms": None, "input_length": 256},
+            ],
+            0.125,
+        ),
+        ([{"first_admit_ms": 0.0, "input_length": 64, "first_admission_host_reused_input_tokens": 0}], 0.0),
+        ([{"first_admit_ms": 0.0, "input_length": 0, "first_admission_host_reused_input_tokens": 0}], None),
+        ([{"first_admit_ms": 0.0, "input_length": 64}], None),
+        ([], None),
+    ],
+)
+def test_estimate_derives_host_offload_blocks_from_offload_bytes(monkeypatch, records, ratio):
+    from types import SimpleNamespace
+
+    from aisim import capacity
+
+    captured = []
+
+    class FakeRunner:
+        def __init__(self, **_kwargs):
+            pass
+
+        def close(self):
+            pass
+
+        def run(self, spec, *, output_requirements):
+            assert output_requirements.capture_per_request
+            captured.append(spec)
+            return SimpleNamespace(
+                metrics={
+                    "num_requests": 32,
+                    "completed_requests": 32,
+                    "num_ttft_samples": 32,
+                    "num_tpot_samples": 32,
+                    "num_itl_samples": 32,
+                    "duration_ms": 1000.0,
+                    "mean_ttft_ms": 50.0,
+                    "mean_tpot_ms": 15.0,
+                    "output_throughput_tok_s": 120.0,
+                },
+                metadata={"native_report": {"per_request": records}},
+            )
+
+    monkeypatch.setattr("aisim.runner.EngineReplayRunner", FakeRunner)
+    monkeypatch.setattr(capacity, "estimate_kv_bytes_per_token", lambda *_args, **_kwargs: 163840)
+
+    result = service.estimate_sync(
+        estimate_request(
+            model_name="test/model",
+            scenario="inference_scheduling",
+            tp=2,
+            gpu_count=2,
+            offload_bytes=163840 * 16 * 512,
+            engine_settings={"block_size": 16},
+        )
+    )
+    assert len(captured) == 1
+    agg_args = captured[0].backend_deployment.agg_engine_args
+    assert agg_args["kv_cache_bytes_per_token"] == 163840
+    assert agg_args["native_host_offload"]["num_host_blocks"] == 512
+    assert result["replay_metrics"].get("first_admission_host_reuse_ratio") == ratio
+    assert "per_request" not in result["replay_metrics"]
+
+
+def test_estimate_offload_defaults_omitted_vllm_block_size_to_64(monkeypatch):
+    from types import SimpleNamespace
+
+    from aisim import capacity
+
+    captured = []
+
+    class FakeRunner:
+        def __init__(self, **_kwargs):
+            pass
+
+        def close(self):
+            pass
+
+        def run(self, spec, *, output_requirements):
+            assert output_requirements.capture_per_request
+            captured.append(spec)
+            return SimpleNamespace(
+                metrics={
+                    "num_requests": 32,
+                    "completed_requests": 32,
+                    "num_ttft_samples": 32,
+                    "num_tpot_samples": 32,
+                    "num_itl_samples": 32,
+                    "duration_ms": 1000.0,
+                    "mean_ttft_ms": 50.0,
+                    "mean_tpot_ms": 15.0,
+                    "output_throughput_tok_s": 120.0,
+                },
+                metadata={"native_report": {"per_request": []}},
+            )
+
+    monkeypatch.setattr("aisim.runner.EngineReplayRunner", FakeRunner)
+    monkeypatch.setattr(capacity, "estimate_kv_bytes_per_token", lambda *_args, **_kwargs: 163840)
+
+    service.estimate_sync(
+        estimate_request(
+            model_name="test/model",
+            scenario="inference_scheduling",
+            tp=2,
+            gpu_count=2,
+            offload_bytes=163840 * 64 * 128,
+            engine_settings={},
+        )
+    )
+    assert len(captured) == 1
+    agg_args = captured[0].backend_deployment.agg_engine_args
+    assert agg_args["native_host_offload"]["num_host_blocks"] == 128
+
+
+def test_estimate_rejects_non_positive_derived_kv_bytes_per_token(monkeypatch):
+    from aisim import capacity
+
+    class FakeRunner:
+        def __init__(self, **_kwargs):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("aisim.runner.EngineReplayRunner", FakeRunner)
+    monkeypatch.setattr(capacity, "estimate_kv_bytes_per_token", lambda *_args, **_kwargs: 0)
+    with pytest.raises(service.AICError, match="bytes per token must be a positive integer"):
+        service.estimate_sync(
+            estimate_request(
+                model_name="test/model",
+                scenario="inference_scheduling",
+                tp=2,
+                gpu_count=2,
+                offload_bytes=163840 * 16 * 512,
+                engine_settings={"block_size": 16},
+            )
+        )
+
+
 def test_recommend_uses_engine_sweeper_without_replica_scaling(monkeypatch):
-    from aisimulate.sweeper import Sweeper
+    from aisim.sweeper import Sweeper
 
     captured = []
 
@@ -111,7 +256,6 @@ def test_recommend_uses_engine_sweeper_without_replica_scaling(monkeypatch):
         )
 
     monkeypatch.setattr(Sweeper, "run", sweep)
-    monkeypatch.setattr(service, "_cli", lambda: pytest.fail("No analytical recommendation"))
     result = service.search_sync(
         service.AICRequest(
             model_name="Qwen/Qwen3-8B",
@@ -177,10 +321,59 @@ def test_search_without_load_target_uses_replay_throughput_objective(monkeypatch
     assert captured[0].workload.request_rate is None
 
 
+@pytest.mark.asyncio
+async def test_planning_policy_reaches_native_sweeper_only_for_planning(monkeypatch):
+    captured = sweep_stub(monkeypatch)
+    monkeypatch.setenv(
+        service.PLANNING_SEARCH_ENV,
+        '{"search_space":{"agg_block_size":[16,64],"database_mode":"HYBRID","estimation_mode":"op_level"},'
+        '"goal":{"target":"pareto","pareto_objectives":["throughput","ttft"]},'
+        '"sweep":{"algorithm":"bayesian","seed":99,"max_rounds":4}}',
+    )
+    request = service.AICRequest(model_name="model", aic_system_name="system", gpu_count=4, max_candidates=1)
+    default = await service.search(request)
+    configured = await service.search(request, for_planning=True)
+    monkeypatch.delenv(service.PLANNING_SEARCH_ENV)
+    unconfigured = await service.search(request, for_planning=True)
+
+    assert default == unconfigured
+    config = captured[1]
+    assert config.search_space.agg_block_size == [16, 64]
+    assert config.search_space.database_mode == "HYBRID"
+    assert config.search_space.estimation_mode == "op_level"
+    assert config.search_space.gpu_budget == 4
+    assert config.goal.target == "pareto"
+    assert config.goal.pareto_objectives == ["throughput", "ttft"]
+    assert config.sweep.algorithm == "bayesian"
+    assert config.sweep.seed == 99
+    assert config.sweep.max_rounds == 4
+    assert config.sweep.max_trials == request.max_evaluations
+    assert len(configured.configs) == 1
+    assert configured.model_dump()["planning_search_options"] == {
+        "search_space": {
+            "agg_block_size": [16, 64],
+            "database_mode": "HYBRID",
+            "estimation_mode": "op_level",
+        },
+        "goal": {"target": "pareto", "pareto_objectives": ["throughput", "ttft"]},
+        "sweep": {"algorithm": "bayesian", "seed": 99, "max_rounds": 4},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("options", ['{"search_space":{"gpu_budget":128}}', '{"sweep":{"algorithm":"unknown"}}'])
+async def test_planning_policy_rejects_invalid_options_without_searching(monkeypatch, options):
+    captured = sweep_stub(monkeypatch)
+    monkeypatch.setenv(service.PLANNING_SEARCH_ENV, options)
+    with pytest.raises(service.AICPlanningPolicyError, match=service.PLANNING_SEARCH_ENV):
+        await service.search(service.AICRequest(model_name="model", aic_system_name="system"), for_planning=True)
+    assert not captured
+
+
 @pytest.mark.parametrize("elapsed", [60.0, 61.0])
 @pytest.mark.parametrize("feasible", [True, False])
 def test_search_stops_at_wall_budget_and_keeps_completed_predictions(monkeypatch, elapsed, feasible):
-    from aisimulate.sweeper import Sweeper
+    from aisim.sweeper import Sweeper
 
     sweep_stub(monkeypatch)
     run = Sweeper.run
@@ -206,25 +399,6 @@ def test_search_stops_at_wall_budget_and_keeps_completed_predictions(monkeypatch
     assert result.configs[0]["num_total_gpus"] == 4
     assert not result.search_complete
     assert any("wall-clock budget" in warning for warning in result.warnings)
-
-
-def test_legacy_experiment_normalization_scales_both_pd_worker_pools():
-    result = service._candidate(
-        "disagg",
-        {
-            "(p)tp": 2,
-            "(p)workers": 1,
-            "(d)tp": 1,
-            "(d)workers": 2,
-            "num_total_gpus": 4,
-            "replicas_needed": 3,
-            "tokens/s": 100,
-        },
-    )
-    assert result["prefill_replicas"] == 3
-    assert result["decode_replicas"] == 6
-    assert result["num_total_gpus"] == 12
-    assert result["throughput_tokens_per_sec"] == 300
 
 
 def test_search_rejects_closest_recommendation_that_exceeds_slo(monkeypatch):
@@ -254,7 +428,7 @@ def test_search_rejects_recommendation_above_capacity(monkeypatch):
 
 
 def sweep_stub(monkeypatch, *, used_gpus=4, topology=None, status="feasible", **metrics):
-    from aisimulate.sweeper import Sweeper
+    from aisim.sweeper import Sweeper
 
     captured = []
 
@@ -282,7 +456,6 @@ def sweep_stub(monkeypatch, *, used_gpus=4, topology=None, status="feasible", **
         )
 
     monkeypatch.setattr(Sweeper, "run", sweep)
-    monkeypatch.setattr(service, "_cli", lambda: pytest.fail("No analytical fallback"))
     return captured
 
 
@@ -402,13 +575,12 @@ def test_recommend_rejects_fractional_concurrency(monkeypatch):
 
 
 def test_estimate_rejects_a_different_aggregated_topology(monkeypatch):
-    from aisimulate.runner import EngineReplayRunner
+    from aisim.runner import EngineReplayRunner
 
     def fail(*args, **kwargs):
         raise RuntimeError("replay unavailable")
 
     monkeypatch.setattr(EngineReplayRunner, "run", fail)
-    monkeypatch.setattr(service, "experiments_sync", lambda request: pytest.fail("No analytical fallback"))
     with pytest.raises(service.AICError, match="replay unavailable"):
         service.estimate_sync(
             estimate_request(
@@ -445,8 +617,6 @@ def test_estimate_passes_exact_aggregated_topology_and_workload(monkeypatch):
 
 
 def test_estimate_rejects_inconsistent_gpu_count(monkeypatch):
-    monkeypatch.setattr(service, "experiments_sync", lambda request: pytest.fail("SDK must not be called"))
-
     with pytest.raises(service.AICError, match="requires 4 GPUs"):
         service.estimate_sync(
             estimate_request(
@@ -598,7 +768,7 @@ def test_estimate_reports_measured_multi_replica_throughput(monkeypatch):
 
 
 def replay_stub(monkeypatch, **changes):
-    from aisimulate.runner import EngineReplayRunner
+    from aisim.runner import EngineReplayRunner
 
     captured = []
 
@@ -624,7 +794,7 @@ def replay_stub(monkeypatch, **changes):
 
 @pytest.mark.parametrize("load", [{"target_concurrency": 4}, {"target_request_rate": 2.0}])
 def test_replay_honors_explicit_load_and_request_count(monkeypatch, load):
-    from aisimulate.runner import _materialize_requests
+    from aisim.runner import _materialize_requests
 
     captured = replay_stub(monkeypatch, num_requests=8, completed_requests=8)
     service.estimate_sync(
@@ -669,52 +839,27 @@ def test_replay_rejects_invalid_report(monkeypatch, changes):
         )
 
 
-def test_native_nan_values_do_not_crash_candidate_serialization(monkeypatch):
-    import pandas as pd
+def test_check_support_uses_sdk_without_legacy_cli(monkeypatch):
+    captured = []
 
-    result = SimpleNamespace(
-        chosen_exp="agg",
-        best_configs={
-            "agg": pd.DataFrame(
-                [
-                    {"tp": 2, "num_total_gpus": 2, "replicas_needed": float("nan"), "ttft": float("nan"), "tpot": 10},
-                ]
-            )
-        },
+    def fake_check_support(model, system, backend, *, architecture=None):
+        captured.append((model, system, backend, architecture))
+        return SimpleNamespace(agg_supported=True, disagg_supported=False)
+
+    monkeypatch.setattr(
+        service,
+        "_support_sdk",
+        lambda: (fake_check_support, lambda _model: {"architecture": "Qwen3ForCausalLM"}),
     )
-    monkeypatch.setattr(service, "_cli", lambda: (None, lambda **_: result, None))
-    response = service.experiments_sync(service.AICExperimentRequest(yaml_text="agg: {}"))
-    assert response.experiments[0]["replicas"] == 1
-    assert response.experiments[0]["ttft_ms"] is None
-
-
-def test_invalid_native_experiment_result_becomes_aic_error(monkeypatch):
-    result = SimpleNamespace(chosen_exp="agg", best_configs={"agg": None})
-    monkeypatch.setattr(service, "_cli", lambda: (None, lambda **_: result, None))
-    with pytest.raises(service.AICError):
-        service.experiments_sync(service.AICExperimentRequest(yaml_text="agg: {}"))
-
-
-@pytest.mark.parametrize("value", [float("nan"), float("inf"), 0, -1, 1.5])
-def test_native_invalid_topology_is_not_replaced_with_a_fabricated_count(value):
-    with pytest.raises(service.AICError, match="invalid topology"):
-        service._candidate("agg", {"tp": value, "num_total_gpus": 2})
-
-
-@pytest.mark.parametrize(
-    "name,row,mode",
-    [
-        ("manual", {"tp": 2, "num_total_gpus": 4}, "agg"),
-        ("agg_vllm", {"tp": 2, "num_total_gpus": 4}, "agg"),
-        ("my_pd_experiment", {"(p)tp": 1, "(d)tp": 2, "(p)workers": 2, "(d)workers": 1, "num_total_gpus": 4}, "disagg"),
-    ],
-)
-def test_experiment_names_do_not_determine_serving_mode(monkeypatch, name, row, mode):
-    import pandas as pd
-
-    result = SimpleNamespace(chosen_exp=name, best_configs={name: pd.DataFrame([row])})
-    monkeypatch.setattr(service, "_cli", lambda: (None, lambda **_: result, None))
-    response = service.experiments_sync(service.AICExperimentRequest(yaml_text="manual: {}"))
-    assert response.experiments[0]["mode"] == mode
-    assert response.experiments[0]["num_total_gpus"] == 4
-    assert response.experiments[0]["is_chosen"]
+    response = service.check_support_sync(
+        service.AICRequest(
+            model_name="Qwen/Qwen3-32B",
+            aic_system_name="h200_sxm",
+            aic_backend_name="vLLM",
+            gpu_count=8,
+        )
+    )
+    assert captured == [("Qwen/Qwen3-32B", "h200_sxm", "vllm", "Qwen3ForCausalLM")]
+    assert response.supported is True
+    assert response.agg_supported is True
+    assert response.disagg_supported is False

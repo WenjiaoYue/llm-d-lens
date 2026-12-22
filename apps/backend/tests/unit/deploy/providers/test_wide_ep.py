@@ -10,6 +10,12 @@ import yaml
 from llm_d_lens.deploy.providers.guide_adapter import GuideDefinition, GuideDeploymentArtifact
 from llm_d_lens.deploy.providers.wide_ep import WideEpAdapter
 
+_MODEL_MOUNT = {
+    "storageVolumeId": "cache-volume",
+    "volumeSource": {"nfs": {"server": "nfs.example.com", "path": "/exports"}},
+    "readOnly": False,
+}
+
 
 def _adapter(tmp_path: Path, *, accelerator: str = "gpu", sources: dict | None = None) -> WideEpAdapter:
     adapter = WideEpAdapter.__new__(WideEpAdapter)
@@ -271,7 +277,7 @@ def test_wide_ep_planning_and_manifest_facts_support_nvidia_disaggregated_set_an
             "runtimeImage": "ghcr.io/llm-d/vllm:v1",
             "runtimeImageOverride": True,
             "modelSource": "auto-cache",
-            "modelPvcClaimName": "cache-pvc",
+            "_modelMount": _MODEL_MOUNT,
         },
     )
     assert planned_gpu["validation"]["errors"] == []
@@ -302,7 +308,7 @@ def test_wide_ep_planning_and_manifest_facts_support_nvidia_disaggregated_set_an
                 "image": "ghcr.io/llm-d/vllm:v1",
                 "modelServer": "vllm",
                 "modelSource": "auto-cache",
-                "modelPvcClaimName": "cache-pvc",
+                "storageVolumeId": _MODEL_MOUNT["storageVolumeId"],
             },
             "officialGuide": {"source": {"guide": "wide-ep", "commit": "a" * 40}},
         },
@@ -372,7 +378,7 @@ def test_wide_ep_planning_and_manifest_facts_support_nvidia_disaggregated_set_an
             "runtimeImage": "ghcr.io/llm-d/xpu-vllm:v1",
             "runtimeImageOverride": True,
             "modelSource": "auto-cache",
-            "modelPvcClaimName": "cache-pvc",
+            "_modelMount": _MODEL_MOUNT,
         },
     )
     assert planned_xpu["validation"]["errors"] == []
@@ -388,7 +394,7 @@ def test_wide_ep_planning_and_manifest_facts_support_nvidia_disaggregated_set_an
                 "image": "ghcr.io/llm-d/xpu-vllm:v1",
                 "modelServer": "vllm",
                 "modelSource": "auto-cache",
-                "modelPvcClaimName": "cache-pvc",
+                "storageVolumeId": _MODEL_MOUNT["storageVolumeId"],
             },
             "officialGuide": {"source": {"guide": "wide-ep", "commit": "a" * 40}},
         },
@@ -507,7 +513,7 @@ def _plan_upstream(model, facts, *, gpu_model, gpu_memory, gpus, gpus_per_node, 
         "runtimeImage": image,
         "runtimeImageOverride": True,
         "modelSource": "auto-cache",
-        "modelPvcClaimName": "cache-pvc",
+        "_modelMount": _MODEL_MOUNT,
         **requested,
     }
     return documents, plan_documents(documents, model, machine, cluster, body, model_facts=facts)
@@ -805,7 +811,7 @@ def _plan_xpu_base(
         "runtimeImage": "ghcr.io/llm-d/llm-d-xpu:v1.1.0",
         "runtimeImageOverride": True,
         "modelSource": "auto-cache",
-        "modelPvcClaimName": "cache-pvc",
+        "_modelMount": _MODEL_MOUNT,
         **requested,
     }
     planned = plan_documents(documents, model, machine, cluster, body, model_facts=facts)
@@ -910,10 +916,16 @@ def test_wide_ep_places_xpu_pods_on_fragmented_free_accelerators():
     assert any("ranks per pod must be at most 1" in error for error in _wide_ep_errors(planned))
 
 
-def test_wide_ep_picks_the_guide_image_unless_the_user_chose_one():
+def test_wide_ep_picks_the_guide_image_unless_the_user_chose_one(monkeypatch):
+    from dataclasses import replace
+
     from llm_d_lens.configuration.service import _pin_runtime_image
+    from llm_d_lens.deploy.providers import hardware_profile
 
     old = "ghcr.io/llm-d/llm-d-xpu:v1.0.0"
+    profile = hardware_profile.active_profile("xpu")
+    older_profile = replace(profile, deployment=replace(profile.deployment, runtime_image=old))
+    monkeypatch.setattr(hardware_profile, "active_profile", lambda _accelerator: older_profile)
     planned, _ = _plan_xpu_base(
         "Qwen/Qwen3-30B-A3B", _QWEN_MOE_FACTS, xpus=8, runtimeImage=old, runtimeImageOverride=False
     )
@@ -933,6 +945,7 @@ def test_wide_ep_picks_the_guide_image_unless_the_user_chose_one():
     assert content["runtime"] == {"image": "ghcr.io/llm-d/llm-d-xpu:v1.1.0", "guideImageAdopted": True}
 
     planned, _ = _plan_xpu_base("Qwen/Qwen3-30B-A3B", _QWEN_MOE_FACTS, xpus=8, runtimeImage=old)
+    assert planned["summary"]["runtimeImage"] == old
     assert not any("Using the Guide's runtime image" in w for w in planned["validation"]["warnings"])
 
 

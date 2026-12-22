@@ -44,10 +44,12 @@ After preparing an existing deployment request, retain it unchanged and add:
 
 Each review case includes `manifest`, `namespaceManifest`, `manifestChecksum`, `namespace`,
 `routerManifest`, `routerValues`, `chartChecksum`, auxiliary `resources` and `sourceCommit`.
-`storageResources` contains reviewed satellite PV/PVC manifests; changed storage definitions
-or existing PV name collisions are rejected. `secretReference` identifies the configured
-credential source without its bytes; this does not freeze credential rotation. Unsupported
-dynamic-PVC mirroring into a new deployment namespace is rejected during preparation.
+`storageResources` stays empty because Model Cache volumes mount inline in serving Pods;
+no satellite PV/PVC manifests are generated. Legacy prepared plans that still carry
+namespace-local storage manifests or lack the inline-mount contract require re-preparation.
+`secretReference` identifies the configured credential source without its bytes; this does
+not freeze credential rotation. `dynamic-pvc` Model Cache volumes and sources that cannot be
+mounted inline are rejected during preparation.
 `preflight.status` is `pass`, `fail` or `unknown`. A modeled
 placement witness is not a reservation: admission, quota, concurrent scheduling,
 rollout surge and unsupported constraints remain unknown. Unknown acknowledgment
@@ -129,8 +131,9 @@ incomplete capture remain unknown. This certifies only the bounded probe request
 Frozen execution skips Helm CRD installation and hooks. Install compatible controllers
 and CRDs separately. Review accepts only classified namespaced resource kinds, rejects
 embedded Secret objects (including nested Lists), and rejects other namespaces.
-The only separately generated cluster-scoped resources in this plan are the reviewed
-storage satellite PVs; arbitrary cluster-scoped YAML is not accepted.
+Model Cache storage is mounted inline in the reviewed workload manifests; the plan
+generates no separate cluster-scoped resources, and arbitrary cluster-scoped YAML is not
+accepted.
 Namespace ownership markers guard cleanup against deleting a
 pre-existing or replaced namespace.
 
@@ -235,6 +238,11 @@ In addition to the Standard serving and active-session fields:
 - `planning_facts.max_candidates`: Agentic retained-candidate limit, 1–10.
   Manual preserves each distinct supported capability family even for a smaller limit.
   Live free resources override client-supplied hardware facts.
+- `planning_facts.streaming_admission`: optional `{ttft_ms, tpot_ms}` positive integers. It is the
+  operator's explicit permission for SLO-aware predicted latency routing to reject sheddable
+  requests; it is never inferred from `ttft_slo_ms`/`tpot_slo_ms` and cannot be combined with
+  `autoscaling` in `requirements.required_features`. Without it, a composition that
+  selects `predicted-latency-slo.values.yaml` returns `409`.
 - `execution_policy.max_total_duration_minutes`: planning deadline, 1–180.
 - `execution_policy.allow_trials`: defaults to false. Enabling it permits a later,
   separately approved `/optimize` request; it never starts testing during planning.
@@ -280,9 +288,9 @@ the exact deployable `configuration`, and separate completed/pending checks.
 
 `configuration_plan.optimization_choices` lists the five user-selectable optimizations
 (`prefix_routing`, `prefix_cache`, `chunked_prefill`, `external_kv_cache`,
-`pd_disaggregation`) with `checked` (false when listed in `forbidden_features`), `auto`,
-`intended` and `reason`. A checked optimization whose final decision is not enabled was
-degraded. P/D is on by default with at least two usable accelerators. When Manual
+`pd_disaggregation`) with `checked` (true only when the current decision enables it),
+`auto`, `intended` and `reason`. A feature can be intended but not applied. P/D is on by
+default with at least two usable accelerators. When Manual
 receives mean `inputTokens` and `outputTokens`, it compares AIC's best P/D and combined
 predictions (meeting `ttftMs`/`tpotMs` first, then throughput) and records the result in
 `requirements.workload.aicPrefillDecode` and `aicPrefillDecodeReason`; without an AIC
@@ -293,17 +301,20 @@ checked optimizations, keeps SLA misses (ranked last) instead of failing, and co
 rather than retaining a standalone precise seed. With a load target, both modes size topologies from AIC
 when it supports the model and hardware.
 
-**`POST /api/agentic-deployments/optimizations/preview`** returns the same
-`optimization_choices` for a `requirements` body and an optional caller-reported
+**`POST /api/agentic-deployments/optimizations/preview`** returns choices for a
+`requirements` body (`checked` means not forbidden) and an optional caller-reported
 `available_accelerators`. It is pure computation with no cluster access and requires
 `deployment:agentic:read`.
 
-For both modes with structured requirements, planning also expands native CPU
-KV-cache adapters for aggregated baseline and precise routing. P/D automatically
-disables CPU offload: no P/D cache variants are generated, and the plan's cache
-controls are locked off. Explicitly requiring both capabilities is rejected.
-Standalone tiered cache
-is sized through `guideSettings.cacheCpuGiB`; compositions use
+For both modes with structured requirements, planning can expand native CPU
+KV-cache variants for aggregated and P/D candidates when the host-memory budget
+allows. P/D cache variants remain pending until source-bound rendering validates
+the pinned transport and cache adapter. The P/D adapter accepts the built-in
+`NixlConnector` with `kv_both`, or role-matched `kv_producer` on Prefill and
+`kv_consumer` on Decode; other connectors and custom connector modules are
+rejected with the source compatibility reason. Explicitly requiring both
+capabilities is not rejected solely because the topology is P/D.
+Standalone tiered cache is sized through `guideSettings.cacheCpuGiB`; compositions use
 `guideComposition.nativeCpuCacheGiB`. Each serving replica receives at most
 8 GiB; total cache allocation is at most 25% of observed free host memory.
 Unknown memory does not authorize an automatic cache allocation.
@@ -320,15 +331,42 @@ and `null` preserves legacy provider routing. Generated configuration carries
 The saved bundle retains `router-prefix-source.yaml` and validates effective
 values against that source, preserving P/D handlers and decode profiles.
 
-Manual always enumerates every registered provider topology, even with a concurrency
-target; AIC load-target recommendations are Agentic only. Manual excludes known SLO
-misses, then ranks mechanism coverage first, then whether replicas admit the concurrency
-target, then the objective:
+Regular Manual candidate planning enumerates every registered provider topology, even
+with a concurrency target; AIC load-target recommendations are Agentic-only there.
+Manual's separate joint Dynamo path uses AISimulate as described below. Manual excludes
+known SLO misses, then ranks mechanism coverage first, then whether replicas admit the
+concurrency target, then the objective:
 throughput prefers P/D then prefix routing; latency prefers prefix routing;
 cost prefers fewer accelerators; reliability prefers multiple serving replicas.
 The default `balanced` objective and remaining ties prefer fewer accelerators. Retained alternatives favor recipe/cache
 diversity, including independent routing choices. Rationale exposes this policy, not a measured optimum. Cache and routing compositions
 do not inherit performance evidence from their uncomposed topology.
+
+In Manual, joint Dynamo search runs by default when `prefix_cache` is allowed
+and at least one of `external_kv_cache` and `prefix_routing` is allowed. The search
+evaluates available on/off combinations of CPU KV offload and prefix routing;
+forbidding one feature leaves the other dimension active. Forbidding both (or
+the prerequisite `prefix_cache`) uses regular Manual candidate planning.
+`requirements.workload.sharedPrefixPercent` is an optional integer from 1–99 that sets the workload's shared-prefix ratio.
+Token counts and load are optional; the search uses synthetic defaults when
+omitted. Set at most one of `concurrency` and `requestRate`. `requirements.objective`
+maps `balanced` to `throughput_per_gpu`, `latency` to `e2e_latency`, and
+`throughput` to `throughput`. For these goals, latency targets are optional;
+if provided, they constrain candidate selection. The legacy `cost` and
+`reliability` goals retain `min_gpus` and require at least one latency target.
+`aic:dynamo-joint-search` records the optimization target, synthetic workload,
+enabled search dimensions, and feasible candidates. The `joint_ranking` trace
+lists validated candidates in AISimulate order, before applying the candidate limit.
+The same order determines the initial recommendation and its alternatives.
+After source comparison, the recommendation and alternatives rank by simulation score,
+then fewer GPUs, then more capabilities verified in the final manifests. If all three
+are equal, the simulator order is preserved.
+The QPS search offers 5% extra
+load and requires at least the requested rate in simulated completed requests
+(or simulated goodput when latency targets are provided).
+No joint result does not trigger a plain-topology fallback. Source validation
+requires the planned topology and only the candidate's selected offload/routing features, and
+does not reuse simulated metrics as deployment SLA evidence.
 
 #### Full Guide source composition
 
@@ -366,9 +404,10 @@ five hardcoded optimization controls:
   into an idle deployment plan. Submit the current `revision`, `compare`, and
   `candidates`, each containing `candidate_id`, restorable `draft` and composer
   inputs in `composition`. A proposal may instead carry an explicit `error`.
-  `compare=true` must account for every retained candidate. Manual selects maximum
-  final-manifest coverage among passing proposals; Agentic retains its selected
-  recommendation when valid, or explicitly reports a validated fallback.
+  `compare=true` must account for every retained candidate. Regular Manual selects maximum
+  final-manifest coverage among passing proposals, whereas Manual joint search ranks passing
+  proposals by simulation score, then fewer GPUs, then verified capability coverage; Agentic
+  retains its selected recommendation when valid, or explicitly reports a validated fallback.
 
 Successful plan composition increments `revision`, invalidates old approval and
 performance evidence, and stores `source_bundle`, `source_draft`, `source_request`,
@@ -404,6 +443,19 @@ ServiceAccount. Runtime names are deployment-specific; creation binds ownership 
 the namespace UID and never overwrites foreign or changed objects. Namespace cleanup
 garbage-collects these exact resources and waits for their removal; incomplete
 collection is reported as cleanup failure. Other cluster-wide grants remain blocked.
+Automatic scaling support is always arranged for a cluster: Add Cluster reuses a
+healthy existing KEDA installation or installs one, with no separate opt-in. For
+an existing cluster, use **KEDA setup script** in its actions menu and run the
+downloaded script with the target cluster's administrator context. KEDA does not
+install Prometheus: the deployment's in-flight request metric must be available
+separately. Enable automatic scaling for a deployment from **Edit plan** in the
+deployment plan review. Planning checks the KEDA and external metrics APIs only
+when automatic scaling is requested; rollout checks the scaler and its HPA.
+The generated scaler targets the rendered model-server workload for the selected
+accelerator and queries the cluster's registered Prometheus when one exists. Its
+maximum replicas are lowered, with a warning, until peak demand fits the currently
+free devices and the deployment's device budget.
+
 Stopping a source deployment removes its HPA/KEDA autoscalers before scaling model
 controllers to zero; deploying the reviewed snapshot again recreates those autoscalers.
 Source-backed `/optimize` requests also supply `endpoints` keyed by candidate ID;
@@ -1025,7 +1077,7 @@ Planning-fact collection matches discovered accelerator models against registere
 to select one AIC system. Unknown, ambiguous, or mixed systems leave AIC evidence unavailable.
 
 AISimulate support checks and estimates use the release pinned in
-`pyproject.toml` (currently 0.13.0), including its bundled support matrix and
+`pyproject.toml` (currently `aisim==0.14.0`), including its bundled support matrix and
 performance data. The existing `/api/v1/aic` routes and request fields remain
 for compatibility. An unsupported P/D result describes the installed matrix,
 not a hardware-level prohibition; candidate availability also depends on the
@@ -1122,7 +1174,7 @@ For P/D, put common settings at the top level of `engine_settings` and use
 flag to select pure EP. `cp_size` (prefill context parallelism) and `dcp_size`
 (decode context parallelism) are available for vLLM and SGLang where the native
 model and layout support them. DCP divides TP and does not add GPUs. For vLLM
-native G2 offload, set `host_offload: {"num_host_blocks": 1024}` and the matching
+native G2 host-memory (CPU) offload, set `host_offload: {"num_host_blocks": 1024}` and the matching
 `kv_cache_bytes_per_token` in the same effective role settings. The generic
 byte-based `configuration.offload` is not converted to a native block count.
 
@@ -1210,7 +1262,6 @@ is retained only in backend logs, not exposed in API results.
     | `GET /api/v1/estimate-tools` | Discover managed runtime availability and execution capabilities. |
     | `POST /api/v1/estimate-tools/support` | Check each selected tool against explicit inputs. |
     | `POST /api/v1/estimate-tools/estimate` | Run an `EstimateRequest`, returning independent `evaluations`. |
-    | `POST /api/v1/estimate-tools/recommend` | Run both tools concurrently and return their attributed candidate union. |
     | `POST /api/v1/estimate-tools/configurations/{artifact_id}/estimate` | Evaluate a readable saved configuration, enforcing saved tool choice and manifest identity. |
     | `POST /api/agentic-deployments/estimate` | Wrap a saved exact evaluation as Agentic evidence; no candidate generation or deployment. |
 
@@ -1222,48 +1273,6 @@ is retained only in backend logs, not exposed in API results.
     default to AISimulate. `estimateConfiguration`, when saved, must agree with
     manifest model, topology and runtime arguments; declared hardware and version
     remain assumptions, not cluster measurements.
-
-    `RecommendationRequest` uses both tools and constant token lengths.
-    Supply an `objective` for BLIS and a `budget` with at least two
-    `max_evaluations`, two `parallelism` slots and `wall_duration_s`. The service
-    caps attempts at 256 and splits them between the tools, giving BLIS any odd
-    attempt. AISimulate uses one slot; BLIS uses up to four of the remaining slots.
-    AISimulate supports two search modes:
-
-    - `find_configuration`: set one workload QPS or concurrency target. Use
-      `tensor_parallel` and `replicas` for a shared grid, or `space.role_grids`
-      for role-specific axes: `tp`, `pp`, `dp`, `replicas`, and `expert_parallel`.
-      Use `colocated` for aggregated serving or `prefill` and `decode` for P/D.
-      Role axes override the shared grid; unspecified axes keep the role's
-      configured values. The native runtime decides which shapes are feasible.
-      The pinned AISimulate real-silicon search limits PP to 1; a PP value above
-      1 is expressible in the request but does not produce a candidate there.
-    - `find_capacity`: fix `configuration.roles` and supply exactly one grid,
-      `space.request_rates` or `space.concurrencies`. No separate workload load
-      is needed. The result reports the highest feasible load actually tested,
-      as `tested_request_rate` or `tested_concurrency`, not a capacity guarantee.
-
-    AISimulate uses `aisimulate_ttft_target_ms` and `aisimulate_tpot_target_ms`
-    (default means: 2000 and 30 ms) during the native search. Alternatively,
-    set `aisimulate_e2e_target_ms` for a mean end-to-end latency limit, without
-    specifying either of those two fields. Coverage is bounded, not exhaustive.
-
-    `configuration.engine_version`, vLLM `model.precision` or
-    `model.quantization`, and component settings such as `gemm_dtype` and
-    `kv_cache_dtype` are fixed inputs, not search axes. Scheduler settings such
-    as `max_num_seqs`, `max_num_batched_tokens`, and `gpu_memory_utilization`
-    can be set globally and overridden under `engine_settings.prefill` or
-    `engine_settings.decode`. BLIS recommendation still requires the original
-    aggregated TP/replica grid without PP, DP, or EP; other searches return a
-    separate BLIS `unsupported` result. Generic metric constraints and replay
-    run controls, apart from the overall wall timeout, remain BLIS-specific.
-
-    Each candidate lists `generated_by` and separate tool `evaluations`. Only
-    matching effective configurations merge; the same TP and replicas with a
-    different engine version or settings are separate candidates. Check `searches`
-    for each tool's status and completion. A failed search does not discard the
-    other tool's candidates. Empty results do not prove infeasibility. There is
-    no global ranking, metric averaging or automatic cross-evaluation.
 
     Explicit batch sizes in `configuration.engine_settings` return
     `batch_size_not_supported` for AISimulate. Unknown engine settings also
@@ -1289,13 +1298,81 @@ is retained only in backend logs, not exposed in API results.
     explicit server-owned `blis_profiles` for isolated integrations. Never accept
     executable paths or runtime installation directives from a request.
 
-    Call `await recommend(request)` with `RecommendationRequest` to get the
-    same `RecommendationResult` as the dual-tool REST endpoint.
-
     Pass batch inputs through `EstimateRequest.configuration.engine_settings`;
     omitted keys remain omitted from the native call. Direct
     `AICEstimateRequest` uses optional `batch_size`, `prefill_batch_size` and
     `decode_batch_size` fields with the same mode restrictions.
+
+    Call `await recommend(request)` with `RecommendationRequest` to get a
+    `RecommendationResult`. This method is not exposed through REST or MCP.
+
+    `RecommendationRequest` uses both tools. AISimulate accepts `constant` or
+    `native_random` token lengths; BLIS returns `unsupported` for `native_random`.
+    Supply an `objective` for BLIS and a `budget` with at least two
+    `max_evaluations`, two `parallelism` slots and `wall_duration_s`. The service
+    caps attempts at 256 and splits them between the tools, giving BLIS any odd
+    attempt. AISimulate uses one slot; BLIS uses up to four of the remaining slots.
+    AISimulate supports two search modes:
+
+    - `find_configuration`: set one workload QPS or concurrency target. Use
+      `tensor_parallel` and `replicas` for a shared grid, or `space.role_grids`
+      for role-specific axes: `tp`, `pp`, `dp`, `replicas`, and `expert_parallel`.
+      Use `colocated` for aggregated serving or `prefill` and `decode` for P/D.
+      Role axes override the shared grid; unspecified axes keep the role's
+      configured values. The native runtime decides which shapes are feasible.
+      The pinned AISimulate real-silicon search limits PP to 1; a PP value above
+      1 is expressible in the request but does not produce a candidate there.
+    - `find_capacity`: fix `configuration.roles` and supply exactly one grid,
+      `space.request_rates` or `space.concurrencies`. No separate workload load
+      is needed. The result reports the highest feasible load actually tested,
+      as `tested_request_rate` or `tested_concurrency`, not a capacity guarantee.
+
+    AISimulate uses `aisimulate_ttft_target_ms` and `aisimulate_tpot_target_ms`
+    (default means: 2000 and 30 ms) during the native search. Alternatively,
+    set `aisimulate_e2e_target_ms` for a mean end-to-end latency limit, without
+    specifying either of those two fields. You can also tune AISimulate's goal
+    and sweeper via `aisimulate_target` (including `pareto` with
+    `aisimulate_pareto_objectives`), `aisimulate_strict_sla`,
+    `aisimulate_min_goodput_rps`, `aisimulate_sweep_algorithm` (`random` or
+    `bayesian`), `aisimulate_candidates_per_round`, `aisimulate_max_rounds`,
+    and `aisimulate_sweep_seed`. Coverage is bounded, not exhaustive.
+    Pareto requires at least two distinct objectives; `min_gpus` is not a
+    Pareto objective. `min_gpus` and `aisimulate_min_goodput_rps` require a
+    fixed load and cannot be used with `find_capacity`.
+
+    `configuration.engine_version`, vLLM `model.precision` or
+    `model.quantization`, and component settings such as `gemm_dtype` and
+    `kv_cache_dtype` are fixed inputs, not search axes. Scheduler settings such
+    as `max_num_seqs`, `max_num_batched_tokens`, `block_size`, and
+    `gpu_memory_utilization` can be set globally, overridden under
+    `engine_settings.prefill` or `engine_settings.decode`, or searched as
+    discrete axes via `space.engine_settings` and
+    `space.role_grids.<role>.engine_settings`. AISimulate also accepts fixed
+    backend/P-D settings (`moe_backend`, `attention_backend`, `moe_kernel_source`,
+    `enable_eplb`, `wideep_num_slots`, `speculation`, `kv_transfer_*`),
+    `aisimulate_database_mode`, `aisimulate_estimation_mode`, and heterogeneous
+    P/D hardware via `aisimulate_prefill_hardware_profile_id` /
+    `aisimulate_decode_hardware_profile_id`. vLLM `host_offload` is a fixed setting and requires
+    `kv_cache_bytes_per_token` for the same role. `cp_size` and `dcp_size` remain
+    fixed-estimate-only. BLIS recommendation still requires the original
+    aggregated TP/replica grid without PP, DP, or EP; other searches return a
+    separate BLIS `unsupported` result. `speculation` requires vLLM.
+
+    AISimulate honors shared `prefix_tokens` and `input_includes_prefix`,
+    `random_range_ratio` for `native_random`, and explicit `run.num_requests`,
+    `run.seed` and `run.horizon_s`. Concurrency replay uses at least twice the
+    highest requested concurrency as its request count, even when
+    `run.num_requests` is lower. The seed sets both token and arrival randomness.
+    The horizon limits simulated time, not the wall-clock search budget. A replay
+    that does not complete all requested work cannot establish SLA feasibility.
+    Generic metric constraints and `run.request_deadline_s` remain BLIS-specific.
+
+    Each candidate lists `generated_by` and separate tool `evaluations`. Only
+    matching effective configurations merge; the same TP and replicas with a
+    different engine version or settings are separate candidates. Check `searches`
+    for each tool's status and completion. A failed search does not discard the
+    other tool's candidates. Empty results do not prove infeasibility. There is
+    no global ranking, metric averaging or automatic cross-evaluation.
 
   </TabItem>
 </Tabs>
@@ -1383,8 +1460,7 @@ AISimulate recommendations, including replica counts outside the ordinary candid
     `search_complete: false`. Each candidate carries its native `replay_metrics`
     and `engine_configuration`; reproduce those engine settings with the topology.
     Percentile SLOs, global optimality and real-world accuracy are not established.
-    The separately named legacy `/experiments` YAML API is unchanged and is not
-    used by estimate or recommendation.
+    The legacy `/api/v1/aic/experiments` YAML API has been retired.
     Agentic forwards that reason to the frontend error alert for request-rate targets.
     When AIC cannot predict a concurrency target, Agentic and Manual planning continue
     with deterministic candidates whose serving replicas are sized from per-replica
@@ -3874,7 +3950,7 @@ payload = request.model_dump(mode="json")
 
 For interrupted cleanup, the cancel endpoint accepts the optional `cluster_session_id` query parameter. It must resolve to the original test cluster; a different cluster is rejected with HTTP 409.
 
-`guideComposition.nativeCpuCacheGiB` also supports `pd-disaggregation` with built-in NixlConnector/kv_both on both roles. The adapter emits ordered MultiConnector children and an image-matched capability init container; saved manifests must retain both. `native_cpu_cache_gib` in measured optimization adds P/D variants as well. Missing adapters, mismatched images, missing roles, and modified cache budgets fail validation. Capability checks do not replace workload correctness tests or benchmarks.
+`guideComposition.nativeCpuCacheGiB` also supports `pd-disaggregation` with built-in NixlConnector/`kv_both` on both roles or role-matched `kv_producer` (Prefill) / `kv_consumer` (Decode). The adapter emits ordered MultiConnector children and an image-matched capability init container; saved manifests must retain both. `native_cpu_cache_gib` in measured optimization adds P/D variants as well. Missing adapters, mismatched images, missing roles, and modified cache budgets fail validation. Capability checks do not replace workload correctness tests or benchmarks.
 
 `GET /api/guide-planning/catalog?clusterId=...` also returns `rdmaAccelerators`,
 the hardware-profile variant IDs whose RDMA DeviceClass is advertised by that
@@ -3905,8 +3981,8 @@ Non-Admin (`edit`) cluster kubeconfigs use per-namespace SSAR preflight, idempot
 | `POST /api/v1/deployments/namespace-claims` | Body: `cluster_id`. Locks the first free pool namespace for a deployment draft and returns `claimId`, `namespace`, `state`, `leaseDurationSeconds`, `expiresAt`, `warnings`, and `available`. A pool-exhausted error carries `adminScript`. |
 | `POST /api/v1/deployments/namespace-claims/{claim_id}/renew` | Heartbeat for the claim. Extends the Lease, relocks it when it expired, or reallocates another namespace with `reallocated: true`, `previousNamespace`, and `message`. |
 | `POST /api/v1/deployments/namespace-claims/{claim_id}/release` | Releases a configuration claim immediately and returns whether the namespace went back to the pool. An occupied claim must be deleted through its deployment instead. |
-| `POST /api/v1/deployments/permission-check` | Accepts `cluster_id` (`clusterId`), `namespace`, optional `namespace_claim_id` (`namespaceClaimId`), `deployment_name`, `provider_ref`, `storage_volume_id`, `uses_storage`, and optional `manifest`, `namespace_labels` (`namespaceLabels`), `agentic_deployment_run_id` (`agenticDeploymentRunId`), `prepared_plan_id` (`preparedPlanId`), `uses_lws`, `uses_router`, `epp_service_accounts`, and `subject_override` (`subjectOverride`). Runs per-namespace SSAR checks, including the Lease verbs and the pool emptiness inventory, and returns `sufficient`, `status` (`sufficient` or `admin_required`), `identity` (`overrideRequired`), `missing`, `adminOperations`, `userOperations`, and `warnings`. When a storage volume is mounted, the check waits briefly for a just-created satellite PVC to bind; once it is Bound, an unreadable cluster-scoped PV no longer produces a readiness warning. Real `401` kubeconfig failures return `401 kubeconfig_unauthorized`. |
-| `POST /api/v1/deployments/permission-remediation` | Accepts the same target fields plus optional `subject_override` (`subjectOverride`, with `kind`, `name`, `namespace`) when `identity.overrideRequired` is `true`. Returns a self-contained, idempotent bash script (`set -euo pipefail`, `umask 077`, zero plaintext secrets) that authorizes the claimed pool namespace with a namespace-scoped `Role`/`RoleBinding`, EPP `system:auth-delegator` `ClusterRoleBinding`, optional static `PersistentVolume` and bound `PersistentVolumeClaim`, and `lens-deployment-bootstrap` marker `ConfigMap`. It never creates the pool namespace itself. |
+| `POST /api/v1/deployments/permission-check` | Accepts `cluster_id` (`clusterId`), `namespace`, optional `namespace_claim_id` (`namespaceClaimId`), `deployment_name`, `provider_ref`, `storage_volume_id`, `uses_storage`, `uses_pvc_resources` (`usesPvcResources`), and optional `manifest`, `namespace_labels` (`namespaceLabels`), `agentic_deployment_run_id` (`agenticDeploymentRunId`), `prepared_plan_id` (`preparedPlanId`), `uses_lws`, `uses_router`, `epp_service_accounts`, and `subject_override` (`subjectOverride`). Runs per-namespace SSAR checks, including the Lease verbs and the pool emptiness inventory, and returns `sufficient`, `status` (`sufficient` or `admin_required`), `identity` (`overrideRequired`), `storageVolumeId`, `usesStorage`, `usesPvcResources`, `missing`, `adminOperations`, `userOperations`, and `warnings`. `uses_pvc_resources` is derived from actual PersistentVolumeClaim documents or PVC-backed volumes in the manifest or deployment bundle, so inline Model Cache mounts need no PVC permission or binding wait. Real `401` kubeconfig failures return `401 kubeconfig_unauthorized`. |
+| `POST /api/v1/deployments/permission-remediation` | Accepts the same target fields plus optional `subject_override` (`subjectOverride`, with `kind`, `name`, `namespace`) when `identity.overrideRequired` is `true`. Returns a self-contained, idempotent bash script (`set -euo pipefail`, `umask 077`, zero plaintext secrets) that authorizes the claimed pool namespace with a namespace-scoped `Role`/`RoleBinding`, EPP `system:auth-delegator` `ClusterRoleBinding`, and `lens-deployment-bootstrap` marker `ConfigMap`. It never creates the pool namespace itself and omits storage PV/PVC resources for inline Model Cache mounts. |
 | `POST /api/v1/deployments/admin-handoff/verify` | Accepts the target fields plus optional `expected_digest` (`expectedDigest`). Verifies the `lens-deployment-bootstrap` marker `ConfigMap` and required namespace-scoped SSAR permissions in the claimed namespace, returning `verified`, `sufficient`, `status` (`verified`, `pending`, or `stale`), `remainingOperations`, `missing`, `marker`, `warnings`, and `message`. |
 | `POST /api/v1/deployments/executions/{execution_id}/cleanup-verify` | Accepts `cleanupDigest` (`cleanup_digest`), `deleteRecordOnVerify` (`delete_record_on_verify`), and `forceDeleteRecord` (`force_delete_record`). Verifies that the deployment's resources were removed after running the cleanup script (or deletes the record when `forceDeleteRecord` is `true` and `canVerifyMarker` is `false`), returning `verified`, `deleted`, `status` (`deleted`, `verified`, or `pending_admin_cleanup`), `remainingOperations`, `marker`, `canVerifyMarker`, `warnings`, and `message`. The pool namespace, its RBAC, and its marker are kept. |
 

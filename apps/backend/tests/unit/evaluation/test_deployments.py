@@ -450,10 +450,16 @@ async def test_benchmark_runtime_requires_cluster_source(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_benchmark_runtime_uses_cluster_checkout(tmp_path):
+async def test_benchmark_runtime_uses_cluster_checkout(tmp_path, monkeypatch):
+    import sys
+
     executable = tmp_path / ".venv" / "bin" / "llmdbenchmark"
     executable.parent.mkdir(parents=True)
-    executable.write_text("#!/bin/sh\n")
+    interpreter = executable.with_name("python")
+    interpreter.symlink_to(sys.executable)
+    executable.write_text(f"#!{interpreter}\n", encoding="utf-8")
+    executable.chmod(0o755)
+    monkeypatch.setattr(router, "_install_benchmark_checkout", lambda *_: pytest.fail("unexpected benchmark reinstall"))
     template = tmp_path / "config/templates/jinja/20_harness_pod.yaml.j2"
     template.parent.mkdir(parents=True)
     template.write_text("{{ harness_command }}\n", encoding="utf-8")
@@ -964,6 +970,47 @@ def _sample_guide_config(
         checksum=configuration_checksum(content),
         provenance={"deployment_name": deployment_name, "cluster_ref": {"id": "cluster-1"}},
     )
+
+
+def test_permission_targets_include_bundle_pvc_resources_in_manifest():
+    from llm_d_lens.deploy import capabilities
+
+    workload = (
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: demo\n"
+        "spec:\n  template:\n    spec:\n      containers:\n      - name: modelserver\n"
+    )
+    pvc = "apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata:\n  name: guide-pvc\nspec: {}\n"
+    content = {
+        "model": {"name": "Qwen/Qwen3-0.6B"},
+        "runtime": {},
+        "officialGuide": {
+            "renderedManifest": workload,
+            "deploymentBundle": {"resources": [{"name": "pvc.yaml", "content": pvc}]},
+        },
+    }
+    configuration = DeployableConfiguration(
+        type="baseline",
+        provider_ref="optimized-baseline",
+        format="manifest",
+        content=content,
+        checksum=configuration_checksum(content),
+        provenance={"deployment_name": "demo", "cluster_ref": {"id": "cluster-1"}},
+    )
+    workflow = {
+        "id": "workflow-1",
+        "cases": [
+            {
+                "id": "case-1",
+                "kind": "guide",
+                "status": "queued",
+                "deployment_configuration": configuration.model_dump(mode="json"),
+            }
+        ],
+    }
+    targets = router._deployment_group_permission_targets(workflow)
+    assert len(targets) == 1
+    assert "kind: PersistentVolumeClaim" in targets[0].manifest
+    assert capabilities._parse_manifest_hints(targets[0].manifest)["uses_pvc_resources"] is True
 
 
 #: (cluster_id, count) requests made to the deployment namespace pool by evaluation preflight.

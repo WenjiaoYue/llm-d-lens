@@ -3,7 +3,7 @@ import { OPTIMIZATIONS } from '@repo/shared/inference/optimizations';
 import { OPTIMIZATION_CONTROLS } from '../api/agenticDeploymentBackend';
 import { capabilityTogglePatch } from './inference-designer/deploymentSelection';
 
-/** Presentation of one optimization choice from the preview API or a plan's optimization_choices. */
+/** Presentation of one optimization choice from the intent preview API. */
 export function optimizationChoiceState(choice, checked = choice?.checked ?? true) {
     if (!checked) return { tone: 'neutral', label: 'Off' };
     if (!choice) return { tone: 'neutral', label: 'On' };
@@ -12,6 +12,13 @@ export function optimizationChoiceState(choice, checked = choice?.checked ?? tru
 }
 
 const ACTIVE_DECISIONS = new Set(['enabled', 'dependency']);
+const isAutoscalingDecision = item => item?.capability_id === 'autoscaling' || item?.capability_id === 'scaling' || String(item?.capability_id || '').startsWith('guide:workload-autoscaling/');
+
+export function isPlanAutoscalingEnabled(plan, run) {
+    if (plan?.source_draft) return plan.source_draft.autoscalingEnabled === true;
+    if (plan?.decisions?.some(item => item.capability_id === 'autoscaling' && ACTIVE_DECISIONS.has(item.status))) return true;
+    return Boolean((plan?.requirements?.required_features || run?.request?.requirements?.required_features || []).includes('autoscaling'));
+}
 
 function optimizationParameters(id, candidate) {
     if (!candidate) return [];
@@ -34,10 +41,17 @@ export function optimizationRows(plan, candidate, mode = 'manual') {
     const rows = OPTIMIZATION_CONTROLS.map(([id, fallbackLabel]) => {
         const choice = choices.get(id);
         const decision = decisions.find(item => item.capability_id === id);
-        const row = { id, label: fallbackLabel, selectable: true, toggleable: true, checked: choice ? choice.checked : !forbidden.has(id), parameters: optimizationParameters(id, candidate) };
-        if (id === 'external_kv_cache' && (candidate?.prefill_replicas || candidate?.provider_ref === 'pd-disaggregation')) return { ...row, checked: false, toggleable: false, configurable: false, parameters: [], state: 'Off', tone: 'neutral', reason: 'CPU KV offload is automatically disabled for P/D deployments.' };
-        if (!row.checked) return { ...row, state: 'Off', tone: 'neutral', reason: choice?.reason || 'Turned off by you.' };
-        if (ACTIVE_DECISIONS.has(decision?.status)) return { ...row, state: 'Enabled', tone: 'success', reason: decision.reason };
+        const applied = ACTIVE_DECISIONS.has(decision?.status);
+        const row = {
+            id,
+            label: fallbackLabel,
+            selectable: true,
+            toggleable: true,
+            checked: applied,
+            parameters: optimizationParameters(id, candidate),
+        };
+        if (applied) return { ...row, state: 'Enabled', tone: 'success', reason: decision.reason };
+        if (forbidden.has(id)) return { ...row, state: 'Off', tone: 'neutral', reason: choice?.reason || 'Turned off by you.' };
         if (mode === 'manual' && choice?.auto && !choice.intended) return { ...row, state: 'Auto: off', tone: 'neutral', reason: choice.reason };
         if (!checked && (!decision || decision.status === 'unknown')) return { ...row, state: 'Checks pending', tone: 'info', reason: decision?.reason || choice?.reason || 'Resource checks have not run yet.' };
         if (mode === 'agentic') return { ...row, state: 'Not selected', tone: 'neutral', reason: decision?.reason || 'The AI recommendation does not include it.' };
@@ -45,7 +59,7 @@ export function optimizationRows(plan, candidate, mode = 'manual') {
     });
     const selectable = new Set(rows.map(row => row.id));
     // Other optimizations are toggled in the source flow; keep turned-off ones listed so they can be re-enabled.
-    const others = decisions.filter(item => (ACTIVE_DECISIONS.has(item.status) || item.status === 'user_disabled') && !selectable.has(item.capability_id))
+    const others = decisions.filter(item => (ACTIVE_DECISIONS.has(item.status) || item.status === 'user_disabled') && !selectable.has(item.capability_id) && !isAutoscalingDecision(item))
         .map(item => {
             const on = ACTIVE_DECISIONS.has(item.status);
             const option = OPTIMIZATIONS.find(option => option.id === (item.catalog_id || item.capability_id));

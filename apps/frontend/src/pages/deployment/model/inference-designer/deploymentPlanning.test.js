@@ -50,6 +50,17 @@ test('candidate bridge preserves user exclusions and separates traffic from engi
     assert.equal(body.deploymentIntent.maxDevices, '4');
 });
 
+test('requested autoscaling adds the keda Guide with an explicit opt-in instead of a capability switch', () => {
+    const keda = { id: 'workload-autoscaling/keda-epp', variables: { SIGNAL: { default: 'inflight', values: ['inflight', 'queue', 'saturation'] } }, steps: { deploy: { main: [{ run: 'kubectl apply -k ${REPO_ROOT}/guides/workload-autoscaling/keda-epp' }] } } };
+    const source = { ...catalog, guides: [...catalog.guides, keda], assets: [...catalog.assets, { path: 'guides/workload-autoscaling/keda-epp', guide: keda.id, kind: 'kustomize' }] };
+    const scaled = { request: { ...run.request, requirements: { ...run.request.requirements, required_features: ['autoscaling'], forbidden_features: ['pd_disaggregation', 'prefix_cache'] } } };
+    const draft = candidateCompositionDraft(scaled, candidate, source, profile, entry, volume);
+    assert.equal(draft.autoscalingEnabled, true);
+    assert.ok(draft.selectedGuides.includes(keda.id));
+    assert.equal(draft.capabilityOverrides.scaling, undefined);
+    assert.equal(draft.sourceVariables[keda.id].SIGNAL, 'inflight');
+});
+
 test('tool calling becomes a bare source flag while its parser keeps a value', () => {
     const tools = { request: { ...run.request, vllm_arguments: [{ name: 'enable-auto-tool-choice', value: 'true' }, { name: 'tool-call-parser', value: 'hermes' }] } };
     const parameters = candidateCompositionDraft(tools, candidate, catalog, profile, entry, volume).runtimeConfiguration.customParameters;
@@ -61,6 +72,32 @@ test('CPU cache composition cannot override a forbidden prefix cache', () => {
     assert.equal(catalogCapability('pd_disaggregation'), 'transfer');
     assert.equal(catalogCapability('prefix_routing'), 'affinity');
     assert.equal(catalogCapability('tracing'), 'tracing');
+});
+
+test('joint candidates request a precise llm-d route and preserve the sized topology', () => {
+    const request = { ...run.request, requirements: { ...run.request.requirements, forbidden_features: [] } };
+    const joint = { ...candidate, prefix_routing: true, native_cpu_cache_gib: 2, evidence_ids: ['aic:dynamo-joint-search'] };
+    const precise = 'precise-prefix-cache-routing';
+    const path = `guides/${precise}/modelserver/fixture/vllm/base`;
+    const source = {
+        ...catalog,
+        guides: [...catalog.guides, { id: precise, variables: {}, steps: { deploy: { main: [{ run: `kubectl apply -k \${REPO_ROOT}/${path}` }] } } }],
+        assets: [...catalog.assets, { path, guide: precise, kind: 'kustomize' }],
+    };
+    const body = compositionRequest(candidateCompositionDraft({ request }, joint, source, profile, entry, volume), 'session');
+    assert.equal(body.guideSelection.capabilities.index, true);
+    assert.equal(body.guideSelection.capabilities.affinity, true);
+    assert.equal(body.nativeCpuCacheGiB, 2);
+    assert.equal(body.runtimeConfiguration.tp, 2);
+    assert.equal(body.runtimeConfiguration.replicas, 2);
+    for (const [cache, routing] of [[2, false], [null, true], [null, false]]) {
+        const variant = { ...joint, native_cpu_cache_gib: cache, prefix_routing: routing };
+        const draft = candidateCompositionDraft({ request }, variant, source, profile, entry, volume);
+        assert.equal(draft.capabilityOverrides.affinity, routing);
+        assert.equal(draft.capabilityOverrides.index, routing);
+        if (cache == null) assert.equal(draft.capabilityOverrides.cache, false);
+        assert.equal(draft.nativeCpuCacheGiB, cache ?? undefined);
+    }
 });
 
 test('editor requires persisted source output, not an inferred provider preset', () => {

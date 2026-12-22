@@ -155,6 +155,7 @@ ROUTE_PERMISSIONS: tuple[RoutePermission, ...] = (
         "cluster:cluster:read",
     ),
     RoutePermission("POST", "/api/cluster/clusters/{cluster_id}/permission-remediation", "cluster:cluster:update"),
+    RoutePermission("POST", "/api/cluster/clusters/{cluster_id}/keda-install-script", "cluster:cluster:update"),
     RoutePermission("GET", "/api/cluster/clusters/{cluster_id}/admin-handoff/status", "cluster:cluster:read"),
     RoutePermission("POST", "/api/cluster/clusters/{cluster_id}/admin-handoff/verify", "cluster:cluster:update"),
     RoutePermission(
@@ -241,14 +242,12 @@ ROUTE_PERMISSIONS: tuple[RoutePermission, ...] = (
     RoutePermission("POST", "/api/v1/ai-providers/{provider_id}/test", "ai-provider:provider:test"),
     # --- AIC / candidate ---
     RoutePermission("POST", "/api/v1/aic/estimate", "candidate:candidate:search"),
-    RoutePermission("POST", "/api/v1/aic/experiments", "candidate:candidate:search"),
     RoutePermission("POST", "/api/v1/aic/search", "candidate:candidate:search"),
     RoutePermission("POST", "/api/v1/aic/support", "candidate:candidate:search"),
     RoutePermission("GET", "/api/v1/estimate-tools", "candidate:candidate:search"),
     RoutePermission("POST", "/api/v1/estimate-tools/blis/install", "candidate:candidate:search", session_only=True),
     RoutePermission("POST", "/api/v1/estimate-tools/support", "candidate:candidate:search"),
     RoutePermission("POST", "/api/v1/estimate-tools/estimate", "candidate:candidate:search"),
-    RoutePermission("POST", "/api/v1/estimate-tools/recommend", "candidate:candidate:search"),
     RoutePermission(
         "POST", "/api/v1/estimate-tools/configurations/{artifact_id}/estimate", "candidate:candidate:search"
     ),

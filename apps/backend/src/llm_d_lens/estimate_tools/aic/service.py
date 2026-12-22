@@ -6,22 +6,31 @@
 #
 #     https://www.apache.org/licenses/LICENSE-2.0
 
-"""Engine replay estimation/search and separately named legacy experiment support."""
+"""AISimulate capability checks and engine replay estimation and search."""
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
+import os
+import signal
+import sys
+from contextlib import suppress
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import monotonic
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import yaml
+from pydantic import ValidationError
+
+if TYPE_CHECKING:
+    from aisim.config.engine import HostOffloadConfig
 
 from .models import (
     AICEstimateRequest,
-    AICExperimentRequest,
-    AICExperimentResponse,
+    AICPlanningSearchResponse,
     AICRequest,
     AICSearchResponse,
     AICSupportResponse,
@@ -40,6 +49,75 @@ class AICError(RuntimeError):
 
 class AICPerformanceDataMissingError(AICError):
     """The native runner has no measured data for the requested geometry."""
+
+
+class AICPlanningPolicyError(AICError):
+    """Invalid server-side configuration, not an unavailable prediction."""
+
+
+class AICDynamoUnsupportedTopologyError(AICError):
+    """The Dynamo CLI rejected the requested topology before starting replay."""
+
+
+PLANNING_SEARCH_ENV = "LENS_AISIMULATE_PLANNING_OPTIONS"
+_PLANNING_OPTION_KEYS = {
+    "search_space": {
+        f"{role}_{axis}"
+        for role in ("agg", "prefill", "decode")
+        for axis in ("block_size", "max_num_seqs", "max_num_batched_tokens", "gpu_memory_utilization")
+    }
+    | {
+        "database_mode",
+        "estimation_mode",
+        "backend_version",
+        "moe_backend",
+        "attention_backend",
+        "moe_kernel_source",
+        "enable_eplb",
+        "wideep_num_slots",
+        "speculation",
+        "kv_transfer_bytes_per_token",
+        "kv_transfer_bandwidth",
+        "kv_transfer_timing_mode",
+    },
+    "goal": {"target", "pareto_objectives", "strict_sla", "min_goodput_rps"},
+    "sweep": {"algorithm", "candidates_per_round", "max_rounds", "seed"},
+}
+
+
+def planning_search_options() -> dict[str, dict[str, Any]]:
+    raw = os.getenv(PLANNING_SEARCH_ENV, "").strip()
+    if not raw:
+        return {}
+    try:
+        options = json.loads(raw)
+    except ValueError as error:
+        raise AICPlanningPolicyError(f"{PLANNING_SEARCH_ENV} must contain a JSON object", public=True) from error
+    if (
+        not isinstance(options, dict)
+        or options.keys() - _PLANNING_OPTION_KEYS.keys()
+        or any(
+            not isinstance(values, dict) or values.keys() - _PLANNING_OPTION_KEYS[section]
+            for section, values in options.items()
+        )
+    ):
+        raise AICPlanningPolicyError(f"{PLANNING_SEARCH_ENV} contains unsupported sections or fields", public=True)
+    for key, value in options.get("search_space", {}).items():
+        role, _, setting = key.partition("_")
+        if role in {"agg", "prefill", "decode"} and (
+            not isinstance(value, list)
+            or not 1 <= len(value) <= 256
+            or any(vllm_settings_problem({setting: item}) for item in value)
+            or len(set(value)) != len(value)
+        ):
+            raise AICPlanningPolicyError(
+                f"{PLANNING_SEARCH_ENV} requires a list of distinct valid values for {key}", public=True
+            )
+    for key in ("max_rounds", "candidates_per_round"):
+        sweep = options.get("sweep", {})
+        if key in sweep and (type(sweep[key]) is not int or not 1 <= sweep[key] <= 256):
+            raise AICPlanningPolicyError(f"{PLANNING_SEARCH_ENV} requires {key} between 1 and 256", public=True)
+    return {section: values for section, values in options.items() if values}
 
 
 BATCH_SIZE_FIELDS = ("batch_size", "prefill_batch_size", "decode_batch_size")
@@ -74,16 +152,22 @@ VLLM_ENGINE_SETTINGS = (
 )
 
 
+def parse_host_offload(value: object) -> HostOffloadConfig:
+    from aisim.config.engine import HostOffloadConfig
+
+    try:
+        return HostOffloadConfig.model_validate(value)
+    except ValidationError as error:
+        raise ValueError("Invalid AISimulate host_offload configuration") from error
+
+
 def vllm_settings_problem(settings: dict[str, Any]) -> str | None:
     for key, value in settings.items():
         if key == "host_offload":
-            from aisimulate.config.engine import HostOffloadConfig
-            from pydantic import ValidationError
-
             try:
-                HostOffloadConfig.model_validate(value)
-            except ValidationError:
-                return "Invalid AISimulate host_offload configuration"
+                parse_host_offload(value)
+            except ValueError as error:
+                return str(error)
             continue
         if key in VLLM_INTEGER_SETTINGS and type(value) is int and value > 0:
             continue
@@ -92,7 +176,7 @@ def vllm_settings_problem(settings: dict[str, Any]) -> str | None:
         if key == "gpu_memory_utilization" and type(value) in (int, float) and 0 < value <= 1:
             continue
         if key in VLLM_DTYPE_SETTINGS and isinstance(value, str):
-            from aisimulate_core import quantization
+            from aisim_core import quantization
 
             if value in getattr(quantization, VLLM_DTYPE_SETTINGS[key]).__members__:
                 continue
@@ -104,9 +188,10 @@ class _SearchBudgetExceededError(Exception):
     pass
 
 
-def _cli():
+def _support_sdk():
     try:
-        from aisimulate.legacy_cli import cli_default, cli_exp, cli_support
+        from aisim.sdk.common import check_support as sdk_check_support
+        from aisim.sdk.utils import get_model_config_from_model_path
     except ImportError as error:
         raise AICError(
             "AISimulate is unavailable; install the project dependencies with python -m pip install -e .",
@@ -118,21 +203,7 @@ def _cli():
             "AISimulate could not initialize. Check the backend dependency installation and server logs.",
             public=True,
         ) from error
-    return cli_default, cli_exp, cli_support
-
-
-def _plain(value: Any) -> Any:
-    if value is None:
-        return None
-    if isinstance(value, dict):
-        return {str(key): _plain(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_plain(item) for item in value]
-    if hasattr(value, "item"):
-        value = value.item()
-    if isinstance(value, float) and (math.isnan(value) or math.isinf(value)):
-        return None
-    return value
+    return sdk_check_support, get_model_config_from_model_path
 
 
 def _support_flags(result: Any) -> tuple[bool, bool]:
@@ -146,12 +217,17 @@ def _support_flags(result: Any) -> tuple[bool, bool]:
 
 
 def check_support_sync(request: AICRequest) -> AICSupportResponse:
-    _cli_default, _cli_exp, cli_support = _cli()
+    sdk_check_support, get_model_config_from_model_path = _support_sdk()
     try:
-        result = cli_support(
-            model_path=request.model_name,
-            system=request.aic_system_name,
-            backend=request.aic_backend_name.lower(),
+        try:
+            architecture = get_model_config_from_model_path(request.model_name)["architecture"]
+        except Exception:
+            architecture = None
+        result = sdk_check_support(
+            request.model_name,
+            request.aic_system_name,
+            request.aic_backend_name.lower(),
+            architecture=architecture,
         )
         agg_supported, disagg_supported = _support_flags(result)
     except Exception as error:
@@ -172,65 +248,6 @@ async def check_support(request: AICRequest) -> AICSupportResponse:
     return await asyncio.to_thread(check_support_sync, request)
 
 
-def _candidate(mode: str, row: dict[str, Any]) -> dict[str, Any]:
-    # Native experiment keys are user-defined names, not serving modes.
-    if mode not in {"agg", "disagg"}:
-        if "(p)tp" in row and "(d)tp" in row:
-            mode = "disagg"
-        elif "tp" in row:
-            mode = "agg"
-        else:
-            raise AICError("AISimulate returned a result without a serving topology", public=True)
-    topology_fields = (
-        ("tp", "num_total_gpus") if mode == "agg" else ("(p)tp", "(d)tp", "(p)workers", "(d)workers", "num_total_gpus")
-    )
-    for field in topology_fields:
-        if row.get(field) is not None:
-            value = float(row[field])
-            if not math.isfinite(value) or not value.is_integer() or value < 1:
-                raise AICError(
-                    "AISimulate returned an invalid topology; try another model or hardware target.", public=True
-                )
-    row = _plain(dict(row))
-    scale = max(1, int(row.get("replicas_needed") or 1))
-    row["num_total_gpus"] = int(row.get("num_total_gpus") or row.get("tp") or 1) * scale
-    if row.get("tokens/s") is not None:
-        row["tokens/s"] *= scale
-    if mode == "agg":
-        tp = int(row.get("tp") or 1)
-        replicas = max(1, int(row.get("num_total_gpus") or tp) // max(tp, 1))
-        return {
-            "mode": "agg",
-            "tp": tp,
-            "replicas": replicas,
-            "num_total_gpus": int(row.get("num_total_gpus") or tp * replicas),
-            "ttft_ms": row.get("ttft"),
-            "tpot_ms": row.get("tpot"),
-            "throughput_tokens_per_sec": row.get("tokens/s"),
-        }
-    prefill_tp = int(row.get("(p)tp") or 1)
-    decode_tp = int(row.get("(d)tp") or 1)
-    return {
-        "mode": "disagg",
-        "prefill_tp": prefill_tp,
-        "prefill_replicas": int(row.get("(p)workers") or 1) * scale,
-        "decode_tp": decode_tp,
-        "decode_replicas": int(row.get("(d)workers") or 1) * scale,
-        "num_total_gpus": int(row.get("num_total_gpus") or 1),
-        "ttft_ms": row.get("ttft"),
-        "tpot_ms": row.get("tpot"),
-        "throughput_tokens_per_sec": row.get("tokens/s"),
-    }
-
-
-def _result_candidates(result: Any, limit: int) -> list[dict[str, Any]]:
-    candidates: list[dict[str, Any]] = []
-    for mode, frame in result.best_configs.items():
-        records = frame.head(limit).to_dict(orient="records")
-        candidates.extend(_plain(_candidate(mode, row)) for row in records)
-    return candidates
-
-
 def search_sync(
     request: AICRequest,
     *,
@@ -238,6 +255,10 @@ def search_sync(
     search_space: dict[str, Any] | None = None,
     load_domain: tuple[str, list] | None = None,
     e2e_target_ms: float | None = None,
+    workload_options: dict[str, Any] | None = None,
+    goal_options: dict[str, Any] | None = None,
+    sweep_options: dict[str, Any] | None = None,
+    planning_options: dict[str, dict[str, Any]] | None = None,
 ) -> AICSearchResponse:
     """Recommend only configurations evaluated by the native engine replay sweeper."""
     deadline = monotonic() + 60.0
@@ -252,9 +273,9 @@ def search_sync(
             return AICSearchResponse(search_complete=True)
         search_space = {"deployment_mode": ["agg"], "parallel_configs": grid}
     try:
-        from aisimulate.runner import EngineReplayRunnerFactory
-        from aisimulate.sweeper import SmartSearchConfig, Sweeper
-        from aisimulate.sweeper.model_hw import NoViableParallelConfig
+        from aisim.runner import EngineReplayRunnerFactory
+        from aisim.sweeper import SmartSearchConfig, Sweeper
+        from aisim.sweeper.model_hw import NoViableParallelConfig
 
         has_load = load_domain is None and (
             request.target_concurrency is not None or request.target_request_rate is not None
@@ -262,10 +283,12 @@ def search_sync(
         concurrency = request.target_concurrency
         if concurrency is not None and not concurrency.is_integer():
             raise AICError("Engine replay requires an integer concurrency target")
-        request_count = max(request.num_requests, 2 * int(concurrency or 1))
+        min_request_count = 2 * int(concurrency or 1)
         if load_domain is not None:
             field, choices = load_domain
-            request_count = max(request.num_requests, 2 * max(choices) if field == "concurrency" else 0)
+            min_request_count = 2 * max(choices) if field == "concurrency" else 0
+        workload_options = {key: value for key, value in (workload_options or {}).items() if value is not None}
+        request_count = max(workload_options.pop("request_count", request.num_requests), min_request_count)
         if request_count > 100000:
             raise AICError("Engine replay request count exceeds 100000")
         workload = {
@@ -278,6 +301,7 @@ def search_sync(
                 if request.target_request_rate is not None
                 else {"concurrency": int(concurrency or 1)}
             ),
+            **workload_options,
         }
         if load_domain is not None:
             workload.pop("concurrency", None)
@@ -288,44 +312,64 @@ def search_sync(
                 load_choices=choices,
                 load_integer=field == "concurrency",
             )
-        config = SmartSearchConfig.model_validate(
-            {
-                "search_space": {
-                    "model_name": request.model_name,
-                    "hardware_sku": request.aic_system_name,
-                    "backend": [request.aic_backend_name.lower()],
-                    "deployment_mode": ["agg", "disagg"] if request.gpu_count > 1 else ["agg"],
-                    "database_mode": request.aic_database_mode.upper(),
-                    "gpu_budget": request.gpu_count,
-                    **(search_space or {}),
-                },
-                "adapters": {},
-                "workload": workload,
-                "goal": {
-                    "target": "min_gpus" if has_load else "throughput",
-                    "strict_sla": True,
-                    "sla": (
-                        {"e2e_ms": e2e_target_ms}
-                        if e2e_target_ms is not None
-                        else {"ttft_ms": request.ttft_target_ms or 2000.0, "itl_ms": request.tpot_target_ms or 30.0}
-                    ),
-                    **(
-                        {"min_goodput_rps": request.target_request_rate}
-                        if has_load and request.target_request_rate is not None
-                        else {}
-                    ),
-                },
-                "sweep": {
-                    "algorithm": "random",
-                    "parallel_evals": 1,
-                    "max_rounds": request.max_evaluations,
-                    "max_trials": request.max_evaluations,
-                    "candidates_per_round": 1,
-                    "max_eval_seconds": 20.0,
-                    "seed": 42,
-                },
-            }
-        )
+        policy = planning_options or {}
+        goal_overrides = {
+            key: value for key, value in {**(goal_options or {}), **policy.get("goal", {})}.items() if value is not None
+        }
+        goal_target = goal_overrides.get("target", "min_gpus" if has_load else "throughput")
+        goal_config = {
+            "target": goal_target,
+            "strict_sla": True,
+            "sla": (
+                {"e2e_ms": e2e_target_ms}
+                if e2e_target_ms is not None
+                else {"ttft_ms": request.ttft_target_ms or 2000.0, "itl_ms": request.tpot_target_ms or 30.0}
+            ),
+            **(
+                {"min_goodput_rps": request.target_request_rate}
+                if goal_target == "min_gpus" and has_load and request.target_request_rate is not None
+                else {}
+            ),
+            **goal_overrides,
+        }
+        strict_sla = bool(goal_config.get("strict_sla", True))
+        sweep_config = {
+            "algorithm": "random",
+            "parallel_evals": 1,
+            "max_rounds": request.max_evaluations,
+            "max_trials": request.max_evaluations,
+            "candidates_per_round": 1,
+            "max_eval_seconds": 20.0,
+            "seed": 42,
+            **{key: value for key, value in (sweep_options or {}).items() if value is not None},
+            **policy.get("sweep", {}),
+        }
+        try:
+            config = SmartSearchConfig.model_validate(
+                {
+                    "search_space": {
+                        "model_name": request.model_name,
+                        "hardware_sku": request.aic_system_name,
+                        "backend": [request.aic_backend_name.lower()],
+                        "deployment_mode": ["agg", "disagg"] if request.gpu_count > 1 else ["agg"],
+                        "database_mode": request.aic_database_mode.upper(),
+                        "gpu_budget": request.gpu_count,
+                        **(search_space or {}),
+                        **policy.get("search_space", {}),
+                    },
+                    "adapters": {},
+                    "workload": workload,
+                    "goal": goal_config,
+                    "sweep": sweep_config,
+                }
+            )
+        except ValidationError as error:
+            if not policy:
+                raise
+            fields = ", ".join(sorted({".".join(map(str, item["loc"])) or "configuration" for item in error.errors()}))
+            raise AICPlanningPolicyError(
+                f"{PLANNING_SEARCH_ENV} is invalid for this search: {fields}", public=True
+            ) from error
         records = []
         budget_exceeded = False
 
@@ -369,7 +413,8 @@ def search_sync(
                 or metrics.get("num_ttft_samples", 0) <= 0
                 or metrics.get("num_tpot_samples", 0) <= 0
                 or (
-                    e2e_target_ms is None
+                    strict_sla
+                    and e2e_target_ms is None
                     and (
                         metrics["mean_ttft_ms"] > (request.ttft_target_ms or 2000)
                         or metrics["mean_tpot_ms"] > (request.tpot_target_ms or 30)
@@ -386,9 +431,13 @@ def search_sync(
                 for shape in grid
             ):
                 continue
-            if e2e_target_ms is not None and not (
-                metrics.get("num_e2e_latency_samples", 0) > 0
-                and 0 < metrics.get("mean_e2e_latency_ms", math.inf) <= e2e_target_ms
+            if (
+                strict_sla
+                and e2e_target_ms is not None
+                and not (
+                    metrics.get("num_e2e_latency_samples", 0) > 0
+                    and 0 < metrics.get("mean_e2e_latency_ms", math.inf) <= e2e_target_ms
+                )
             ):
                 continue
             prefixes = ("",) if mode == "agg" else ("prefill_", "decode_")
@@ -414,7 +463,19 @@ def search_sync(
                 "engine_configuration": {
                     key: value
                     for key, value in topology.items()
-                    if key == "backend_version"
+                    if key
+                    in {
+                        "backend_version",
+                        "moe_backend",
+                        "attention_backend",
+                        "moe_kernel_source",
+                        "enable_eplb",
+                        "wideep_num_slots",
+                        "speculation",
+                        "kv_transfer_bytes_per_token",
+                        "kv_transfer_bandwidth",
+                        "kv_transfer_timing_mode",
+                    }
                     or any(
                         key.startswith(f"{role}_")
                         and key.removeprefix(f"{role}_")
@@ -426,6 +487,7 @@ def search_sync(
                             "enable_prefix_caching",
                             "num_gpu_blocks",
                             "kv_bytes_per_token",
+                            "native_host_offload",
                         }
                         for role in ("agg", "prefill", "decode")
                     )
@@ -461,14 +523,14 @@ def search_sync(
                 item["ttft_ms"],
             )
         )
-        if not configs and search_space is None:
+        if not configs and search_space is None and not policy:
             raise AICError(
                 "AISimulate engine replay found no complete configuration meeting the TTFT/TPOT SLOs "
                 f"within the {request.gpu_count}-GPU budget and {request.max_evaluations}-evaluation search limit. "
                 + ("The 60-second wall-clock budget was exhausted. " if budget_exceeded else "")
                 + "This bounded search does not prove that no feasible configuration exists."
             )
-        return AICSearchResponse(
+        response = AICSearchResponse(
             configs=configs if search_space is not None else configs[: request.max_candidates],
             chosen_mode=configs[0]["mode"] if configs else None,
             search_complete=search_space is not None and not budget_exceeded,
@@ -483,41 +545,127 @@ def search_sync(
                 else []
             ),
         )
+        if not policy:
+            return response
+        effective = config.model_dump(mode="json")
+        return AICPlanningSearchResponse(
+            **response.model_dump(),
+            planning_search_options={
+                section: {key: effective[section][key] for key in values} for section, values in policy.items()
+            },
+        )
     except AICError:
         raise
     except Exception as error:
         raise AICError(str(error)) from error
 
 
-async def search(request: AICRequest) -> AICSearchResponse:
-    return await asyncio.to_thread(search_sync, request)
+async def search(request: AICRequest, *, for_planning: bool = False) -> AICSearchResponse:
+    options = planning_search_options() if for_planning else {}
+    if not options:
+        return await asyncio.to_thread(search_sync, request)
+    return await asyncio.to_thread(search_sync, request, planning_options=options)
 
 
-def experiments_sync(request: AICExperimentRequest) -> AICExperimentResponse:
-    _cli_default, cli_exp, _cli_support = _cli()
-    try:
-        parsed = yaml.safe_load(request.yaml_text)
-        if not isinstance(parsed, dict):
-            raise AICError("AISimulate experiment YAML must contain an object")
-        result = cli_exp(config=parsed, top_n=request.top_n)
-    except AICError:
-        raise
-    except Exception as error:
-        raise AICError(str(error)) from error
-    try:
-        experiments: list[dict[str, Any]] = []
-        for mode, frame in result.best_configs.items():
-            for index, row in enumerate(frame.to_dict(orient="records")):
-                item = _candidate(mode, row)
-                item.update({"name": f"{mode}-{index + 1}", "is_chosen": mode == result.chosen_exp})
-                experiments.append(_plain(item))
-        return AICExperimentResponse(experiments=experiments)
-    except Exception as error:
-        raise AICError("AISimulate returned an invalid experiment result", public=True) from error
+def _read_worker_log_tail(log_path: Path) -> str:
+    with log_path.open("rb") as output:
+        output.seek(max(0, output.seek(0, os.SEEK_END) - 4096))
+        return output.read().decode(errors="replace")
 
 
-async def experiments(request: AICExperimentRequest) -> AICExperimentResponse:
-    return await asyncio.to_thread(experiments_sync, request)
+async def dynamo_recommend(config: dict[str, Any]) -> dict[str, Any]:
+    """Run the Dynamo adapter without importing its dependencies into Lens."""
+    python = os.environ.get("LENS_DYNAMO_PYTHON") or str(Path(sys.prefix) / "dynamo/bin/python")
+    with TemporaryDirectory(prefix="lens-dynamo-") as directory:
+        root = Path(directory)
+        input_path = root / "input.json"
+        input_path.write_text(json.dumps(config, allow_nan=False), encoding="utf-8")
+        try:
+            with (root / "worker.log").open("wb") as output:
+                process = await asyncio.create_subprocess_exec(
+                    python,
+                    "-I",
+                    "-m",
+                    "aisim",
+                    "recommend",
+                    "--stack",
+                    "dynamo",
+                    "--config",
+                    str(input_path),
+                    "--output-dir",
+                    str(root / "output"),
+                    stdout=output,
+                    stderr=asyncio.subprocess.STDOUT,
+                    start_new_session=True,
+                )
+                try:
+                    await asyncio.wait_for(process.wait(), timeout=120)
+                except (TimeoutError, asyncio.CancelledError):
+                    with suppress(ProcessLookupError):
+                        os.killpg(process.pid, signal.SIGINT)
+                    try:
+                        await asyncio.wait_for(process.wait(), timeout=8)
+                    except (TimeoutError, asyncio.CancelledError):
+                        with suppress(ProcessLookupError):
+                            os.killpg(process.pid, signal.SIGKILL)
+                        await process.wait()
+                    raise
+            ledger = root / "output/recommendation.json"
+            diagnostic = ""
+            if process.returncode:
+                diagnostic = _read_worker_log_tail(root / "worker.log")
+                logger.warning("AISimulate Dynamo failed (%s): %s", process.returncode, diagnostic)
+            if process.returncode == 0 or (process.returncode == 1 and ledger.is_file()):
+                report = json.loads(ledger.read_text(encoding="utf-8"))
+                if not isinstance(report, dict) or not isinstance(report.get("candidates"), list):
+                    raise ValueError("Invalid recommendation ledger")
+                if process.returncode == 0 or (
+                    isinstance(report.get("counts"), dict) and report["counts"].get("feasible") == 0
+                ):
+                    return report
+            topology_unsupported = any(
+                message in diagnostic
+                for message in (
+                    "no configured backend can run the pinned parallel_configs",
+                    "no deployment_mode has a viable parallel config",
+                )
+            )
+            if process.returncode == 2 and topology_unsupported:
+                raise AICDynamoUnsupportedTopologyError(
+                    "No simulator backend or performance data supports this topology.", public=True
+                )
+            raise AICError("AISimulate Dynamo could not complete the joint search. Check simulator logs.", public=True)
+        except FileNotFoundError as error:
+            message = (
+                "The isolated AISimulate Dynamo runtime is not installed."
+                if error.filename == python
+                else "AISimulate Dynamo did not write a recommendation ledger."
+            )
+            raise AICError(message, public=True) from error
+        except TimeoutError as error:
+            raise AICError("AISimulate Dynamo joint search timed out.", public=True) from error
+        except (OSError, ValueError) as error:
+            raise AICError("AISimulate Dynamo returned an unreadable recommendation.", public=True) from error
+
+
+def _first_admission_host_reuse_ratio(native_report: object) -> float | None:
+    if not isinstance(native_report, dict) or not isinstance(records := native_report.get("per_request"), list):
+        return None
+    total_input = total_reused = 0
+    for record in records:
+        if not isinstance(record, dict):
+            raise AICError("Engine replay returned an invalid per-request record")
+        if record.get("first_admit_ms") is None:
+            continue
+        reused = record.get("first_admission_host_reused_input_tokens")
+        if reused is None:
+            return None  # The runtime did not report tier attribution for every admitted request.
+        input_tokens = record.get("input_length")
+        if type(input_tokens) is not int or type(reused) is not int or not 0 <= reused <= input_tokens:
+            raise AICError("Engine replay returned invalid CPU cache reuse counts")
+        total_input += input_tokens
+        total_reused += reused
+    return total_reused / total_input if total_input else None
 
 
 def estimate_sync(payload: AICEstimateRequest) -> dict[str, Any]:
@@ -569,22 +717,70 @@ def estimate_sync(payload: AICEstimateRequest) -> dict[str, Any]:
     if payload.gpu_count != required_gpus:
         raise AICError(f"Requested topology requires {required_gpus} GPUs, not {payload.gpu_count}")
     try:
-        from aisimulate.runner import EngineReplayRunner, EngineReplayRunnerFactory
-        from aisimulate.sweeper.replay import BackendDeploymentSpec, ReplaySpec
-        from aisimulate_core.sdk.errors import PerfDataNotAvailableError
+        from aisim.runner import EngineReplayRunner, EngineReplayRunnerFactory
+        from aisim.sweeper.replay import BackendDeploymentSpec, ReplayOutputRequirements, ReplaySpec
+        from aisim_core.sdk.errors import PerfDataNotAvailableError
 
         mode = "agg" if is_agg else "disagg"
 
         def engine_args(tp: int, pp: int, dp: int, role: str) -> dict[str, Any]:
             settings = payload.engine_settings | payload.role_engine_settings.get(role, {})
-            if "host_offload" in settings:
-                from aisimulate.config.engine import HostOffloadConfig
+            if payload.offload_bytes is not None or "host_offload" in settings:
+                from aisim.config.engine import HostOffloadConfig
 
-                if "kv_cache_bytes_per_token" not in settings:
-                    raise AICError("host_offload requires kv_cache_bytes_per_token for the same role", public=True)
-                settings["native_host_offload"] = HostOffloadConfig.model_validate(
-                    settings.pop("host_offload")
-                ).model_dump(mode="json")
+                if payload.offload_bytes is not None:
+                    kv_bytes_per_token = settings.get("kv_cache_bytes_per_token")
+                    if kv_bytes_per_token is None:
+                        try:
+                            from aisim.capacity import estimate_kv_bytes_per_token
+
+                            kv_bytes_per_token = estimate_kv_bytes_per_token(
+                                payload.model_name,
+                                tp_size=tp,
+                                pp_size=pp,
+                                moe_tp_size=settings.get("moe_tp_size", 1),
+                                moe_ep_size=settings.get("moe_ep_size", 1),
+                                kvcache_quant_mode=settings.get("kv_cache_dtype"),
+                                worker_type=role,
+                                system=payload.aic_system_name,
+                                backend=backend,
+                                backend_version=payload.engine_version,
+                                attention_dp_size=dp,
+                            )
+                        except Exception as error:
+                            raise AICError(
+                                f"Could not derive KV cache bytes per token for offload: {error}",
+                                public=True,
+                            ) from error
+                        settings["kv_cache_bytes_per_token"] = kv_bytes_per_token
+                    if (
+                        isinstance(kv_bytes_per_token, bool)
+                        or not isinstance(kv_bytes_per_token, int | float)
+                        or int(kv_bytes_per_token) <= 0
+                    ):
+                        raise AICError(
+                            "KV cache bytes per token must be a positive integer for offload",
+                            public=True,
+                        )
+                    block_size = settings.get("block_size")
+                    if block_size is None:
+                        block_size = {"vllm": 64, "sglang": 1, "trtllm": 32}.get(backend, 64)
+                    if isinstance(block_size, bool) or not isinstance(block_size, int | float) or int(block_size) <= 0:
+                        raise AICError("KV cache block_size must be a positive integer for offload", public=True)
+                    num_host_blocks = payload.offload_bytes // (int(kv_bytes_per_token) * int(block_size))
+                    if num_host_blocks < 1:
+                        raise AICError("KV offload capacity is smaller than one KV cache block", public=True)
+                    host_offload_cfg = dict(settings.pop("host_offload", {}))
+                    host_offload_cfg.setdefault("num_host_blocks", num_host_blocks)
+                    settings["native_host_offload"] = HostOffloadConfig.model_validate(host_offload_cfg).model_dump(
+                        mode="json"
+                    )
+                else:
+                    if "kv_cache_bytes_per_token" not in settings:
+                        raise AICError("host_offload requires kv_cache_bytes_per_token for the same role", public=True)
+                    settings["native_host_offload"] = HostOffloadConfig.model_validate(
+                        settings.pop("host_offload")
+                    ).model_dump(mode="json")
             moe_width = settings.get("moe_tp_size", 1) * settings.get("moe_ep_size", 1)
             if {"moe_tp_size", "moe_ep_size"} & settings.keys() and moe_width != tp * dp * context_size(role):
                 raise AICError("MoE TP x EP must equal attention TP x DP x PCP", public=True)
@@ -650,12 +846,20 @@ def estimate_sync(payload: AICEstimateRequest) -> dict[str, Any]:
             determinism="canonical_v1",
         )
         try:
-            report = runner.run(spec)
+            report = (
+                runner.run(spec, output_requirements=ReplayOutputRequirements(capture_per_request=True))
+                if payload.offload_bytes is not None
+                else runner.run(spec)
+            )
         except PerfDataNotAvailableError as error:
             raise AICPerformanceDataMissingError(str(error)) from error
         finally:
             runner.close()
-        metrics = report.metrics
+        metrics = dict(report.metrics)
+        if payload.offload_bytes is not None:
+            ratio = _first_admission_host_reuse_ratio(report.metadata.get("native_report"))
+            if ratio is not None:
+                metrics["first_admission_host_reuse_ratio"] = ratio
         for name in ("num_requests", "completed_requests", "num_ttft_samples", "num_tpot_samples", "duration_ms"):
             value = metrics.get(name)
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
@@ -685,7 +889,7 @@ def estimate_sync(payload: AICEstimateRequest) -> dict[str, Any]:
             "ttft_ms": metrics.get("mean_ttft_ms") if metrics["num_ttft_samples"] else None,
             "tpot_ms": metrics.get("mean_tpot_ms") if metrics["num_tpot_samples"] else None,
             "throughput_tokens_per_sec": metrics.get("output_throughput_tok_s") if metrics["duration_ms"] else None,
-            "replay_metrics": dict(metrics),
+            "replay_metrics": metrics,
         }
         if is_agg:
             prediction.update(tp=payload.tp, pp=payload.pp, dp=payload.dp, replicas=payload.replicas)
