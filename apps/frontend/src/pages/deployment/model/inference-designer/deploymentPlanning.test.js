@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { acceleratorProfileError, candidateCompositionDraft, catalogCapability, combinationKey, deploymentEditorSnapshot, deploymentPlanManifest } from './deploymentPlanning';
+import { acceleratorProfileError, candidateCompositionDraft, catalogCapability, combinationKey, deploymentEditorSnapshot, deploymentPlanManifest, designerRequirement } from './deploymentPlanning';
 import { blueprintClusterProfiles } from './blueprint';
 import { loadClusterOverviewWithHardware, resetRestrictedClusterCache } from '../../../optimization/ui/OptimizationWorkspace/clusterBackend';
 import { compositionRequest } from './compositionPolicy';
@@ -107,6 +107,20 @@ test('editor requires persisted source output, not an inferred provider preset',
     const restored = deploymentEditorSnapshot({ configuration_plan: { source_draft: draft, source_bundle } });
     assert.equal(restored.draft, draft);
     assert.equal(restored.result.files, source_bundle.files);
+    assert.equal(restored.jointCandidate, undefined);
+});
+
+test('P/D toggles re-plan a joint candidate even when precise routing is active', () => {
+    const selected = { ...candidate, evidence: ['aic:dynamo-joint-search'] };
+    const source_draft = candidateCompositionDraft(run, candidate, catalog, profile, entry, volume);
+    const configuration_plan = { source_draft, source_bundle: { files: [] } };
+    const { draft, jointCandidate } = deploymentEditorSnapshot({ configuration_plan, selected_candidate: selected });
+    const precise = [{ id: 'index', enabled: true }];
+    assert.equal(jointCandidate, selected);
+    assert.equal(designerRequirement('transfer', draft, precise, jointCandidate), 'pd_disaggregation');
+    assert.equal(designerRequirement('transfer', draft, precise, undefined), undefined);
+    assert.equal(designerRequirement('transfer', draft, [], undefined), 'pd_disaggregation');
+    assert.equal(designerRequirement('cache', draft, precise, jointCandidate), undefined);
 });
 
 test('seed routing cannot override a user exclusion or disable manual compatible coverage', () => {
