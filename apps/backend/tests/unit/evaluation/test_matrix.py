@@ -517,6 +517,47 @@ async def test_execute_runs_one_warmup_call_then_one_call_per_matrix_point(monke
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("successes", "failures", "status"), [(0, 96, "failed"), (1, 95, "succeeded"), (0, 0, "succeeded")]
+)
+async def test_execute_uses_measured_counts_when_process_exits_zero(monkeypatch, tmp_path, successes, failures, status):
+    run = {
+        "id": "run-counts",
+        "deployment_execution_id": "exec-1",
+        "specification_file": "guides/wide-ep",
+        "harness": "inference-perf",
+        "workload": "sanity_random.yaml",
+        "parallelism": 1,
+        "wait_timeout_seconds": 60,
+        "matrix": [{"isl": 1024, "osl": 256}],
+        "concurrency_stages": [{"concurrency": 8, "num_requests": 96}],
+        "warmup_requests": 0,
+    }
+    _patch_execute_dependencies(monkeypatch, tmp_path, run, [_FakeProcess(0)])
+    report = tmp_path / run["id"] / "matrix-0" / "summary_lifecycle_metrics.json"
+    report.parent.mkdir(parents=True)
+    report.write_text(json.dumps({"successes": {"count": successes}, "failures": {"count": failures}}))
+
+    await router._execute(run["id"])
+
+    point = run["matrix_results"][0]
+    assert run["status"] == run["phase"] == point["status"] == status
+    assert point["metrics"]["failure_count"] == failures
+    assert report.is_file()
+    if status == "failed":
+        assert "All 96 measured requests failed" in run["error"] == point["error"]
+
+
+def test_measured_requests_distinguish_last_stage_from_whole_point():
+    failed = {"success_count": 0, "failure_count": 64}
+    stages = [{"metrics": {"success_count": 32, "failure_count": 0}}, {"metrics": failed}]
+    run = {"rate_stage_results": stages, "metrics": failed, "ramp_facts": {}}
+    assert router._check_measured_requests(run) is None
+    stages[0]["metrics"] = {"success_count": 0, "failure_count": 32}
+    assert "All 96 measured requests failed" in router._check_measured_requests(run)
+
+
+@pytest.mark.asyncio
 async def test_execute_skips_warmup_when_warmup_requests_is_zero(monkeypatch, tmp_path):
     run = {
         "id": "run-no-warmup",

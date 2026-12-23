@@ -218,20 +218,54 @@ export function benchmarkSummary(benchmark, targets) {
             : benchmark.matrix?.length ? targets * instances * points * stages.reduce((sum,s) => sum + Number(s.num_requests || 0),0) : null };
 }
 
+// Wide-EP can set the context in the LeaderWorkerSet without an editor override.
+function leaderWorkerContextLimits(manifest) {
+    if (typeof manifest !== 'string' || !manifest.includes('leaderWorkerTemplate') || !manifest.includes('--max-model-len')) return {};
+    let documents;
+    try {
+        documents = YAML.loadAll(manifest);
+    } catch {
+        return {}; // Invalid YAML is reported by the configuration editor.
+    }
+    const limits = {};
+    for (const doc of documents) {
+        if (doc?.kind !== 'LeaderWorkerSet') continue;
+        const role = doc.metadata?.labels?.['llm-d.ai/role'];
+        if (!['prefill', 'decode'].includes(role)) continue;
+        const containers = doc.spec?.leaderWorkerTemplate?.workerTemplate?.spec?.containers;
+        if (!Array.isArray(containers)) continue;
+        for (const container of containers) {
+            const command = [container?.command, container?.args].flat().join(' ');
+            const value = command.match(/(?:^|\s)--max-model-len(?:=|\s+)(\d+|\$\{MAX_MODEL_LEN\})(?=\s|$)/)?.[1];
+            const limit = Number(value === '${MAX_MODEL_LEN}' ? container.env?.find?.(e => e?.name === 'MAX_MODEL_LEN')?.value : value);
+            if (Number.isSafeInteger(limit) && limit > 0) limits[role] = Math.min(limits[role] ?? limit, limit);
+        }
+    }
+    return limits;
+}
+
 export function configurationContextLimit(artifacts) {
     const limits = artifacts.map(a => {
         const c = a.deployable_configuration?.content || {};
+        const defaults = leaderWorkerContextLimits(c.officialGuide?.renderedManifest);
         const params = c.customParameters || c.custom_parameters || [];
         const roles = c.prefill ? ['prefill', 'decode'] : ['decode'];
         const roleLimits = roles.map(role => {
             const own = params.findLast(p => p.name === 'max-model-len' && p.target === role);
             const shared = params.findLast(p => p.name === 'max-model-len' && p.target === 'both');
             const config = c[role] || c.serving || {};
-            return Number(own?.value || shared?.value || config.maxModelLen || config.max_model_len || c.model?.maxModelLen || 0);
+            return Number(own?.value || shared?.value || config.maxModelLen || config.max_model_len || c.model?.maxModelLen || defaults[role] || 0);
         }).filter(v => v > 0);
         return roleLimits.length ? Math.min(...roleLimits) : 0;
     }).filter(v => v > 0);
     return limits.length ? Math.min(...limits) : 0;
+}
+
+export function fitRecommendedLengths(benchmark, limit) {
+    const point = benchmark.matrix?.[0];
+    if (!limit || benchmark.matrix?.length !== 1 || !point || Number(point.isl) + Number(point.osl) <= limit) return benchmark;
+    const { matrix } = applyBenchmarkPreset('quick');
+    return matrix[0].isl + matrix[0].osl <= limit ? { ...benchmark, matrix } : benchmark;
 }
 
 // Defaults applied when a Slice sweep is benchmarked: rising open-loop rates and a moderate interactive SLO.

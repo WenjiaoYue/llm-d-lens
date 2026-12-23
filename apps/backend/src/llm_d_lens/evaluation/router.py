@@ -527,12 +527,6 @@ def _evaluation_cases(request: EvaluationCreateRequest, artifacts: dict) -> list
         scenarios = plan.scenarios or [None]
         for scenario_ordinal, scenario in enumerate(scenarios):
             benchmark = (scenario.benchmark if scenario else plan.benchmark).model_dump(mode="json")
-            if (configuration.content.get("guideSettings") or {}).get(
-                "predictedLatencyMode"
-            ) == "slo-aware" and not benchmark.get("headers"):
-                raise ValueError(
-                    "SLO-aware evaluation requires a generated streaming workload with per-request latency budgets"
-                )
             workload_id = f"{plan.id}--{scenario.id}" if scenario else plan.id
             guide_case_id = f"guide-{ordinal + 1}-{scenario_ordinal + 1}" if scenario else f"guide-{ordinal + 1}"
             scenario_metadata = {
@@ -3238,17 +3232,7 @@ def _deployment_group_permission_targets(
             continue
 
         runtime = content.get("runtime") if isinstance(content.get("runtime"), Mapping) else {}
-        manifest_parts = [official_guide.get("renderedManifest") or ""]
-        bundle = official_guide.get("deploymentBundle")
-        if isinstance(bundle, Mapping):
-            frozen = bundle.get("frozen")
-            frozen_manifest = frozen.get("manifest") if isinstance(frozen, Mapping) else None
-            if isinstance(frozen_manifest, str) and frozen_manifest.strip():
-                manifest_parts.append(frozen_manifest)
-            for asset in bundle.get("resources") or ():
-                if isinstance(asset, Mapping) and isinstance(asset.get("content"), str):
-                    manifest_parts.append(asset["content"])
-        manifest = "\n---\n".join(part for part in manifest_parts if part.strip()) or None
+        manifest = official_guide.get("renderedManifest") or None
         storage_volume_id = runtime.get("storageVolumeId")
         explicit_namespace = requested.get(target_key) or requested.get(group_id)
         namespace = explicit_namespace or case.get("target_namespace")
@@ -4628,18 +4612,6 @@ def _token_distribution_config(
     return {"min": lo, "max": hi, "mean": mean_tokens, "std_dev": spread}
 
 
-def _streaming_api_config(api_type: str, headers: dict[str, str] | None) -> dict[str, Any]:
-    config = {"type": "chat" if api_type == "chat" else "completion", "streaming": True}
-    if headers:
-        config.update(
-            headers=dict(headers),
-            slo_unit="ms",
-            slo_ttft_header="x-llm-d-slo-ttft-ms",
-            slo_tpot_header="x-llm-d-slo-tpot-ms",
-        )
-    return config
-
-
 def _matrix_workload_yaml(
     point: WorkloadMatrixPoint,
     stages: list[ConcurrencyStage],
@@ -4652,7 +4624,6 @@ def _matrix_workload_yaml(
     api_type: str = "completion",
     ignore_eos: bool = True,
     dataset_seed: int | None = None,
-    headers: dict[str, str] | None = None,
 ) -> str:
     """Build a closed-loop inference-perf workload for one ISL/OSL matrix point."""
     data_block: dict[str, Any] = {
@@ -4662,7 +4633,6 @@ def _matrix_workload_yaml(
     }
     if dataset_seed is not None:
         data_block["seed"] = int(dataset_seed)
-    api_block = _streaming_api_config(api_type, headers)
     workload = {
         "load": {
             "type": "concurrent",
@@ -4670,7 +4640,7 @@ def _matrix_workload_yaml(
                 {"concurrency_level": stage.concurrency, "num_requests": stage.num_requests} for stage in stages
             ],
         },
-        "api": api_block,
+        "api": {"type": "chat" if api_type == "chat" else "completion", "streaming": True},
         "server": _inference_server_config(model, endpoint_url, api_key, ignore_eos=ignore_eos),
         "tokenizer": {"pretrained_model_name_or_path": tokenizer_model or model},
         "data": data_block,
@@ -4692,7 +4662,6 @@ def _shared_prefix_workload_yaml(
     api_type: str = "completion",
     ignore_eos: bool = True,
     dataset_seed: int | None = None,
-    headers: dict[str, str] | None = None,
 ) -> str:
     """Build an open-loop, shared-system-prompt inference-perf workload."""
     shared_cfg: dict[str, Any] = {
@@ -4711,7 +4680,6 @@ def _shared_prefix_workload_yaml(
     }
     if dataset_seed is not None:
         data_block["seed"] = int(dataset_seed)
-    api_block = _streaming_api_config(api_type, headers)
     workload = {
         "load": {
             "type": "poisson",
@@ -4724,7 +4692,7 @@ def _shared_prefix_workload_yaml(
             "worker_max_tcp_connections": 32,
             "request_timeout": 120,
         },
-        "api": api_block,
+        "api": {"type": "chat" if api_type == "chat" else "completion", "streaming": True},
         "server": _inference_server_config(model, endpoint_url, api_key, ignore_eos=ignore_eos),
         "tokenizer": {"pretrained_model_name_or_path": tokenizer_model or model},
         "data": data_block,
@@ -5341,25 +5309,12 @@ def _benchmark_ready(root: Path) -> bool:
     if not script.is_file():
         return False
     try:
-        lines = script.read_text(encoding="utf-8").splitlines()
-        shebang = lines[0]
+        shebang = script.read_text(encoding="utf-8").splitlines()[0]
     except (OSError, IndexError):
         return False
     if not shebang.startswith("#!"):
         return False
     interpreter = shebang[2:].strip()
-    if interpreter == "/bin/sh":
-        if len(lines) < 2 or not lines[1].startswith("'''exec' "):
-            return False
-        try:
-            command = shlex.split(lines[1].removeprefix("'''exec' "))
-        except ValueError:
-            return False
-        if len(command) != 3 or command[1:] != ["$0", "$@"]:
-            return False
-        interpreter = command[0]
-        if Path(interpreter) != current_host().venv_executable(root / ".venv", "python"):
-            return False
     if not interpreter or not Path(interpreter).exists():
         return False
     floor = _benchmark_python_floor(root)
@@ -8144,6 +8099,31 @@ async def _execute_aiperf_run(
     run["output"] = str(output)
 
 
+def _check_measured_requests(run: dict) -> str | None:
+    """Mark points with confirmed failures and no successful measured requests."""
+    errors = []
+    for point in run.get("matrix_results") or [run]:
+        stages = point.get("stage_metrics") or point.get("rate_stage_results") or []
+        summary = point.get("metrics") or {}
+        # AIPerf and auto-tune store the last stage as the point's summary.
+        # A native fixed sweep has an independent aggregate report.
+        last_stage_only = run.get("harness") == "aiperf" or point.get("ramp_facts") is not None
+        if stages and (last_stage_only or summary.get("request_count") is None):
+            reports = [stage.get("metrics") or {} for stage in stages]
+        else:
+            reports = [summary]
+        if not all(report.get("success_count") == 0 and type(report.get("failure_count")) is int for report in reports):
+            continue
+        failures = sum(report["failure_count"] for report in reports)
+        if failures > 0:
+            message = f"All {failures} measured requests failed (0 successful)."
+            if point is not run:
+                message = f"Matrix point ISL={point.get('isl')} OSL={point.get('osl')}: {message}"
+                point.update(status="failed", error=message)
+            errors.append(message)
+    return " ".join(errors) or None
+
+
 @owned_execution("benchmark")
 async def _execute(run_id: str) -> None:
     run = _get("benchmark", run_id)
@@ -8505,7 +8485,6 @@ async def _execute_owned(run_id: str) -> None:
                         api_type=run.get("api_type", "completion"),
                         ignore_eos=run.get("ignore_eos", True),
                         dataset_seed=run.get("dataset_seed"),
-                        headers=run.get("headers"),
                     ),
                     encoding="utf-8",
                 )
@@ -8565,7 +8544,6 @@ async def _execute_owned(run_id: str) -> None:
                                 api_type=run.get("api_type", "completion"),
                                 ignore_eos=run.get("ignore_eos", True),
                                 dataset_seed=pt_seed,
-                                headers=run.get("headers"),
                             ),
                             encoding="utf-8",
                         )
@@ -8611,7 +8589,6 @@ async def _execute_owned(run_id: str) -> None:
                         api_type=run.get("api_type", "completion"),
                         ignore_eos=run.get("ignore_eos", True),
                         dataset_seed=pt_seed,
-                        headers=run.get("headers"),
                     ),
                     encoding="utf-8",
                 )
@@ -8681,7 +8658,6 @@ async def _execute_owned(run_id: str) -> None:
                             api_type=run.get("api_type", "completion"),
                             ignore_eos=run.get("ignore_eos", True),
                             dataset_seed=st_seed,
-                            headers=run.get("headers"),
                         ),
                         encoding="utf-8",
                     )
@@ -8718,11 +8694,8 @@ async def _execute_owned(run_id: str) -> None:
                 run["rate_stage_results"] = rate_stages
                 run["command"] = _display_command("--workload-file-path", "<generated-autotune-shared-prefix>")
                 run["output"] = str(output)
-                run.update(
-                    status="succeeded",
-                    metrics=rate_stages[-1]["metrics"] if rate_stages else {},
-                    finished_at=_now(),
-                )
+                run["metrics"] = rate_stages[-1]["metrics"] if rate_stages else {}
+                terminal_status = "succeeded"
             else:
                 workload_path = output / "workload.yaml"
                 workload_path.write_text(
@@ -8736,7 +8709,6 @@ async def _execute_owned(run_id: str) -> None:
                         api_type=run.get("api_type", "completion"),
                         ignore_eos=run.get("ignore_eos", True),
                         dataset_seed=run.get("dataset_seed"),
-                        headers=run.get("headers"),
                     ),
                     encoding="utf-8",
                 )
@@ -8881,6 +8853,9 @@ async def _execute_owned(run_id: str) -> None:
         run["error"] = _redact_benchmark_error(_benchmark_failure_message(str(error), run))
     finally:
         terminal_finished_at = _now()
+        if terminal_status == "succeeded" and (request_error := _check_measured_requests(run)):
+            terminal_status = "failed"
+            run["error"] = request_error
         # Publish an explicit collecting signal while the record remains non-terminal.
         run["computing"] = True
         run["phase"] = "collecting"

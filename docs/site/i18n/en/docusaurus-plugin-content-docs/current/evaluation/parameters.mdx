@@ -115,6 +115,10 @@ For example, a TTFT limit of `1000` at **P99** asks for 99% of measured
 first-token latencies to be at or below one second.
 Blank latency limits mean measure only. A completed task can still fail its SLO.
 
+If every measured request at a workload point fails, Evaluation marks that point, the run
+and its workflow **Failed**, even when the benchmark process exits successfully. The report
+remains available. For partial failures, check the success rate against the configured target.
+
 ## Adjust execution resources
 
 Expand **Advanced execution settings** only when needed.

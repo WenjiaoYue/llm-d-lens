@@ -6,7 +6,7 @@ displayed_sidebar: docsSidebar
 ---
 
 **Guide** 是一套部署方案。在配置编辑器中选择方案，再通过[评估](/user-guide/evaluation)测量效果。
-**Optimized Baseline** 是默认方案，不是下拉框中的勾选项。第一次选择其他 Guide 会替换默认方案；之后只能叠加与所选 Guide 兼容的方案。选择 **Reset to baseline** 可恢复默认方案。
+首次使用建议从 **Optimized Baseline** 开始。
 
 ## 按测试目标选择
 
@@ -16,7 +16,6 @@ displayed_sidebar: docsSidebar
 | 分开处理输入和生成输出 | **PD Disaggregation** | P/D 与加速器总量相同的聚合部署 |
 | 将重复请求路由到已有缓存的实例 | **Precise Prefix Cache Routing** | 精确路由与 **Optimized Baseline** |
 | 复用设备内存放不下的前缀缓存 | **Tiered Prefix Cache** | CPU 卸载与 **HBM-only baseline** |
-| 基于训练出的单请求延迟预测路由 | **Predicted Latency Routing** | 预测延迟路由与 **Kubernetes Service**、**Optimized Baseline** |
 | 跨 worker 分布专家和 DP rank | **Wide Expert Parallelism** | Wide-EP 与加速器总量相同的聚合部署 |
 
 ## 创建 Guide 配置
@@ -75,54 +74,16 @@ displayed_sidebar: docsSidebar
 配置编辑器支持 CPU 卸载，不支持文件系统卸载。
 重复前缀都能放入设备内存时，可增加前缀组数或共享前缀长度，再观察 CPU 缓存是否有帮助。
 
-## 测试预测延迟路由
-
-1. 创建 **predicted-latency-routing** 配置。**Latency routing mode** 默认为 **Routing only**；
-   选择 **SLO-aware (allow admission rejection)** 会部署该 Guide 的流式调度器，包含
-   `latency-slo-admitter` 和 SLO 余量过滤器。
-2. 使用相同模型、副本数和 TP，添加 **optimized-baseline** 和 **kubernetes-service** 作为对照——
-   该 Guide 复用的 Pod 同样暴露了 Kubernetes Service 绕行端点。
-3. 使用 **Add matrix** 设置不同输出长度的请求，让在线延迟预测器获得足够训练样本；
-   短时压测可能仍在使用冷启动的占位模型评分。
-4. 比较实测 TTFT、吞吐量和排队压力与两个对照的差异。
-
-SLO-aware 模式下，Benchmark 步骤会要求填写每请求的 **TTFT budget** 和 **TPOT budget**（毫秒），
-并在流式请求中以 `x-llm-d-slo-ttft-ms`、`x-llm-d-slo-tpot-ms` 发送。它们是请求预算，与用于评判
-结果的 P95/P99 性能目标无关。预算需要 `inference-perf` 压测工具，并使用矩阵或共享前缀负载；
-Routing-only 配置永远不会收到这些请求头。
-
-SLO-aware 模式不代表所有超预算请求都会被拒绝。只有可丢弃请求（优先级小于 0）才可能被拒绝，
-且仅当没有端点预计能满足预算、也没有空闲或冷启动端点时才会发生；普通请求按尽力而为处理。
-仅凭 HTTP 状态码无法判定是准入拒绝。
-
-延迟预测器在 router Pod 内基于实时流量在线训练。路由器暴露相关指标时，Lens 会保存该压测窗口的
-预测 TTFT/TPOT 和路由器观测到的 TTFT/TPOT；缺失的序列显示为不可用，而不是 0。
-
-在 **Agentic** 和 Guide 组合中，SLO-aware 准入不会根据 P95 目标自动选择。需要显式允许并填写
-请求预算，方案才会选用 SLO-aware 路由配置。这不会启用自动扩缩容；除非你手动启用，Lens 也不会
-向该 Guide 的策略中加入 token-load 评分。
-
 ## 测试宽专家并行（Wide-EP）
 
-1. 创建 **wide-ep** 配置（NVIDIA：DisaggregatedSet；Intel XPU：带 EP 的 LeaderWorkerSet）。
-   Lens 根据模型权重、专家数、加速器显存和每节点空闲加速器数为各角色规划拓扑，并对 prefill 与 decode
-   的所有 Pod 做跨节点联合装箱。默认目标（**Fewest accelerators**，`wideEpObjective="min-accelerators"`）
-   依次优先最少总卡数、最少 Pod 数、最接近指南原值的 TP；**Most KV cache headroom**（`kv-headroom`）在联合装箱仍能放下时尽量增加 rank；
-   H200 上的 DeepSeek-R1 保持指南的 DP16/DP16。每个角色的 **DP/EP ranks**、**TP per rank**（仅 Intel XPU 等单 Pod 单 rank 布局可调）、
-   **ranks per pod** 与 **replicas** 可覆盖推荐值：非法或无法装箱的值会被拒绝，不能整除专家数的 rank 会给出专家分布不均警告，
-   低于显存推荐值会给出 KV 缓存紧张警告。稠密模型以及权重无法放入单卡显存预算的不可扩缩指南清单会被拒绝。
-   当硬件 profile 默认镜像早于指南所需参数时，若用户未手动指定镜像，Lens 会自动采用指南镜像。
-   在无法运行 DeepEP 和 DeepGEMM 内核的加速器（例如 A100）上，Lens 改用
-   `--all2all-backend allgather_reducescatter`，移除 DeepGEMM 并给出警告。对 Intel XPU 的 `base` 变体（单 Pod 单 rank），
-   当单节点空闲 XPU 放不下 TP8 时，Lens 会调整每 Pod 的 TP（`TP_SIZE`、`CCL_LOCAL_SIZE` 和 DRA XPU 数量；RDMA 网卡请求不变）并给出警告。
-   `xpu-ci` 变体保持固定拓扑。受 vLLM 启动时固定 DP/EP 规模限制，不支持运行中扩缩 rank；扩容请增加 **replicas**，或重新规划并重新部署。
-   执行部署 apply 前，Lens 会按实时每节点空闲加速器重新联合装箱，若已放不下则直接拦截部署。
+1. 按该方案已验证的拓扑创建 **wide-ep** 配置（NVIDIA：DisaggregatedSet DP16/DP16；
+   Intel XPU：LeaderWorkerSet TP2/TP2 with EP）。
 2. 添加加速器总量相同的聚合部署作为基线，并保留 **direct-vllm** 作为必需对照。
 3. 使用互不相同、不共享前缀的提示词并发发送，避免某个 DP rank 因前缀缓存亲和而被固定；
    使用 **Add matrix** 设置并发阶段（例如先 8/32，再 32/64 请求）。
-4. 比较各端点的负载均衡、P/D 路由决策，以及跨 worker 的 TTFT/ITL 权衡。
+4. 比较各 DP rank 的专家/负载均衡、P/D 路由决策，以及 TTFT/ITL 的权衡。
 
-校验会检查清单拓扑事实、工作负载角色发现，以及路由器和模型服务就绪状态（在 P/D 分离变体中还会检查 P/D 路由与 KV 传输），不会强制校验各 DP rank 指标的完整性或均衡性。
+校验会检查 Prefill 和 Decode 角色发现、KV 传输路径和各 rank 指标，确认结果可信。
 
 ## 保持比较条件一致
 

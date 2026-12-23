@@ -28,7 +28,7 @@ from llm_d_lens.configuration.disaggregated_set import (
 from llm_d_lens.configuration.manifest_facts import _invocation_tokens, is_model_server_container, workload_roles
 from llm_d_lens.configuration.optimization_policy import resolve_optimization_policy
 from llm_d_lens.core.exceptions import DomainError
-from llm_d_lens.deploy.providers.hardware_profile import pin_runtime_image, resolve_cluster_vllm_image, runtime_image
+from llm_d_lens.deploy.providers.hardware_profile import pin_runtime_image, resolve_cluster_vllm_image
 from llm_d_lens.hardware.registry import all_profiles
 from llm_d_lens.hardware.resolver import (
     deployment_mode,
@@ -44,7 +44,6 @@ from llm_d_lens.infrastructure.kubernetes import (
     extract_node_taints,
     is_kubelet_condition_taint,
     merge_tolerations,
-    run_kubectl,
 )
 from llm_d_lens.versions import router_pd_sidecar_image
 
@@ -53,10 +52,6 @@ from .remote_deploy import RemoteError
 
 router = APIRouter(prefix="/api/guide-planning", include_in_schema=False)
 logger = logging.getLogger(__name__)
-
-# Evaluation/Benchmark runs must stay on a fixed, comparable configuration: workload
-# autoscaling changes replica counts mid-run and invalidates the benchmark's numbers.
-AUTOSCALING_GUIDE_PREFIX = "workload-autoscaling/"
 
 
 class GuideError(Exception):
@@ -391,15 +386,11 @@ def estimate_model(model: str) -> dict:
 
 
 def normalize_guide_settings(guide: str, settings) -> dict:
-    from llm_d_lens.configuration.guide_settings import predicted_latency_mode
-
     if not isinstance(settings, dict):
         raise ValueError("Guide settings must be an object.")
-    if set(settings) - {"cacheCpuGiB", "rdmaNicCount", "routerValues", "predictedLatencyMode"}:
+    if set(settings) - {"cacheCpuGiB", "rdmaNicCount", "routerValues"}:
         raise ValueError("Unknown Guide setting.")
     result = {}
-    if "predictedLatencyMode" in settings:
-        result["predictedLatencyMode"] = predicted_latency_mode(guide, settings)
     for field in ("cacheCpuGiB", "rdmaNicCount"):
         raw = settings.get(field)
         if raw is None or str(raw).strip() == "":
@@ -645,172 +636,6 @@ def _matching_nodes_for_pod(
     return _prefer_non_control_plane_healthy_nodes(candidates)
 
 
-def _requested_model_source(requested: Mapping[str, Any]) -> str:
-    if requested.get("modelSource"):
-        return str(requested["modelSource"])
-    if requested.get("modelPath"):
-        return "shared-path"
-    if requested.get("_modelMount") or requested.get("storageVolumeId") or requested.get("modelPvcClaimName"):
-        return "auto-cache"
-    return "huggingface"
-
-
-def _has_inline_storage(documents: list[dict]) -> bool:
-    for workload in workload_roles(documents):
-        for volume in workload["pod"].get("volumes") or []:
-            if isinstance(volume, Mapping) and (volume.get("hostPath") is not None or volume.get("nfs") is not None):
-                return True
-    return False
-
-
-def _namespace_security_context(
-    documents: list[dict], requested: Mapping[str, Any]
-) -> tuple[str | None, dict[str, str]]:
-    namespace = str(requested.get("namespace") or "").strip() or None
-    labels: dict[str, str] = {}
-    source_plan = requested.get("sourcePlan")
-    for source in (
-        requested.get("namespaceLabels"),
-        source_plan.get("namespaceLabels") if isinstance(source_plan, Mapping) else None,
-    ):
-        if isinstance(source, Mapping):
-            labels.update({str(key): str(value) for key, value in source.items() if isinstance(key, str)})
-    namespace_documents = [
-        document
-        for document in documents
-        if isinstance(document, Mapping)
-        and document.get("kind") == "Namespace"
-        and isinstance(document.get("metadata"), Mapping)
-    ]
-    if namespace is None and len(namespace_documents) == 1:
-        namespace = str(namespace_documents[0]["metadata"].get("name") or "").strip() or None
-    if namespace is None:
-        observed = {
-            str((document.get("metadata") or {}).get("namespace") or "").strip()
-            for document in documents
-            if isinstance(document, Mapping) and isinstance(document.get("metadata"), Mapping)
-        }
-        observed.discard("")
-        if len(observed) == 1:
-            namespace = observed.pop()
-    for document in namespace_documents:
-        metadata = document["metadata"]
-        if namespace is not None and str(metadata.get("name") or "") != namespace:
-            continue
-        document_labels = metadata.get("labels")
-        if isinstance(document_labels, Mapping):
-            labels.update({str(key): str(value) for key, value in document_labels.items() if isinstance(key, str)})
-    return namespace, labels
-
-
-def _guide_cluster_id(request, session, body: Mapping[str, Any]) -> str | None:
-    if session is not None:
-        return session.server_id
-    cluster_id = str(body.get("clusterId") or "").strip() or None
-    if not cluster_id:
-        return None
-    from llm_d_lens.auth.access import current_principal, require_cluster_access
-
-    require_cluster_access(current_principal(request), cluster_id)
-    return cluster_id
-
-
-def _authorized_storage_cluster(request, cluster_id: str | None) -> str:
-    from llm_d_lens.auth.access import current_principal, require_cluster_access
-    from llm_d_lens.core.exceptions import ForbiddenError
-    from llm_d_lens.storage.router import _require_storage_cluster_access
-
-    if not cluster_id:
-        raise ForbiddenError("Model cache storage requires an authorized cluster")
-    principal = current_principal(request)
-    require_cluster_access(principal, cluster_id)
-    _require_storage_cluster_access(principal, cluster_id, "storage:volume:read")
-    return cluster_id
-
-
-async def _namespace_security_labels(namespace: str | None, cluster_id: str | None) -> tuple[dict[str, str], bool]:
-    if not namespace or not cluster_id:
-        return {}, True
-    from llm_d_lens.deploy.slice_capacity import is_unauthorized_result
-
-    try:
-        result = await run_kubectl(["get", "namespace", namespace, "-o", "json"], timeout=10, cluster_id=cluster_id)
-    except (OSError, TimeoutError):
-        return {}, True
-    if not result.ok:
-        if is_unauthorized_result(result):
-            raise GuideError("Cluster kubeconfig is unauthorized (401).", 401)
-        return {}, True
-    try:
-        payload = json.loads(result.stdout)
-    except (TypeError, ValueError):
-        return {}, True
-    metadata = payload.get("metadata") if isinstance(payload, Mapping) else None
-    labels = metadata.get("labels") if isinstance(metadata, Mapping) else None
-    if not isinstance(labels, Mapping):
-        return {}, True
-    return {str(key): str(value) for key, value in labels.items() if isinstance(key, str)}, False
-
-
-async def _resolve_model_mount(body: Mapping[str, Any], cluster_id: str | None, request=None) -> dict[str, Any] | None:
-    """Resolve a model-cache storage volume into inline Pod volume coordinates."""
-    from llm_d_lens.auth.access import current_principal, visible_cluster_ids
-    from llm_d_lens.deploy.slice_capacity import ClusterInventoryAuthError
-    from llm_d_lens.storage.contracts import StorageVolumePurpose, StorageVolumeStatus
-    from llm_d_lens.storage.router import _require_storage_cluster_access
-    from llm_d_lens.storage.service import StorageVolumeProvisionError, resolve_mount_source
-    from llm_d_lens.storage.store import default_store
-
-    model_source = _requested_model_source(body)
-    storage_volume_id = str(body.get("storageVolumeId") or "").strip()
-    claim_name = str(body.get("modelPvcClaimName") or "").strip()
-    if model_source != "auto-cache" or (not storage_volume_id and not claim_name):
-        return None
-    cluster_id = _authorized_storage_cluster(request, cluster_id)
-    principal = current_principal(request)
-    store = default_store()
-    if storage_volume_id:
-        volume = store.get(storage_volume_id)
-        if volume is None:
-            raise GuideError(f"Storage volume {storage_volume_id} is unavailable; regenerate the plan.", 409)
-        _require_storage_cluster_access(principal, volume.cluster_id, "storage:volume:read")
-        if volume.cluster_id != cluster_id:
-            raise GuideError(
-                f"Storage volume {storage_volume_id} belongs to a different cluster; regenerate the plan.", 409
-            )
-        if volume.status != StorageVolumeStatus.READY:
-            raise GuideError(f"Storage volume {storage_volume_id} is not ready; regenerate the plan.", 409)
-    else:
-        allowed_clusters = visible_cluster_ids(principal)
-        matches = [
-            item
-            for item in store.list()
-            if item.cluster_id == cluster_id
-            and (allowed_clusters is None or item.cluster_id in allowed_clusters)
-            and item.status == StorageVolumeStatus.READY
-            and StorageVolumePurpose.MODEL_CACHE in item.purposes
-            and (item.pvc_name or f"lens-{item.id}") == claim_name
-        ]
-        if len(matches) != 1:
-            raise GuideError(
-                f"Cached model PVC {claim_name} does not match a unique ready storage volume; regenerate the plan.",
-                409,
-            )
-        volume = matches[0]
-    _require_storage_cluster_access(principal, volume.cluster_id, "storage:volume:read")
-    try:
-        resolution = await resolve_mount_source(volume, cluster_id=cluster_id, model_source=model_source)
-    except ClusterInventoryAuthError as error:
-        raise GuideError(str(error), 401) from error
-    except (ValueError, StorageVolumeProvisionError) as error:
-        raise GuideError(str(error), 409) from error
-    return {
-        "storageVolumeId": volume.id,
-        "volumeSource": resolution.volume_source,
-        "readOnly": resolution.read_only,
-    }
-
-
 def plan_documents(
     documents: list[dict],
     model: str,
@@ -819,7 +644,6 @@ def plan_documents(
     requested: dict | None = None,
     *,
     cluster_vllm_image: str | None = None,
-    model_facts: dict | None = None,
 ) -> dict:
     requested = requested or {}
     try:
@@ -892,28 +716,16 @@ def plan_documents(
             f"{len(devices)}-card allowlist until its scope is expanded."
         )
     model_estimate = estimate_model(model)
-    model_source = _requested_model_source(requested)
+    model_source = requested.get("modelSource") or ("shared-path" if requested.get("modelPath") else "huggingface")
     host_path = str(requested.get("modelPath") or "").strip()
     if host_path and (not host_path.startswith("/") or ".." in host_path.split("/") or re.search(r"[\r\n]", host_path)):
         errors.append("Shared model path must be an absolute worker-node path without .. segments or newlines.")
-    resolved_mount = requested.get("_modelMount") if isinstance(requested.get("_modelMount"), Mapping) else None
-    mount_source = resolved_mount.get("volumeSource") if resolved_mount else None
-    if mount_source is not None and (
-        not isinstance(mount_source, Mapping) or not mount_source or set(mount_source) - {"hostPath", "nfs"}
-    ):
-        errors.append("Model cache storage source is invalid; regenerate the plan.")
-        mount_source = None
-    if mount_source is not None:
-        mount_source = deepcopy(dict(mount_source))
-    elif model_source == "auto-cache" and str(requested.get("modelPvcClaimName") or "").strip():
-        errors.append("Legacy modelPvcClaimName cannot be mounted directly; regenerate the plan with storageVolumeId.")
-    elif model_source == "auto-cache" and str(requested.get("storageVolumeId") or "").strip():
-        errors.append("Model cache storage volume was not resolved; regenerate the plan.")
+    pvc_name = str(requested.get("modelPvcClaimName") or "").strip()
+    uses_pvc = model_source == "auto-cache" and bool(pvc_name)
     model_argument = "/model-cache" if model_source == "shared-path" and host_path else model
     dual = requested.get("guide") == "pd-disaggregation"
     fixed_topology = requested.get("guide") == "wide-ep"
-    has_dual_roles = dual or {"prefill", "decode"}.issubset({workload["role"] for workload in workloads})
-    claims, tp_by_role, dp_by_role, guide_by_role, planned_by_role = {}, {}, {}, {}, {}
+    claims, tp_by_role, guide_by_role, planned_by_role = {}, {}, {}, {}
     guide_replicas = planned_replicas = accelerators_per_replica = cpu_per_replica = memory_per_replica = (
         nic_requests
     ) = 0
@@ -929,9 +741,7 @@ def plan_documents(
         target[key] = value
 
     def selected_value(role, suffix, flat):
-        return float(
-            requested.get(role + suffix) or (requested.get(flat) if role == "serving" or not has_dual_roles else 0) or 0
-        )
+        return float(requested.get(role + suffix) or (requested.get(flat) if role == "serving" or not dual else 0) or 0)
 
     unverified_device_classes: set[str] = set()
     for document_index, document in enumerate(documents):
@@ -1040,103 +850,6 @@ def plan_documents(
         if template_accelerators:
             claims[role] = max(claims.get(role, 0), template_accelerators)
 
-    # Clusters on the device plugin (no DRA inventory) still publish the model and per-card memory as
-    # feature-discovery node labels named by the hardware profile.
-    label_model, label_memory = "", 0.0
-    if profile:
-        memory_labels = profile.planning.node_memory
-        for node in (cluster or {}).get("nodes", []):
-            labels = node.get("labels") or {}
-            label_model = label_model or next(
-                (str(labels[key]) for key in profile.planning.model_label_keys if labels.get(key)), ""
-            )
-            per_device = labels.get(memory_labels.get("per_device_label", ""), "")
-            if not label_memory and str(per_device).isdecimal():
-                label_memory = quantity_number(f"{per_device}{memory_labels.get('unit', '')}")
-    reported = cluster_accel.get("memoryGiB") or label_memory or machine_accel.get("memoryGiB") or 0
-    accelerator_model = cluster_accel.get("model") or label_model or machine_accel.get("model") or ""
-    accelerator_memory = reported or next(
-        (
-            entry["gib"]
-            for registered in all_profiles()
-            for entry in registered.planning.memory_models
-            if re.search(entry["pattern"], accelerator_model, re.IGNORECASE)
-        ),
-        0,
-    )
-    memory_source = "cluster-reported" if reported else "known-model-fallback" if accelerator_memory else None
-    if memory_source == "known-model-fallback":
-        warnings.append(
-            f"Accelerator memory was not reported by DRA; using the known {accelerator_memory} GiB "
-            f"capacity for {accelerator_model}."
-        )
-    wide_ep_plan = None
-    if fixed_topology:
-        from llm_d_lens.deploy.providers.wide_ep import _release, plan_wide_ep_topology
-
-        def repository(image: str) -> str:
-            name = image.split("@")[0]
-            return name.rsplit(":", 1)[0] if ":" in name.rsplit("/", 1)[-1] else name
-
-        guide_images = {
-            str(container.get("image") or "")
-            for workload in workloads
-            for container in workload["pod"].get("containers", [])
-            if is_model_server_container(container)
-        }
-        newer = [
-            candidate
-            for candidate in guide_images
-            if resolved_model_image
-            and not explicit_override
-            and repository(candidate) == repository(resolved_model_image)
-            and _release(candidate)
-            and _release(resolved_model_image)
-            and _release(candidate) > _release(resolved_model_image)
-        ]
-        if newer:
-            # Wide-EP flags need the Guide's newer release of the same runtime image.
-            warnings.append(
-                f"Using the Guide's runtime image {max(newer, key=_release)} instead of the older "
-                f"{resolved_model_image}, which lacks the Wide-EP flags."
-            )
-            resolved_model_image = max(newer, key=_release)
-
-        def node_count(values: dict) -> int | None:
-            counts = [values.get(profile.id)] if profile else list(values.values())
-            if any(count is None for count in counts):
-                return None
-            count = sum(counts)
-            return min(count, len(devices)) if devices else count
-
-        wide_ep_nodes = [
-            {
-                "name": node.get("name"),
-                "capacity": node_count(node.get("accelerators") or {}),
-                "free": node_count(node.get("freeAccelerators") or {}) if node.get("freeAccelerators") else None,
-            }
-            for node in (cluster or {}).get("nodes", [])
-            if not target_node or node.get("name") == target_node
-        ]
-        wide_ep_plan = plan_wide_ep_topology(
-            workloads,
-            documents=documents,
-            claim_counts=claims,
-            model=model,
-            facts=model_facts,
-            profile=profile,
-            accelerator_model=accelerator_model,
-            accelerator_memory=accelerator_memory,
-            available=available,
-            nodes=wide_ep_nodes,
-            resource_basis=basis,
-            image=resolved_model_image,
-            requested=requested,
-            replace=replace,
-            errors=errors,
-            warnings=warnings,
-        )
-
     for workload in workloads:
         spec = workload["spec"]
         role = workload["role"]
@@ -1179,18 +892,19 @@ def plan_documents(
                     secret = entry.get("valueFrom", {}).get("secretKeyRef", {})
                     if secret.get("name") == "llm-d-hf-token":
                         secret["optional"] = True
-                if host_path or mount_source:
+                if host_path or uses_pvc:
                     volumes = pod.setdefault("volumes", [])
                     volume = next((value for value in volumes if value.get("name") == "model-cache"), None)
                     if volume is None:
                         volume = {"name": "model-cache"}
                         volumes.append(volume)
-                    for key in ("hostPath", "nfs", "persistentVolumeClaim"):
-                        volume.pop(key, None)
-                    if mount_source is not None:
-                        volume.update(deepcopy(mount_source))
-                    else:
-                        volume.update({"hostPath": {"path": host_path, "type": "DirectoryOrCreate"}})
+                    volume.pop("hostPath", None)
+                    volume.pop("persistentVolumeClaim", None)
+                    volume.update(
+                        {"persistentVolumeClaim": {"claimName": pvc_name}}
+                        if uses_pvc
+                        else {"hostPath": {"path": host_path, "type": "DirectoryOrCreate"}}
+                    )
                     mounts = container.setdefault("volumeMounts", [])
                     if not any(value.get("name") == "model-cache" for value in mounts):
                         mounts.append(
@@ -1336,23 +1050,16 @@ def plan_documents(
             for container_index, container in enumerate(workload["pod"].get("containers", [])):
                 if not is_model_server_container(container):
                     continue
-                selected = [
-                    item for item in overrides if item["target"] in {"both", role if has_dual_roles else "decode"}
-                ]
+                selected = [item for item in overrides if item["target"] in {"both", role if dual else "decode"}]
                 before = deepcopy(container)
                 tp = selected_value(role, "TensorParallelSize", "tensorParallelSize")
                 if fixed_topology:
-                    from llm_d_lens.configuration.manifest_facts import (
-                        manifest_data_parallel_size,
-                        manifest_tensor_parallel_size,
-                    )
+                    from llm_d_lens.configuration.manifest_facts import manifest_tensor_parallel_size
 
                     source_tp = manifest_tensor_parallel_size(container)
                     if tp and tp != source_tp:
                         errors.append(f"Wide-EP requires {role} TP={source_tp} in the selected source topology.")
                     tp_by_role[role] = tensor_parallel = source_tp
-                    with contextlib.suppress(ValueError):
-                        dp_by_role[role] = manifest_data_parallel_size(workload, container)
                     tp = 0
                 if profile and tp > 0:
                     for group in ("limits", "requests"):
@@ -1420,15 +1127,26 @@ def plan_documents(
         errors.append(
             f"Requested TP={tensor_parallel}, but the selected Guide has no usable DRA ResourceClaimTemplate."
         )
+    reported = cluster_accel.get("memoryGiB") or machine_accel.get("memoryGiB") or 0
+    accelerator_model = cluster_accel.get("model") or machine_accel.get("model") or ""
+    accelerator_memory = reported or next(
+        (
+            entry["gib"]
+            for registered in all_profiles()
+            for entry in registered.planning.memory_models
+            if re.search(entry["pattern"], accelerator_model, re.IGNORECASE)
+        ),
+        0,
+    )
+    memory_source = "cluster-reported" if reported else "known-model-fallback" if accelerator_memory else None
+    if memory_source == "known-model-fallback":
+        warnings.append(
+            f"Accelerator memory was not reported by DRA; using the known {accelerator_memory} GiB "
+            f"capacity for {accelerator_model}."
+        )
     weight_memory = model_estimate["estimatedWeightMemoryGiB"]
     recommended_tp = (
-        None
-        if fixed_topology
-        else (
-            max(1, math.ceil(weight_memory / (accelerator_memory * 0.9)))
-            if weight_memory and accelerator_memory
-            else None
-        )
+        max(1, math.ceil(weight_memory / (accelerator_memory * 0.9))) if weight_memory and accelerator_memory else None
     )
     if recommended_tp:
         roles = ("prefill", "decode") if dual else ("serving",)
@@ -1449,7 +1167,7 @@ def plan_documents(
                     f"Estimated model weight memory {weight_memory} GiB exceeds {label}={role_tp} "
                     f"accelerator memory {accelerator_memory * float(role_tp)} GiB."
                 )
-    elif not wide_ep_plan:
+    else:
         warnings.append(model_estimate["assumption"])
     runtime_class = runtime_class_for_accelerator(cluster, requested.get("accelerator", ""))
     if runtime_class:
@@ -1497,17 +1215,15 @@ def plan_documents(
     demand = validate_manifest_capacity(documents, available, basis, errors)
     if cluster and not cluster.get("preflightPassed"):
         errors.append("Kubernetes preflight did not pass.")
-    if mount_source is not None:
-        source = {
-            "mode": model_source,
-            "storageVolumeId": resolved_mount.get("storageVolumeId"),
-            **deepcopy(mount_source),
-            "id": model,
-        }
-    elif host_path:
-        source = {"mode": model_source, "path": host_path, "id": model}
-    else:
-        source = {"mode": "huggingface", "id": model}
+    source = (
+        {"mode": model_source, "path": host_path, "id": model}
+        if host_path
+        else (
+            {"mode": model_source, "pvcClaimName": pvc_name, "id": model}
+            if uses_pvc
+            else {"mode": "huggingface", "id": model}
+        )
+    )
     return {
         "documents": documents,
         "planningPatch": patches,
@@ -1521,7 +1237,6 @@ def plan_documents(
             "plannedReplicas": planned_replicas or guide_replicas or None,
             "tensorParallelSize": tensor_parallel,
             "tensorParallelSizeByRole": tp_by_role,
-            "dataParallelSizeByRole": dp_by_role,
             "guideReplicasByRole": guide_by_role,
             "plannedReplicasByRole": planned_by_role,
             "acceleratorsPerReplica": accelerators_per_replica,
@@ -1541,8 +1256,6 @@ def plan_documents(
             "recommendedTensorParallelSize": recommended_tp,
             "maxRecommendedReplicas": math.floor(available / (recommended_tp or tensor_parallel)),
             "requestedAccelerators": demand,
-            "runtimeImage": resolved_model_image,
-            "wideEp": wide_ep_plan,
         },
     }
 
@@ -1665,11 +1378,9 @@ async def source_preview(request: Request, body: dict):
             if not cluster_id and body.get("clusterSessionId"):
                 with contextlib.suppress(ValueError):
                     cluster_id = require_active_session(body["clusterSessionId"]).server_id
-            fallback_image = resolve_cluster_vllm_image(cluster_id) or runtime_image(
-                accelerator=(body.get("guideSelection") or {}).get("accelerator") or unit.get("accelerator")
-            )
-            if fallback_image:
-                unit["runtimeImage"] = fallback_image
+            cluster_vllm_image = resolve_cluster_vllm_image(cluster_id)
+            if cluster_vllm_image:
+                unit["runtimeImage"] = cluster_vllm_image
         rendered = await render_unit(root, inventory, unit)
         return {**rendered, "optimizations": rendered_optimizations(rendered["documents"], inventory["commit"])}
 
@@ -1911,11 +1622,6 @@ async def prepare(request: Request):
     body = await request.json()
     if not all(isinstance(body.get(key), str) and body[key].strip() for key in ("guide", "accelerator", "modelServer")):
         return JSONResponse({"error": "Guide, accelerator and model server are required"}, status_code=400)
-    if str(body.get("guide") or "").startswith(AUTOSCALING_GUIDE_PREFIX):
-        return JSONResponse(
-            {"error": "Workload autoscaling Guides are not available for Evaluation/Benchmark runs."},
-            status_code=400,
-        )
     try:
         manifest = await load_manifests(request, body)
         documents = [document for document in yaml.safe_load_all(manifest["rendered"]) if isinstance(document, dict)]
@@ -1954,17 +1660,9 @@ async def prepare(request: Request):
     "/plan",
     summary="Render a configuration from selected Guide inputs",
     description=(
-        "Render official, local or remote Guide inputs and validate resource and runtime settings. "
-        "predicted-latency-routing accepts guideSettings.predictedLatencyMode (routing-only by default, "
-        "or slo-aware). Optional "
+        "Render official, local or remote Guide inputs and validate resource and runtime settings. Optional "
         "disaggregatedSet selects slices, placementPolicy and soft sliceRouting. Official expectedSourceCommit "
-        "rejects source drift. For wide-ep, Lens sizes per-role DP/EP ranks from model weights, expert count, "
-        "accelerator memory and free accelerators per node, choosing the fewest cards then pods by default "
-        "(wideEpObjective kv-headroom picks the most ranks that fit). Per-role overrides: "
-        "{role}DataParallelSize, {role}WideEpTensorParallelSize, {role}WideEpRanksPerPod and "
-        "{role}WideEpReplicas; invalid or unplaceable values return errors. summary.wideEp reports ranks, "
-        "TP, pods, accelerators and per-pod node placement; dense models are rejected. "
-        "Returns rendered manifests, saved Router inputs and workloadSummary; DS plans with "
+        "rejects source drift. Returns rendered manifests, saved Router inputs and workloadSummary; DS plans with "
         "a cluster session also return sliceCapacity, per-placement Slice ceilings for the rendered roles (an "
         "estimate, null when inventory is unavailable). This is a reusable configuration, not an executable "
         "reviewed deployment plan. No Kubernetes resources are created. "
@@ -2009,16 +1707,11 @@ async def plan_resources(request: Request, body: dict):
         )
         if not all((guide, accelerator, model_server, model)):
             return finish({"error": "Guide, accelerator, model server, and model are required"}, 400)
-        if guide.startswith(AUTOSCALING_GUIDE_PREFIX):
-            return finish(
-                {"error": "Workload autoscaling Guides are not available for Evaluation/Benchmark runs."}, 400
-            )
         environment = body.get("environment") or {}
         mode = environment.get("kubernetesMode")
         mode = mode if mode in {"auto", "required", "disabled"} else "auto"
         session_id = str(body.get("clusterSessionId") or "").strip()
         session = await validate_planning_session(request, session_id) if session_id else None
-        effective_cluster_id = _guide_cluster_id(request, session, body)
         cluster_vllm_image = resolve_cluster_vllm_image(session.server_id if session is not None else None)
         remote = (
             await discover_remote_environment(environment.get("target"), environment.get("credentials"))
@@ -2048,24 +1741,10 @@ async def plan_resources(request: Request, body: dict):
         machine = remote["machine"] if remote else await machine_profile(not detected_cluster)
         if (detected_cluster or {}).get("accelerator"):
             machine = dict(machine, accelerator=detected_cluster["accelerator"])
-        model_mount = await measure("model_storage", _resolve_model_mount(body, effective_cluster_id, request))
-        if model_mount is not None:
-            body["_modelMount"] = model_mount
         render_started = time.monotonic()
         documents = [document for document in yaml.safe_load_all(manifest["rendered"]) if document]
-        model_facts = None
-        if guide == "wide-ep":
-            from llm_d_lens.deploy.providers.wide_ep import fetch_wide_ep_model_facts
-
-            model_facts = await measure("model_facts", fetch_wide_ep_model_facts(model))
         planned = plan_documents(
-            documents,
-            model,
-            machine,
-            detected_cluster,
-            body,
-            cluster_vllm_image=cluster_vllm_image,
-            model_facts=model_facts,
+            documents, model, machine, detected_cluster, body, cluster_vllm_image=cluster_vllm_image
         )
         try:
             body, optimization_decisions = resolve_optimization_policy(body, planned["documents"])
@@ -2182,26 +1861,6 @@ async def plan_resources(request: Request, body: dict):
             except (ValueError, TypeError) as error:
                 planned["validation"]["errors"].append(str(error))
         validate_disaggregated_sets(planned["documents"], ds_settings)
-        if _has_inline_storage(planned["documents"]):
-            from .placement_preflight import pod_security_preflight
-
-            target_namespace, planned_namespace_labels = _namespace_security_context(planned["documents"], body)
-            if effective_cluster_id is not None:
-                actual_namespace_labels, namespace_labels_unreadable = await measure(
-                    "pod_security", _namespace_security_labels(target_namespace, effective_cluster_id)
-                )
-            else:
-                actual_namespace_labels, namespace_labels_unreadable = {}, True
-            security = pod_security_preflight(
-                planned["documents"],
-                namespace=target_namespace,
-                namespace_labels=actual_namespace_labels,
-                planned_namespace_labels=planned_namespace_labels,
-                namespace_labels_unreadable=namespace_labels_unreadable,
-            )
-            for error in security["errors"]:
-                planned["validation"]["errors"].append(str(error.get("message") or error))
-            planned["validation"]["warnings"].extend(str(item) for item in security["warnings"])
         facts = workload_summary(planned["documents"])
         planned["summary"]["requestedAccelerators"] = validate_manifest_capacity(
             planned["documents"],
@@ -2215,14 +1874,9 @@ async def plan_resources(request: Request, body: dict):
         bundle = None
         if not validation["errors"]:
             settings = normalize_guide_settings(guide, body.get("guideSettings", {}))
-            modelserver_workloads = [
-                workload
-                for workload in workload_roles(planned["documents"])
-                if any(is_model_server_container(container) for container in workload["pod"].get("containers", []))
-            ]
             servers = [
                 container
-                for workload in modelserver_workloads
+                for workload in workload_roles(planned["documents"])
                 for container in workload["pod"].get("containers", [])
                 if is_model_server_container(container)
             ]
@@ -2247,13 +1901,6 @@ async def plan_resources(request: Request, body: dict):
                         prefix_routing=body.get("prefixRouting"),
                         slice_routing=ds_settings.get("sliceRouting", "inherit"),
                         precise_routing=precise_composed,
-                        modelserver_pod=modelserver_workloads[0]["pod"] if modelserver_workloads else None,
-                        **(
-                            {"latency_mode": settings["predictedLatencyMode"]}
-                            if "predictedLatencyMode" in settings
-                            else {}
-                        ),
-                        router_target_ports=(planned["summary"].get("wideEp") or {}).get("routerTargetPorts"),
                     ),
                 )
             except (TypeError, ValueError) as error:

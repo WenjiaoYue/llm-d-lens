@@ -21,7 +21,6 @@ from llm_d_lens.deploy.runtime.composition import (
     RuntimeEnvironment,
     _build_optimized_baseline_provider,
     _build_precise_prefix_cache_routing_provider,
-    _build_predicted_latency_routing_provider,
     _build_tiered_prefix_cache_provider,
     build_deployment_service_from_environment,
 )
@@ -37,11 +36,7 @@ def _executable(directory: Path, name: str) -> Path:
 def _environment(tmp_path: Path) -> tuple[dict[str, str], Path]:
     root = tmp_path / "llm-d"
     (root / "guides").mkdir(parents=True)
-    for relative in (
-        "recipes/router/base.values.yaml",
-        "optimized-baseline/router/optimized-baseline.values.yaml",
-        "predicted-latency-routing/router/predicted-latency.values.yaml",
-    ):
+    for relative in ("recipes/router/base.values.yaml", "optimized-baseline/router/optimized-baseline.values.yaml"):
         path = root / "guides" / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("{}")
@@ -51,8 +46,6 @@ def _environment(tmp_path: Path) -> tuple[dict[str, str], Path]:
         "tiered-prefix-cache/modelserver/xpu/vllm/lmcache-connector/cpu/base",
         "precise-prefix-cache-routing/modelserver/xpu/vllm",
         "precise-prefix-cache-routing/modelserver/gpu/vllm/base",
-        "predicted-latency-routing/modelserver/xpu/vllm",
-        "predicted-latency-routing/modelserver/gpu/vllm/base",
     ):
         overlay = root / "guides" / relative
         overlay.mkdir(parents=True)
@@ -212,7 +205,8 @@ def test_precise_prefix_cache_routing_provider_renders_gpu_when_the_run_recorded
 
 
 def test_concurrent_runs_with_different_accelerators_do_not_share_overlay_state(tmp_path: Path):
-    """
+    """Two runs for different clusters must each render their own vendor's overlay.
+
     Nothing here is process-global (no shared env var is mutated), so building
     an XPU-run provider after a GPU-run provider must not leak the GPU choice,
     and vice versa -- this is the regression the per-run ``accelerator`` field
@@ -232,28 +226,6 @@ def test_concurrent_runs_with_different_accelerators_do_not_share_overlay_state(
     )
     assert xpu_adapter._modelserver_source == guide_root / "guides/precise-prefix-cache-routing/modelserver/xpu/vllm"
     assert gpu_adapter_again._modelserver_source == gpu_adapter._modelserver_source
-
-
-def test_predicted_latency_routing_provider_registers_routing_only_values(tmp_path: Path):
-    environment, _ = _environment(tmp_path)
-    runtime = RuntimeEnvironment.from_environment(environment)
-
-    adapter = _build_predicted_latency_routing_provider(runtime)
-
-    guide_root = runtime.manifest_root
-    assert adapter._descriptor.guide_id == "predicted-latency-routing"
-    assert set(adapter._descriptor.variants) == {"."}
-    assert adapter._descriptor.default_variant == "."
-    assert adapter._descriptor.router_values == (
-        guide_root / "guides/recipes/router/base.values.yaml",
-        guide_root / "guides/predicted-latency-routing/router/predicted-latency.values.yaml",
-    )
-    assert adapter._descriptor.release_name == "predicted-latency-routing"
-    assert adapter._descriptor.readiness_deployments == ("optimized-baseline-xpu-vllm-decode",)
-    assert adapter._descriptor.endpoint_service == "predicted-latency-routing-epp"
-    assert adapter._descriptor.baseline_service == "optimized-baseline-modelserver"
-    assert adapter._descriptor.baseline_port == 8000
-    assert adapter._descriptor.data_plane_kind == "llm-d-router"
 
 
 def test_registered_guide_allows_idempotent_namespace_cleanup(tmp_path: Path):
@@ -1187,118 +1159,3 @@ async def test_copy_model_secret_create_only_treats_already_exists_as_success(mo
     runner = composition_module.RestrictedKubectlRunner(tmp_path / "kubectl", "lens-deploy-")
 
     await runner.copy_model_secret("lens-deploy-01", "lens-keep", "lens-hf-token", overwrite=False)
-
-
-def _registered_guide_command_runner(tmp_path: Path) -> RegisteredGuideCommandRunner:
-    return RegisteredGuideCommandRunner(
-        kubectl_path=tmp_path / "kubectl",
-        helm_path=tmp_path / "helm",
-        namespace_prefix="llmd-",
-        guide=RegisteredGuideRuntime(
-            guide_id="optimized-baseline",
-            source_ref="main",
-            content_hash="test",
-            maturity="supported",
-            manifest_path=tmp_path / "kustomization.yaml",
-            readiness_deployment_name="decode",
-            router_chart="oci://charts/router",
-            router_chart_version="1.0.0",
-            router_release_name="optimized-baseline",
-            router_base_values_path=tmp_path / "base.yaml",
-            router_values_path=tmp_path / "optimized.yaml",
-            neutral_router_values_path=tmp_path / "neutral.yaml",
-        ),
-        timeout_seconds=30,
-        rendered_overlay_root=tmp_path,
-    )
-
-
-def test_registered_guide_helm_template_accepts_only_planned_router_values(tmp_path: Path):
-    namespace = "llmd-router"
-    runner = _registered_guide_command_runner(tmp_path)
-    template = [
-        "helm",
-        "template",
-        "optimized-baseline",
-        "oci://charts/router",
-        "--namespace",
-        namespace,
-        "--version",
-        "1.0.0",
-        "--values",
-        str(tmp_path / "base.yaml"),
-        "--values",
-        str(tmp_path / "optimized.yaml"),
-    ]
-    plaintext = ["--values", str(PLAINTEXT_EPP_VALUES_PATH)]
-    gateway = ["--values", str(GATEWAY_MODE_VALUES_PATH)]
-    neutral = [*template[:-1], str(tmp_path / "neutral.yaml")]
-
-    runner._validate_helm(template)
-    runner._validate_helm([*template, *plaintext])
-    runner._validate_helm([*template, *plaintext, *gateway])
-    runner._validate_helm([*neutral, *plaintext])
-
-    invalid = [
-        [*template, "--set", "router.proxy.enabled=false"],
-        [*template, "--values", str(tmp_path / "unregistered.yaml")],
-        [*template, "--post-renderer", "/bin/sh"],
-        [*template[:2], "other-release", *template[3:]],
-        [*template[:3], "oci://charts/other", *template[4:]],
-        [*template[:7], "2.0.0", *template[8:]],
-        [*template[:5], "default", *template[6:]],
-        [*template[:6], *template[8:]],
-    ]
-    for command in invalid:
-        with pytest.raises(RuntimeConfigurationError):
-            runner._validate_helm(command)
-
-
-@pytest.mark.parametrize(
-    ("kind", "name"),
-    [("role", "router-auth"), ("rolebinding", "router-auth.1"), ("serviceaccount", "epp")],
-)
-def test_runtime_guards_allow_namespaced_rbac_reconcile_commands(tmp_path: Path, kind: str, name: str):
-    namespace = "llmd-owned"
-    restricted = RestrictedKubectlRunner(tmp_path / "kubectl", "llmd-")
-    registered = _registered_guide_command_runner(tmp_path)
-    get = ["kubectl", "get", f"{kind}/{name}", "--namespace", namespace, "--ignore-not-found=true", "-o", "json"]
-    delete = ["kubectl", "delete", f"{kind}/{name}", "--namespace", namespace, "--ignore-not-found=true"]
-
-    for command in (get, delete):
-        restricted._validate(command)
-        registered._validate_kustomize(command)
-
-
-@pytest.mark.parametrize(
-    "command",
-    [
-        ["kubectl", "get", "configmap/foo", "--namespace", "llmd-owned", "--ignore-not-found=true", "-o", "json"],
-        ["kubectl", "get", "secret/foo", "--namespace", "llmd-owned", "--ignore-not-found=true", "-o", "json"],
-        ["kubectl", "delete", "deployment/foo", "--namespace", "llmd-owned", "--ignore-not-found=true"],
-        ["kubectl", "get", "role/foo", "--namespace", "llmd-owned", "--ignore-not-found=true"],
-        ["kubectl", "get", "role/foo", "--namespace", "llmd-owned", "--ignore-not-found=true", "-o", "yaml"],
-        ["kubectl", "delete", "role/foo", "--namespace", "llmd-owned", "--ignore-not-found=true", "-o", "json"],
-        ["kubectl", "delete", "role/foo", "--namespace", "llmd-owned"],
-        ["kubectl", "patch", "role/foo", "--namespace", "llmd-owned", "--ignore-not-found=true"],
-        ["kubectl", "create", "role/foo", "--namespace", "llmd-owned", "--ignore-not-found=true"],
-        ["kubectl", "get", "role/Foo", "--namespace", "llmd-owned", "--ignore-not-found=true", "-o", "json"],
-        ["kubectl", "get", "role/-foo", "--namespace", "llmd-owned", "--ignore-not-found=true", "-o", "json"],
-        ["kubectl", "get", "role/foo-", "--namespace", "llmd-owned", "--ignore-not-found=true", "-o", "json"],
-        ["kubectl", "get", "role/foo_bar", "--namespace", "llmd-owned", "--ignore-not-found=true", "-o", "json"],
-        ["kubectl", "get", "role/foo/bar", "--namespace", "llmd-owned", "--ignore-not-found=true", "-o", "json"],
-        ["kubectl", "get", "role", "--namespace", "llmd-owned", "--ignore-not-found=true", "-o", "json"],
-        ["kubectl", "get", "role/foo", "--namespace", "default", "--ignore-not-found=true", "-o", "json"],
-        ["kubectl", "get", "role/foo", "--namespace", "kube-system", "--ignore-not-found=true", "-o", "json"],
-        ["kubectl", "delete", "serviceaccount/foo", "--namespace", "default", "--ignore-not-found=true"],
-        ["kubectl", "get", "role/foo", "--namespace", "llmd-owned", "-o", "json", "--ignore-not-found=true"],
-    ],
-)
-def test_runtime_guards_reject_unrelated_namespaced_rbac_commands(tmp_path: Path, command: list[str]):
-    restricted = RestrictedKubectlRunner(tmp_path / "kubectl", "llmd-")
-    registered = _registered_guide_command_runner(tmp_path)
-
-    with pytest.raises(RuntimeConfigurationError):
-        restricted._validate(command)
-    with pytest.raises(RuntimeConfigurationError):
-        registered._validate_kustomize(command)

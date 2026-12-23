@@ -7,8 +7,7 @@ displayed_sidebar: docsSidebar
 
 A **Guide** is a deployment recipe. Choose one in the configuration editor,
 then run an [evaluation](/user-guide/evaluation) to measure it.
-**Optimized Baseline** is the default, not a checkbox. Choose another Guide to replace it;
-subsequent choices must be compatible with the selected Guide. Use **Reset to baseline** to start over.
+Start with **Optimized Baseline** before testing a more specialized option.
 
 ## Choose the experiment
 
@@ -18,7 +17,6 @@ subsequent choices must be compatible with the selected Guide. Use **Reset to ba
 | Separate input processing from token generation | **PD Disaggregation** | P/D versus an aggregated deployment with the same accelerator budget |
 | Route repeated prompts to instances that cache them | **Precise Prefix Cache Routing** | Precise versus **Optimized Baseline** |
 | Reuse cached prefixes that no longer fit in device memory | **Tiered Prefix Cache** | CPU offload versus **HBM-only baseline** |
-| Route on a trained per-request latency predictor | **Predicted Latency Routing** | Predicted latency versus **Kubernetes Service** and **Optimized Baseline** |
 | Distribute experts and DP ranks across workers | **Wide Expert Parallelism** | Wide-EP versus an aggregated deployment with the same accelerator budget |
 
 ## Create a Guide configuration
@@ -81,68 +79,18 @@ The configuration editor supports CPU offload, not filesystem offload.
 If the repeated prefixes already fit in device memory, increase the prefix groups
 or shared-prefix length to test whether CPU caching helps under pressure.
 
-## Test predicted latency routing
-
-1. Create a **predicted-latency-routing** configuration. **Latency routing mode** defaults to
-   **Routing only**. Choose **SLO-aware (allow admission rejection)** to deploy the guide's
-   streaming scheduler with `latency-slo-admitter` and the SLO-headroom filter.
-2. Add **optimized-baseline** and **kubernetes-service** as comparisons using the same model,
-   replicas and TP — the guide's own pods also expose the Kubernetes Service bypass.
-3. Use **Add matrix** with varying output lengths so the online latency predictor sees enough
-   training samples; short bursts may still be scored by its cold-start placeholder model.
-4. Compare measured TTFT, throughput and queue pressure against both comparisons.
-
-In SLO-aware mode the Benchmark step asks for per-request **TTFT budget** and **TPOT budget**
-(milliseconds), sent as `x-llm-d-slo-ttft-ms` and `x-llm-d-slo-tpot-ms` on streaming requests.
-These are request budgets, separate from the P95/P99 performance targets used to judge results.
-Budgets require the `inference-perf` harness with a matrix or shared-prefix workload. Routing-only
-configurations never receive them.
-
-SLO-aware mode does not mean every over-budget request is rejected. Only sheddable requests
-(priority below 0) can be rejected, and only when no endpoint is predicted to meet the budget and
-none is idle or cold. Standard requests are served best effort. An HTTP status alone does not
-identify an admission rejection.
-
-The latency predictor trains online from live traffic inside the router pod. When the router
-exposes them, Lens saves predicted TTFT/TPOT and router-observed TTFT/TPOT for the benchmark
-window. Missing series are shown as unavailable, never as zero.
-
-In **Agentic** and Guide composition, SLO-aware admission is never chosen from a P95 target. Allow
-it explicitly and enter the request budgets; the plan then selects the SLO-aware router values.
-This does not enable autoscaling, and Lens does not add token-load scoring to the Guide's policy
-unless you enable it.
-
 ## Test wide expert parallelism
 
-1. Create a **wide-ep** configuration (NVIDIA: DisaggregatedSet; Intel XPU: LeaderWorkerSet with EP).
-   Lens sizes each role's topology from the model weights, expert count, accelerator memory and
-   per-node free accelerators, packing prefill and decode Pods jointly across worker nodes. By
-   default (**Fewest accelerators**, `wideEpObjective="min-accelerators"`) it picks the fewest
-   total cards, then fewest Pods, then TP closest to the Guide; **Most KV cache headroom**
-   (`kv-headroom`) grows ranks while joint placement still fits; DeepSeek-R1 on H200 keeps the
-   Guide's DP16/DP16. Per-role **DP/EP ranks**, **TP per rank** (on one-rank-per-Pod layouts such
-   as Intel XPU), **ranks per pod** and **replicas** override the recommendation: invalid or
-   unplaceable values are rejected, ranks that do not divide the experts warn about uneven expert
-   placement, and ranks below the memory recommendation warn about tight KV cache. Dense models
-   and unscalable Guide manifests whose weights cannot fit per-card memory are rejected. When the
-   profile's default image predates flags in the Guide, Lens adopts the Guide's runtime image
-   unless you set one explicitly. On accelerators that cannot run DeepEP and DeepGEMM kernels (for
-   example A100), Lens switches to `--all2all-backend allgather_reducescatter`, removes DeepGEMM
-   and reports a warning. For the Intel XPU `base` variant (one rank per Pod), Lens varies TP per
-   Pod (`TP_SIZE`, `CCL_LOCAL_SIZE` and the DRA XPU count; the RDMA NIC request is unchanged) when
-   TP8 cannot fit free per-node XPUs and reports a warning. The `xpu-ci` variant keeps its fixed
-   topology. Runtime rank scaling is not supported because vLLM fixes DP/EP world size at startup;
-   scale out with **replicas** or replan and redeploy. Before applying manifests, Lens rechecks
-   joint Pod placement against live free accelerators and blocks deployment if Pods no longer fit.
+1. Create a **wide-ep** configuration at this guide's validated topology (NVIDIA: DisaggregatedSet
+   DP16/DP16; Intel XPU: LeaderWorkerSet TP2/TP2 with EP).
 2. Add an aggregated baseline using the same total accelerator budget, and keep **direct-vllm**
    as the required comparison.
 3. Use distinct, non-shared-prefix prompts sent concurrently so no single DP rank is pinned by
    prefix-cache affinity. Use **Add matrix** with concurrency stages (for example 8/32, then 32/64 requests).
-4. Compare endpoint load balance, P/D routing decisions, and the TTFT/ITL trade-off across workers.
+4. Compare per-rank expert/load balance, P/D routing decisions, and the TTFT/ITL trade-off across DP ranks.
 
-Validation checks manifest topology facts, workload role discovery, and router and model-server
-readiness (plus P/D routing and KV transfer when disaggregated); it does not enforce per-rank
-metric completeness or balance.
+Validation checks prefill and decode role discovery, the KV transfer path and per-rank metrics
+before results are trusted.
 
 ## Keep comparisons fair
 

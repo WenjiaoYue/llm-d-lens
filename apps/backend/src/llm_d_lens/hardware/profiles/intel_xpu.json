@@ -161,7 +161,12 @@
           "CCL_SYCL_ALLGATHERV_TMP_BUF": "1",
           "CCL_SYCL_REDUCE_SCATTER_TMP_BUF": "1",
           "CCL_SYCL_ALLTOALL_TMP_BUF": "1",
-          "CCL_ENABLE_SYCL_KERNELS": "0"
+          "CCL_ALLGATHERV": "direct",
+          "CCL_REDUCE_SCATTER": "direct",
+          "CCL_ALLREDUCE": "direct",
+          "CCL_ALLGATHERV_SCALEOUT": "direct",
+          "CCL_REDUCE_SCATTER_SCALEOUT": "direct",
+          "CCL_ALLREDUCE_SCALEOUT": "direct"
         }
       }
     ]

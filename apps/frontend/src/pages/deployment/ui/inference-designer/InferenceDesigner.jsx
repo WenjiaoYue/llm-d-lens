@@ -18,7 +18,7 @@ import { InferenceDeploymentParameters } from './InferenceDeploymentParameters';
 import { InferenceParameterField } from './InferenceParameterField';
 import { InferenceParameterInput } from './InferenceParameterInput';
 import { InferenceSliceParameters } from './InferenceSliceParameters';
-import { formatTpCapacityIssue, isDisaggregatedDraft, withRestoredTopology, withSourceOwnedTopology } from '../../model/inference-designer/sliceLayout';
+import { formatTpCapacityIssue, isDisaggregatedDraft, withSourceOwnedTopology } from '../../model/inference-designer/sliceLayout';
 import './inferenceDesigner.css';
 
 const APPLY_STAGES = [[0, 'Rendering the selected Guides'], [6, 'Binding the model cache and runtime'], [14, 'Checking cluster devices and memory'], [30, 'Validating the final configuration']];
@@ -65,8 +65,7 @@ export function InferenceDesigner({ initialDraft, initialResult, clusterName, di
     const plan = useMemo(() => catalog ? deploymentSelection(catalog, intent.selectedGuides, {
         model: intent.model, variables: intent.sourceVariables, namespace: intent.sourceNamespace,
         capabilities: intent.capabilityOverrides, guideChoices: intent.guideChoices, mode: intent.sourceRouter.mode,
-        accelerator: intent.accelerator, autoscalingEnabled: intent.autoscalingEnabled,
-        units: intent.sourceUnits, routerValues: intent.sourceRouter.values,
+        accelerator: intent.accelerator, units: intent.sourceUnits, routerValues: intent.sourceRouter.values,
         finalConfiguration: intent.finalConfiguration,
     }) : initialDraft.sourcePlan, [catalog, intent, initialDraft.sourcePlan]);
     const draft = useMemo(() => !plan ? intent : ({ ...intent, sourcePlan: plan,
@@ -83,8 +82,8 @@ export function InferenceDesigner({ initialDraft, initialResult, clusterName, di
     const blocked = Object.fromEntries(graph.capabilities.map(cap => {
         const patch = capabilityTogglePatch(cap, draft, catalog);
         return [cap.id, !catalog ? 'Source catalog unavailable.'
+            : cap.id === 'cache' && isDisaggregatedDraft(draft) ? 'CPU KV offload is automatically disabled for P/D deployments.'
             : cap.id === 'cache' && !cap.enabled && draft.nativeCpuCacheGiB && draft.capabilityOverrides.prefix === false ? 'Enable prefix caching before restoring CPU KV cache.'
-            : cap.id === 'latency' && !cap.enabled && draft.autoscalingEnabled ? 'Predicted latency routing cannot be combined with automatic scaling; turn off Automatic scaling first.'
             : cap.required ? 'Required by the selected configuration. Change the dependent optimization or source recipe first.'
             : cap.selection === 'recipe' || cap.selection === 'parameter' ? 'Controlled by source parameters; edit this node or its Guide in Technical details.'
                 : ['external-operation', 'requires-adapter', 'unavailable'].includes(cap.generation)
@@ -92,13 +91,13 @@ export function InferenceDesigner({ initialDraft, initialResult, clusterName, di
     }));
     // A compatible optimization that is off can be enabled and edited in one step.
     const enableable = item => item?.kind === 'capability' && !item.enabled && !blocked[item.id] && Boolean(capabilityTogglePatch(item, draft));
-    const canConfigure = item => nodeParameterPaths(item, draft).length > 0
+    const canConfigure = item => !(item?.id === 'cache' && isDisaggregatedDraft(draft)) && (nodeParameterPaths(item, draft).length > 0
         || plan?.choices?.some(choice => choice.guide === item?.guide) || ['prefix', 'chunked'].includes(item?.id)
         || (item?.id === 'cache' && (draft.nativeCpuCacheGiB != null || enableable(item)))
         || (isDisaggregatedDraft(draft) && item?.id === 'transfer')
         || (Boolean(draft.runtimeConfiguration) && (item?.enabled || item?.inPlan || enableable(item))
             && (item?.kind === 'capability' ? Boolean(nodeResourceKinds(item)) || ['cache', 'index'].includes(item.id)
-                : ['prefill', 'decode', 'prefill-worker', 'decode-worker', 'serving-worker', 'pods'].includes(item?.id)));
+                : ['prefill', 'decode', 'prefill-worker', 'decode-worker', 'serving-worker', 'pods'].includes(item?.id))));
     const change = (patch, automatic = false, { silent = false } = {}) => {
         if (locked) return false;
         // Metadata resolved by previews (e.g. chart pins) is not a user edit.
@@ -109,13 +108,8 @@ export function InferenceDesigner({ initialDraft, initialResult, clusterName, di
         if (!automatic && patch.capabilityOverrides) patch = { ...patch, optimizationLocks: [...new Set([...(draft.optimizationLocks || []),
             ...Object.keys({ ...draft.capabilityOverrides, ...patch.capabilityOverrides }).filter(id => draft.capabilityOverrides[id] !== patch.capabilityOverrides[id])])] };
         if (patch.selectedGuides?.includes('tiered-prefix-cache')) patch = { ...patch, nativeCpuCacheGiB: undefined };
-        const nextGuides = patch.selectedGuides ?? draft.selectedGuides;
-        const baseRuntime = patch.runtimeConfiguration || draft.runtimeConfiguration;
-        const restored = withRestoredTopology(baseRuntime, nextGuides, {
-            replicas: initialDraft?.runtimeConfiguration?.replicas ?? initialDraft?.replicas,
-            tp: initialDraft?.runtimeConfiguration?.tp ?? initialDraft?.tp,
-        });
-        if (restored !== baseRuntime) patch = { ...patch, runtimeConfiguration: restored };
+        const sourceOwned = withSourceOwnedTopology(patch.runtimeConfiguration || draft.runtimeConfiguration, patch.selectedGuides || draft.selectedGuides);
+        if (sourceOwned !== (patch.runtimeConfiguration || draft.runtimeConfiguration)) patch = { ...patch, runtimeConfiguration: sourceOwned };
         const runtime = patch.runtimeConfiguration || draft.runtimeConfiguration;
         const transfer = patch.capabilityOverrides?.transfer;
         if (runtime && transfer === true && !runtime.prefillReplicas) patch = { ...patch, runtimeConfiguration: { ...runtime, prefillReplicas: 1, prefillTp: runtime.tp || 1 } };
@@ -155,7 +149,7 @@ export function InferenceDesigner({ initialDraft, initialResult, clusterName, di
         if (open && enableable(item) && !change(capabilityTogglePatch(item, draft))) return;
         setParameters(open ? 'node' : null);
     };
-    const runtimeConfig = withSourceOwnedTopology(draft.runtimeConfiguration, draft.selectedGuides);
+    const runtimeConfig = draft.runtimeConfiguration;
     const disaggregated = isDisaggregatedDraft(draft);
     const decodeTp = Number(runtimeConfig?.tp);
     const prefillTp = disaggregated ? Number(runtimeConfig?.prefillTp) : null;

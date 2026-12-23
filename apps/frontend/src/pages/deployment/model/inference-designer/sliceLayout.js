@@ -10,30 +10,16 @@ export function sliceTopologyKeys(labels) {
     return [...preferred, ...[...keys].filter(key => !preferred.includes(key)).sort()];
 }
 
+export const isDisaggregatedDraft = draft => Boolean(draft?.runtimeConfiguration?.prefillReplicas);
+
 const FIXED_TOPOLOGY_GUIDES = new Set(['wide-ep']);
 const SIZING_FIELDS = ['tp', 'replicas', 'prefillTp', 'prefillReplicas', 'slices', 'placementPolicy'];
 
-export const hasSourceOwnedTopology = guides => (guides || []).some(id => FIXED_TOPOLOGY_GUIDES.has(id));
-
 /** Drop planner sizing and slice fields when the selected Guide owns its replicas, TP and devices; the server ignores them. */
 export function withSourceOwnedTopology(runtime, guides) {
-    if (!runtime || !hasSourceOwnedTopology(guides) || !SIZING_FIELDS.some(key => runtime[key] !== undefined)) return runtime;
+    if (!runtime || !(guides || []).some(id => FIXED_TOPOLOGY_GUIDES.has(id)) || !SIZING_FIELDS.some(key => runtime[key] !== undefined)) return runtime;
     return Object.fromEntries(Object.entries(runtime).filter(([key]) => !SIZING_FIELDS.includes(key)));
 }
-
-/** Ensure baseline sizing fields exist when switching away from a source-owned topology Guide. */
-export function withRestoredTopology(runtime, guides, fallback = {}) {
-    if (!runtime || hasSourceOwnedTopology(guides) || (runtime.tp !== undefined && runtime.replicas !== undefined)) return runtime;
-    const tp = Number(fallback.tp);
-    const replicas = Number(fallback.replicas);
-    return {
-        ...runtime,
-        replicas: runtime.replicas ?? (Number.isSafeInteger(replicas) && replicas >= 1 ? replicas : 1),
-        tp: runtime.tp ?? (Number.isSafeInteger(tp) && tp >= 1 ? tp : 1),
-    };
-}
-
-export const isDisaggregatedDraft = draft => Boolean(withSourceOwnedTopology(draft?.runtimeConfiguration, draft?.selectedGuides)?.prefillReplicas);
 
 export function automaticSliceSizing(runtime) {
     const slices = runtime.slices ?? 1;

@@ -148,8 +148,8 @@ async def ensure_pool_capacity(cluster_id: str, run) -> None:
 async def ensure_wide_ep_placement(cluster_id: str, configurations) -> None:
     """Fail before persisting a run when Wide-EP pods no longer fit the cluster's free accelerators.
 
-    LeaderWorkerSet groups are all-or-nothing. Device-plugin limits need only node
-    and pod inventory; claim-backed workloads also need DRA inventory.
+    LeaderWorkerSet groups are all-or-nothing, so cards freed or taken since planning
+    are rechecked here. The check is skipped when live inventory cannot be read.
     """
     if cluster_registry.get_cluster(cluster_id) is None:
         return
@@ -161,15 +161,11 @@ async def ensure_wide_ep_placement(cluster_id: str, configurations) -> None:
     from llm_d_lens.hardware.resolver import resolve_configuration_profile
 
     pods, profiles = [], set()
-    needs_claims = False
     for configuration in configurations:
         content = configuration.content if isinstance(configuration.content, dict) else {}
         manifest = (content.get("officialGuide") or {}).get("renderedManifest") or ""
         documents = [document for document in yaml.safe_load_all(manifest) if isinstance(document, dict)]
         demands = wide_ep_pod_demands(documents)
-        if demands and any(document.get("kind") == "ResourceClaimTemplate" for document in documents):
-            plugin_documents = [document for document in documents if document.get("kind") != "ResourceClaimTemplate"]
-            needs_claims |= wide_ep_pod_demands(plugin_documents) != demands
         if demands and (profile := resolve_configuration_profile(content)):
             profiles.add(profile.id)
         pods += demands
@@ -177,9 +173,9 @@ async def ensure_wide_ep_placement(cluster_id: str, configurations) -> None:
         return
     try:
         nodes = await inventory(cluster_id, "nodes")
-        running = await inventory(cluster_id, "pods") if nodes else []
-        slices = await inventory(cluster_id, "resourceslices.resource.k8s.io") if nodes and needs_claims else []
-        claims = await inventory(cluster_id, "resourceclaims.resource.k8s.io") if nodes and needs_claims else []
+        running = await inventory(cluster_id, "pods")
+        slices = await inventory(cluster_id, "resourceslices.resource.k8s.io")
+        claims = await inventory(cluster_id, "resourceclaims.resource.k8s.io")
     except Exception as exc:  # noqa: BLE001 - the deploy still reports scheduling failures
         logger.info("Skipping Wide-EP placement recheck on %s: %s", cluster_id, exc)
         return

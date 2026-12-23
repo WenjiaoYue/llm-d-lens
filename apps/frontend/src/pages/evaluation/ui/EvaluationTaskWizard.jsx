@@ -18,7 +18,7 @@ import {
 import EvaluationConfigurationEditor from "./EvaluationConfigurationEditor";
 import BenchmarkInputs from "./evaluation/BenchmarkInputs";
 import EvaluationPlan from "./evaluation/EvaluationPlan";
-import { benchmarkIssues, benchmarkScenario, configurationContextLimit, SLICE_SWEEP_SHARED_PREFIX, SLICE_SWEEP_SLO, sliceSweepIssues } from "../model/benchmarkSettings";
+import { benchmarkIssues, benchmarkScenario, configurationContextLimit, fitRecommendedLengths, SLICE_SWEEP_SHARED_PREFIX, SLICE_SWEEP_SLO, sliceSweepIssues } from "../model/benchmarkSettings";
 import { Badge, Button, Modal, Spinner } from "../../../shared/ui";
 import { PageHeading } from "../../../shared/ui/PageHeader";
 import { StorageVolumeSelect } from "../../../shared/ui/StorageVolumeSelect";
@@ -336,7 +336,7 @@ export function DeploymentPlanReview({
                 {[
                     ['Namespace', JSON.stringify(item.namespaceManifest, null, 2)],
                     ['Comparison budget', item.comparisonBudget ? JSON.stringify(item.comparisonBudget, null, 2) : null],
-                    ['Model Cache storage', item.storageResources?.length ? JSON.stringify(item.storageResources, null, 2) : null],
+                    ['Storage PV/PVC', item.storageResources?.length ? JSON.stringify(item.storageResources, null, 2) : null],
                     ['Secret source reference', item.secretReference?.mode !== 'none' ? JSON.stringify(item.secretReference, null, 2) : null],
                     ['Workload YAML', item.manifest],
                     ['Router YAML and values', `${item.routerManifest}\n${item.routerValues}`],
@@ -740,17 +740,13 @@ export default function EvaluationTaskWizard({ onNavigate }) {
     const sharedContext = { entrySource, cluster: clusterLoading ? {} : cluster, clusterHardware, refreshClusterHardware, cachedRuntimeImages, model: sharedModel, modelSource, modelPath: modelSource === 'auto-cache' ? storageVolumes.find((item) => item.id === storageVolumeId)?.localDisk?.hostPath || '' : modelPath, storageVolumeId, modelServer: sharedRuntime, deploymentName, imageMode, image: runtimeImage, imageTouched, imageOverride: runtimeImageOverride, buildSourceUrl, storageVolume: storageVolumes.find((item) => item.id === storageVolumeId), cacheValidation, replicas: returningIntent?.workloads?.[0]?.replicas, tensorParallelSize: returningIntent?.workloads?.[0]?.tensor_parallel_size, maxModelLen: returningIntent?.runtime?.max_model_len };
     const compatibleSavedArtifacts = artifacts.filter((item) => matchesEvaluationSetup(item, sharedContext));
     const modelOptions = [...new Set([...MODELS.map((item) => item.repository), ...cachedModelIds])].filter(Boolean).sort();
-    const sloAware = targetMode === 'configurations' && selectedArtifacts.some(item => artifactContent(item).guideSettings?.predictedLatencyMode === 'slo-aware');
-    const recommendedBenchmark = benchmarkFor(sloAware ? providers.get('predicted-latency-routing-slo') || provider : provider);
+    const contextLimit = targetMode === 'configurations' ? configurationContextLimit(selectedArtifacts) : 0;
+    const recommendedBenchmark = fitRecommendedLengths(benchmarkFor(provider), contextLimit);
     const effectiveBenchmark = customBenchmark || recommendedBenchmark;
     const tests = suiteScenarios.length ? suiteScenarios : [benchmarkScenario(effectiveBenchmark, slaTargets)];
     const benchmarkErrors = [
-        ...(sloAware && tests.some(test => !test.benchmark?.headers || !Object.keys(test.benchmark.headers).length ||
-            Object.values(test.benchmark.headers).some(value => !/^[1-9][0-9]{0,9}$/.test(value) || Number(value) > 2147483647) ||
-            test.benchmark.harness !== 'inference-perf' || !(test.benchmark.matrix?.length || test.benchmark.shared_prefix))
-            ? ['SLO-aware evaluation requires a streaming inference-perf matrix or shared-prefix workload with positive request budgets.'] : []),
         ...(targetMode === 'configurations' && selectedArtifacts.length > MAX_EVALUATION_CONFIGURATIONS ? [`An Evaluation supports at most ${MAX_EVALUATION_CONFIGURATIONS} configurations. Remove configurations before continuing.`] : []),
-        ...benchmarkIssues(effectiveBenchmark, slaTargets, configurationContextLimit(selectedArtifacts)),
+        ...benchmarkIssues(effectiveBenchmark, slaTargets, contextLimit),
         ...(targetMode === "configurations" ? sliceSweepIssues(selectedArtifacts, effectiveBenchmark, slaTargets) : []),
     ];
     const selectionFor = artifact => optimizationSelections[artifact.artifact_id] || ['full'];
@@ -1641,7 +1637,7 @@ export default function EvaluationTaskWizard({ onNavigate }) {
                                 {openMenuId === item.artifact_id && <div onClick={(event) => event.stopPropagation()} className="absolute right-3 top-12 z-20 w-36 rounded-lg border border-slate-700 bg-slate-950 p-1 text-xs shadow-xl"><button disabled={Boolean(cloningArtifactId)} onClick={() => cloneArtifact(item)} className="block w-full rounded px-2 py-1.5 text-left hover:bg-slate-800 disabled:opacity-40">{cloningArtifactId === item.artifact_id ? "Cloning…" : "Clone identical"}</button>{index > 0 && <button onClick={() => { setArtifactIds((current) => [item.artifact_id, ...current.filter((id) => id !== item.artifact_id)]); setTemplate(item.deployable_configuration?.provider_ref || template); setOpenMenuId(''); }} className="block w-full rounded px-2 py-1.5 text-left hover:bg-slate-800">Use as Primary</button>}<button onClick={() => { setArtifactIds((current) => current.filter((id) => id !== item.artifact_id)); setOpenMenuId(''); }} className="block w-full rounded px-2 py-1.5 text-left text-rose-300 hover:bg-rose-500/10">Remove from task</button></div>}
                                 <dl className="mt-auto grid grid-cols-2 gap-2 pt-4 text-[10px]">{[
                                     ['Topology', facts.topology], ['Accelerators', facts.gpu || '—'],
-                                    ['Max context', decode.maxModelLen || decode.max_model_len || content.model?.maxModelLen ? Number(decode.maxModelLen || decode.max_model_len || content.model?.maxModelLen).toLocaleString() : '—'],
+                                    ['Max context', (configurationContextLimit([item]) || null)?.toLocaleString() || '—'],
                                     ['Max sequences', decode.maxNumSeqs || decode.max_num_seqs || content.customParameters?.find((parameter) => parameter.name === 'max-num-seqs')?.value || '—'],
                                     ['Block size', facts.blockSize || 'Guide default'],
                                 ].map(([label, value]) => <div key={label} className="rounded-lg border border-slate-800/70 bg-theme-bg dark:bg-black/15 px-2.5 py-2"><dt className="text-[8px] uppercase tracking-wide text-slate-600">{label}</dt><dd className="mt-0.5 truncate font-semibold text-slate-200" title={String(value)}>{value}</dd></div>)}</dl>
@@ -1665,15 +1661,6 @@ export default function EvaluationTaskWizard({ onNavigate }) {
                         {selectedArtifacts.length > 1 && <section className="rounded-xl border border-slate-800 p-4"><div className="flex items-center gap-2"><GitCompareArrows className="h-4 w-4 text-violet-300" /><h3 className="text-xs font-bold">Configuration Differences <span className="text-theme-muted">(current page)</span></h3></div><div className="mt-3 overflow-x-auto"><table className="w-full text-left text-[10px]"><thead className="text-slate-500"><tr><th className="py-2">Parameter</th>{artifactSummaries.map((_, index) => <th key={index}>Configuration {configurationPage.pageStart + index}</th>)}</tr></thead><tbody className="divide-y divide-slate-800"><tr><td className="py-2 text-slate-500">Guide</td>{artifactSummaries.map((item, index) => <td key={index}>{item.guide}</td>)}</tr><tr><td className="py-2 text-slate-500">Model</td>{artifactSummaries.map((item, index) => <td key={index}>{item.model}</td>)}</tr><tr><td className="py-2 text-slate-500">Topology</td>{artifactSummaries.map((item, index) => <td key={index}>{item.topology}</td>)}</tr><tr><td className="py-2 text-slate-500">Accelerators</td>{configurationPage.pagedItems.map((item, index) => <td key={index}>{configurationFacts(item, providers.get(item.deployable_configuration?.provider_ref)).gpu || '—'}</td>)}</tr></tbody></table></div></section>}
                 </div>}
 
-                {!deployOnPublish && step === 2 && sloAware && <fieldset className="grid gap-3 sm:grid-cols-2">
-                    <legend>Per-request latency budgets</legend>
-                    {['ttft', 'tpot'].map(metric => {
-                        const header = `x-llm-d-slo-${metric}-ms`;
-                        return <label key={header}>{metric.toUpperCase()} budget (ms)
-                            <input type="number" min="1" max="2147483647" step="1" value={effectiveBenchmark.headers?.[header] ?? ''} onChange={event => setCustomBenchmark({ ...effectiveBenchmark, headers: { ...effectiveBenchmark.headers, [header]: event.target.value } })} />
-                        </label>;
-                    })}
-                </fieldset>}
                 {!deployOnPublish && step === 2 && <BenchmarkInputs
                     selectedArtifacts={selectedArtifacts}
                     targetMode={targetMode}

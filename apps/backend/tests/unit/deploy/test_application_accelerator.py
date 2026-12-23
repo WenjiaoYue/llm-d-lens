@@ -101,47 +101,5 @@ async def test_wide_ep_placement_recheck_blocks_pods_that_no_longer_fit(monkeypa
     await application.ensure_wide_ep_placement("cluster", [configuration])
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("accelerator", ["gpu", "xpu"])
-async def test_wide_ep_placement_with_unreadable_dra(monkeypatch, accelerator):
-    import yaml
-
-    from llm_d_lens.deploy import application, prepared_plans
-
-    documents = list(yaml.safe_load_all(_WIDE_EP_MANIFEST))
-    nodes = []
-    if accelerator == "gpu":
-        pod = documents[0]["spec"]["leaderWorkerTemplate"]["workerTemplate"]["spec"]
-        del pod["resourceClaims"]
-        pod["containers"][0]["resources"] = {"limits": {"nvidia.com/gpu": 4}}
-        documents.pop()
-        nodes.append({"metadata": {"name": "worker"}, "status": {
-            "conditions": [{"type": "Ready", "status": "True"}],
-            "capacity": {"nvidia.com/gpu": "4"}, "allocatable": {"nvidia.com/gpu": "4"},
-        }})
-
-    async def inventory(_cluster_id, resource):
-        if resource == "nodes":
-            return nodes
-        if resource == "pods":
-            return []
-        raise PermissionError(resource)
-
-    monkeypatch.setattr(application.cluster_registry, "get_cluster", lambda _id: object())
-    monkeypatch.setattr(prepared_plans, "inventory", inventory)
-    configuration = SimpleNamespace(content={"accelerator": accelerator, "officialGuide": {
-        "renderedManifest": yaml.safe_dump_all(documents),
-    }})
-    with pytest.raises(ValueError, match="Wide-EP needs 2 pods of 4 accelerators each"):
-        await application.ensure_wide_ep_placement("cluster", [configuration])
-
-    if accelerator == "gpu":
-        nodes[0]["status"]["capacity"]["nvidia.com/gpu"] = "8"
-        nodes[0]["status"]["allocatable"]["nvidia.com/gpu"] = "8"
-    else:
-        nodes.append({"metadata": {"name": "worker"}})
-    await application.ensure_wide_ep_placement("cluster", [configuration])
-
-
 async def _resolved(value):
     return value
