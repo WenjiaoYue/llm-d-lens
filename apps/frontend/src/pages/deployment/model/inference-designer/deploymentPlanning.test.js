@@ -4,6 +4,7 @@ import { acceleratorProfileError, candidateCompositionDraft, catalogCapability, 
 import { blueprintClusterProfiles } from './blueprint';
 import { loadClusterOverviewWithHardware, resetRestrictedClusterCache } from '../../../optimization/ui/OptimizationWorkspace/clusterBackend';
 import { compositionRequest } from './compositionPolicy';
+import { jointSliceLayouts } from './sliceLayout';
 
 const catalog = {
     commit: 'a'.repeat(40),
@@ -121,6 +122,27 @@ test('P/D toggles re-plan a joint candidate even when precise routing is active'
     assert.equal(designerRequirement('transfer', draft, precise, undefined), undefined);
     assert.equal(designerRequirement('transfer', draft, [], undefined), 'pd_disaggregation');
     assert.equal(designerRequirement('cache', draft, precise, jointCandidate), undefined);
+});
+
+test('joint P/D layouts redistribute both role totals and only reconsider inferred placement', () => {
+    const candidate = { prefill_replicas: 4, replicas: 2 };
+    const placementPolicy = { type: 'ExclusiveSlice', topology: 'kubernetes.io/hostname' };
+    const runtime = { slices: 2, prefillReplicas: 2, replicas: 1, placementPolicy, tp: 2, prefillTp: 2 };
+    const reviewed = { placementPolicy, explicit: { placementPolicy: false } };
+    const layouts = jointSliceLayouts(candidate, runtime, reviewed);
+    assert.deepEqual(layouts.map(row => row.slices), [undefined, 1, 2]);
+    for (const layout of layouts) {
+        const updated = { ...runtime, ...layout };
+        assert.equal(updated.placementPolicy, undefined);
+        assert.equal(updated.prefillReplicas * (updated.slices ?? 1), 4);
+        assert.equal(updated.replicas * (updated.slices ?? 1), 2);
+        assert.equal((updated.prefillTp * updated.prefillReplicas + updated.tp * updated.replicas) * (updated.slices ?? 1), 12);
+    }
+    const explicit = { ...reviewed, explicit: { placementPolicy: true } };
+    assert.deepEqual(jointSliceLayouts(candidate, runtime, explicit)[1].placementPolicy, placementPolicy);
+    const edited = { ...runtime, placementPolicy: { type: 'None' } };
+    assert.deepEqual(jointSliceLayouts(candidate, edited, reviewed)[1].placementPolicy, edited.placementPolicy);
+    assert.deepEqual(jointSliceLayouts({ prefill_replicas: 6, replicas: 9 }, runtime).map(row => row.slices), [undefined, 1, 3]);
 });
 
 test('seed routing cannot override a user exclusion or disable manual compatible coverage', () => {

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createBlueprint } from './blueprint';
 import { DEFAULT_DEPLOYMENT_INTENT, MANUAL_PRIORITY, deploymentIntentErrors, objectivePriority, recommendOptimizations } from './optimizationPolicy';
-import { automaticSliceSizing, isDisaggregatedDraft, jointSliceLayouts, matchesSliceRecommendation, sliceTopologyKeys } from './sliceLayout';
+import { automaticSliceSizing, isDisaggregatedDraft, matchesSliceRecommendation, sliceTopologyKeys } from './sliceLayout';
 import { compositionDisplayDraft } from './compositionPolicy';
 
 const catalog = {
@@ -120,27 +120,6 @@ test('slice topology keys run narrow to wide and P/D display reads Disaggregated
     const content = `kind: DisaggregatedSet\nspec:\n  slices: 2\n  roles: ${JSON.stringify([role('prefill', 1, 2), role('decode', 3, 4)])}\n`;
     const display = compositionDisplayDraft({}, { sourceComposition: true, files: [{ name: 'deployment.yaml', content }] });
     assert.deepEqual([display.slices, display.prefillReplicas, display.prefillTp, display.replicas, display.tp], ['2', '1', '2', '3', '4']);
-});
-
-test('joint P/D layouts redistribute both role totals and only reconsider inferred placement', () => {
-    const candidate = { prefill_replicas: 4, replicas: 2 };
-    const placementPolicy = { type: 'ExclusiveSlice', topology: 'kubernetes.io/hostname' };
-    const runtime = { slices: 2, prefillReplicas: 2, replicas: 1, placementPolicy, tp: 2, prefillTp: 2 };
-    const reviewed = { placementPolicy, explicit: { placementPolicy: false } };
-    const layouts = jointSliceLayouts(candidate, runtime, reviewed);
-    assert.deepEqual(layouts.map(row => row.slices), [undefined, 1, 2]);
-    for (const layout of layouts) {
-        const updated = { ...runtime, ...layout };
-        assert.equal(updated.placementPolicy, undefined);
-        assert.equal(updated.prefillReplicas * (updated.slices ?? 1), 4);
-        assert.equal(updated.replicas * (updated.slices ?? 1), 2);
-        assert.equal((updated.prefillTp * updated.prefillReplicas + updated.tp * updated.replicas) * (updated.slices ?? 1), 12);
-    }
-    const explicit = { ...reviewed, explicit: { placementPolicy: true } };
-    assert.deepEqual(jointSliceLayouts(candidate, runtime, explicit)[1].placementPolicy, placementPolicy);
-    const edited = { ...runtime, placementPolicy: { type: 'None' } };
-    assert.deepEqual(jointSliceLayouts(candidate, edited, reviewed)[1].placementPolicy, edited.placementPolicy);
-    assert.deepEqual(jointSliceLayouts({ prefill_replicas: 6, replicas: 9 }, runtime).map(row => row.slices), [undefined, 1, 3]);
 });
 
 test('returning to automatic slices preserves total replicas and recommendation tracks both roles', () => {
