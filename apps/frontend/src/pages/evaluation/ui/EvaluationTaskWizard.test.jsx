@@ -407,7 +407,7 @@ test('new configurations can switch directly from the default baseline to Wide-E
         assert.equal(control('Wide-EP').disabled, false);
         await act(async () => control('Wide-EP').onClick());
         await act(async () => new Promise(resolve => setTimeout(resolve, 300)));
-        assert.equal(control('optimized-baseline')['aria-checked'], false);
+        assert.equal(findDomElements(doc.body, element => domReactProps(element)['aria-label'] === 'optimized-baseline').length, 0);
         assert.equal(control('pd-disaggregation')['aria-checked'], true);
         assert.equal(control('precise-prefix-cache-routing').disabled, true);
         assert.equal(control('tiered-prefix-cache').disabled, false);

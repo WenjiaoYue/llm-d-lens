@@ -527,6 +527,12 @@ def _evaluation_cases(request: EvaluationCreateRequest, artifacts: dict) -> list
         scenarios = plan.scenarios or [None]
         for scenario_ordinal, scenario in enumerate(scenarios):
             benchmark = (scenario.benchmark if scenario else plan.benchmark).model_dump(mode="json")
+            if (configuration.content.get("guideSettings") or {}).get(
+                "predictedLatencyMode"
+            ) == "slo-aware" and not benchmark.get("headers"):
+                raise ValueError(
+                    "SLO-aware evaluation requires a generated streaming workload with per-request latency budgets"
+                )
             workload_id = f"{plan.id}--{scenario.id}" if scenario else plan.id
             guide_case_id = f"guide-{ordinal + 1}-{scenario_ordinal + 1}" if scenario else f"guide-{ordinal + 1}"
             scenario_metadata = {
@@ -3232,7 +3238,17 @@ def _deployment_group_permission_targets(
             continue
 
         runtime = content.get("runtime") if isinstance(content.get("runtime"), Mapping) else {}
-        manifest = official_guide.get("renderedManifest") or None
+        manifest_parts = [official_guide.get("renderedManifest") or ""]
+        bundle = official_guide.get("deploymentBundle")
+        if isinstance(bundle, Mapping):
+            frozen = bundle.get("frozen")
+            frozen_manifest = frozen.get("manifest") if isinstance(frozen, Mapping) else None
+            if isinstance(frozen_manifest, str) and frozen_manifest.strip():
+                manifest_parts.append(frozen_manifest)
+            for asset in bundle.get("resources") or ():
+                if isinstance(asset, Mapping) and isinstance(asset.get("content"), str):
+                    manifest_parts.append(asset["content"])
+        manifest = "\n---\n".join(part for part in manifest_parts if part.strip()) or None
         storage_volume_id = runtime.get("storageVolumeId")
         explicit_namespace = requested.get(target_key) or requested.get(group_id)
         namespace = explicit_namespace or case.get("target_namespace")
@@ -4612,6 +4628,18 @@ def _token_distribution_config(
     return {"min": lo, "max": hi, "mean": mean_tokens, "std_dev": spread}
 
 
+def _streaming_api_config(api_type: str, headers: dict[str, str] | None) -> dict[str, Any]:
+    config = {"type": "chat" if api_type == "chat" else "completion", "streaming": True}
+    if headers:
+        config.update(
+            headers=dict(headers),
+            slo_unit="ms",
+            slo_ttft_header="x-llm-d-slo-ttft-ms",
+            slo_tpot_header="x-llm-d-slo-tpot-ms",
+        )
+    return config
+
+
 def _matrix_workload_yaml(
     point: WorkloadMatrixPoint,
     stages: list[ConcurrencyStage],
@@ -4624,6 +4652,7 @@ def _matrix_workload_yaml(
     api_type: str = "completion",
     ignore_eos: bool = True,
     dataset_seed: int | None = None,
+    headers: dict[str, str] | None = None,
 ) -> str:
     """Build a closed-loop inference-perf workload for one ISL/OSL matrix point."""
     data_block: dict[str, Any] = {
@@ -4633,6 +4662,7 @@ def _matrix_workload_yaml(
     }
     if dataset_seed is not None:
         data_block["seed"] = int(dataset_seed)
+    api_block = _streaming_api_config(api_type, headers)
     workload = {
         "load": {
             "type": "concurrent",
@@ -4640,7 +4670,7 @@ def _matrix_workload_yaml(
                 {"concurrency_level": stage.concurrency, "num_requests": stage.num_requests} for stage in stages
             ],
         },
-        "api": {"type": "chat" if api_type == "chat" else "completion", "streaming": True},
+        "api": api_block,
         "server": _inference_server_config(model, endpoint_url, api_key, ignore_eos=ignore_eos),
         "tokenizer": {"pretrained_model_name_or_path": tokenizer_model or model},
         "data": data_block,
@@ -4662,6 +4692,7 @@ def _shared_prefix_workload_yaml(
     api_type: str = "completion",
     ignore_eos: bool = True,
     dataset_seed: int | None = None,
+    headers: dict[str, str] | None = None,
 ) -> str:
     """Build an open-loop, shared-system-prompt inference-perf workload."""
     shared_cfg: dict[str, Any] = {
@@ -4680,6 +4711,7 @@ def _shared_prefix_workload_yaml(
     }
     if dataset_seed is not None:
         data_block["seed"] = int(dataset_seed)
+    api_block = _streaming_api_config(api_type, headers)
     workload = {
         "load": {
             "type": "poisson",
@@ -4692,7 +4724,7 @@ def _shared_prefix_workload_yaml(
             "worker_max_tcp_connections": 32,
             "request_timeout": 120,
         },
-        "api": {"type": "chat" if api_type == "chat" else "completion", "streaming": True},
+        "api": api_block,
         "server": _inference_server_config(model, endpoint_url, api_key, ignore_eos=ignore_eos),
         "tokenizer": {"pretrained_model_name_or_path": tokenizer_model or model},
         "data": data_block,
@@ -8587,6 +8619,7 @@ async def _execute_owned(run_id: str) -> None:
                         api_type=run.get("api_type", "completion"),
                         ignore_eos=run.get("ignore_eos", True),
                         dataset_seed=run.get("dataset_seed"),
+                        headers=run.get("headers"),
                     ),
                     encoding="utf-8",
                 )
@@ -8646,6 +8679,7 @@ async def _execute_owned(run_id: str) -> None:
                                 api_type=run.get("api_type", "completion"),
                                 ignore_eos=run.get("ignore_eos", True),
                                 dataset_seed=pt_seed,
+                                headers=run.get("headers"),
                             ),
                             encoding="utf-8",
                         )
@@ -8691,6 +8725,7 @@ async def _execute_owned(run_id: str) -> None:
                         api_type=run.get("api_type", "completion"),
                         ignore_eos=run.get("ignore_eos", True),
                         dataset_seed=pt_seed,
+                        headers=run.get("headers"),
                     ),
                     encoding="utf-8",
                 )
@@ -8760,6 +8795,7 @@ async def _execute_owned(run_id: str) -> None:
                             api_type=run.get("api_type", "completion"),
                             ignore_eos=run.get("ignore_eos", True),
                             dataset_seed=st_seed,
+                            headers=run.get("headers"),
                         ),
                         encoding="utf-8",
                     )
@@ -8811,6 +8847,7 @@ async def _execute_owned(run_id: str) -> None:
                         api_type=run.get("api_type", "completion"),
                         ignore_eos=run.get("ignore_eos", True),
                         dataset_seed=run.get("dataset_seed"),
+                        headers=run.get("headers"),
                     ),
                     encoding="utf-8",
                 )

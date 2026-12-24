@@ -442,12 +442,10 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
     const deploymentName = sharedContext?.deploymentName ?? localDeploymentName;
     // "auto-cache" no longer accepts a free-typed path: it must come from a
     // registered Model Cache storage volume so the model's presence there can
-    // actually be verified before allowing Generate/Deploy. `local-disk`
-    // volumes patch a raw hostPath volume into the previewed Guide manifest
-    // (see server/guidePlanning.ts); `nfs`/`dynamic-pvc` volumes patch a
-    // `persistentVolumeClaim` volume referencing the volume's already
-    // provisioned `pvcName` instead (same PVC the real deploy path resolves
-    // via `runtime.storageVolumeId` -> `storage_mount.py::resolve_mount()`).
+    // actually be verified before allowing Generate/Deploy. Model Cache
+    // serving Pods mount the volume inline (hostPath or NFS) from
+    // `runtime.storageVolumeId`; `local-disk` volumes also patch their raw
+    // hostPath into the previewed Guide manifest.
     const [localModelCacheVolumeId, setModelCacheVolumeId] = useState('');
     const modelCacheVolumeId = sharedContext?.storageVolumeId ?? localModelCacheVolumeId;
     const [modelCacheVolumes, setModelCacheVolumes] = useState([]);
@@ -761,9 +759,8 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
     // Model Cache storage volumes registered for the selected cluster --
     // "auto-cache" mode must pick one of these instead of typing a raw path,
     // so the model's actual presence can be verified (see effect below).
-    // All volume kinds are offered: `local-disk` resolves to a raw hostPath
-    // patch, `nfs`/`dynamic-pvc` resolve to the volume's already-provisioned
-    // PVC (`pvcName`) -- both are handled by the picker/derivation below.
+    // Serving Pods mount the volume inline from `storageVolumeId`; the picker
+    // below only derives the hostPath for `local-disk` volumes.
     useEffect(() => {
         if (embedded) return undefined;
         if (modelSource !== 'auto-cache' || !selectedClusterId) {
@@ -797,9 +794,9 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
 
     // Derive the hostPath (local-disk) from the selected Model Cache volume --
     // sent as `modelPath`/`mountPath` exactly as before, just no longer
-    // hand-typed by the user. `nfs`/`dynamic-pvc` volumes have no hostPath;
-    // their PVC is referenced instead via `storageVolumeId` in the requests
-    // built below (planningRequest/candidateConfig.runtime).
+    // hand-typed by the user. Other volume kinds have no hostPath; serving
+    // Pods mount them inline via `storageVolumeId` (planningRequest and
+    // candidateConfig.runtime below).
     useEffect(() => {
         if (modelSource !== 'auto-cache') return;
         const volume = modelCacheVolumes.find((item) => item.id === modelCacheVolumeId);
@@ -891,6 +888,7 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
                 setCatalog(annotated);
                 const requestedGuide = initialTarget.guide;
                 const guide = annotated.guides.find((item) => item.id === requestedGuide && item.deploymentCapability)
+                    || annotated.guides.find((item) => item.id === 'optimized-baseline' && item.deploymentCapability)
                     || annotated.guides.find((item) => item.deploymentCapability);
                 const accelerator = guide?.accelerators?.[0];
                 const modelServer = accelerator?.modelServers?.find((item) => item.id.toLowerCase() === String(initialTarget.modelServer).toLowerCase()) || accelerator?.modelServers?.[0];
@@ -916,7 +914,9 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
         return () => { active = false; };
     }, [pendingIntent, initialTarget, editorResources, selectedClusterId]);
 
-    const guides = catalog?.guides || [];
+    // Evaluation/Benchmark runs need a fixed, comparable configuration: workload
+    // autoscaling changes replica counts mid-run and would invalidate the numbers.
+    const guides = (catalog?.guides || []).filter((guide) => guide.id !== 'workload-autoscaling' && !guide.id.startsWith('workload-autoscaling/'));
     const selectedGuide = guides.find((item) => item.id === selection.guide);
     const accelerators = useMemo(() => selectedGuide?.accelerators || [], [selectedGuide]);
     const selectedAccelerator = accelerators.find((item) => item.id === selection.accelerator);
@@ -1078,11 +1078,12 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
     const supportsPreciseComposition = isFixedTopology || (canComposeGuides
         && ['optimized-baseline', 'pd-disaggregation', 'tiered-prefix-cache'].includes(selection.guide));
     const supportsCpuCacheComposition = isFixedTopology || (canComposeGuides
-        && ['optimized-baseline', 'precise-prefix-cache-routing', 'pd-disaggregation'].includes(selection.guide));
+        && ['optimized-baseline', 'precise-prefix-cache-routing', 'predicted-latency-routing', 'pd-disaggregation'].includes(selection.guide));
     const pdTarget = isPd ? 'optimized-baseline' : 'pd-disaggregation';
     const pdAccelerator = guides.find(guide => guide.id === pdTarget && guide.deploymentCapability)?.accelerators?.find(accelerator => accelerator.id === selection.accelerator && accelerator.modelServers.some(server => server.id === selection.modelServer));
-    const supportsPdComposition = !isFixedTopology && supportsCpuCacheComposition && Boolean(pdAccelerator);
-    const selectedGuideIds = new Set([selection.guide,
+    const supportsPdComposition = !isFixedTopology && supportsCpuCacheComposition && selection.guide !== 'predicted-latency-routing' && Boolean(pdAccelerator);
+    const baselineGuide = guides.find(guide => guide.id === 'optimized-baseline' && guide.deploymentCapability);
+    const selectedGuideIds = new Set([!isBaseline && selection.guide,
         supportsPreciseComposition && guideComposition.precisePrefixRouting && 'precise-prefix-cache-routing',
         supportsCpuCacheComposition && guideComposition.nativeCpuCacheEnabled && 'tiered-prefix-cache',
     ].filter(Boolean));
@@ -1091,7 +1092,7 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
         ? new Set([...selectedGuideIds, 'pd-disaggregation']) : selectedGuideIds;
     // New tasks start on Optimized Baseline. Switching topology keeps compatible add-ons.
     const wideTargets = [...selectedGuideIds].filter(id => id !== 'optimized-baseline').concat('wide-ep');
-    const guideOptions = guides.map(guide => guide.id);
+    const guideOptions = guides.filter(guide => guide.id !== 'optimized-baseline').map(guide => guide.id);
     const guideLabel = id => id === 'wide-ep' ? 'Wide-EP' : guides.find(guide => guide.id === id)?.label || id;
     const COMPOSABLE_GUIDE_IDS = ['pd-disaggregation', 'precise-prefix-cache-routing', 'tiered-prefix-cache'];
     if (isFixedTopology || isBaseline || inspectWide || !selection.guide) {
@@ -1101,9 +1102,10 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
     }
     const guideRestriction = guide => {
         if (!guide.deploymentCapability) return 'No deployment provider is available.';
-        if (!selection.guide || selectedGuideIds.has(guide.id)) {
+        if (!guide.accelerators?.length) return 'No supported accelerator and runtime are available.';
+        if (!selectedGuideIds.size || selectedGuideIds.has(guide.id)) {
             return guide.id === selection.guide && selectedGuideIds.size > 1 && !(isPd && supportsPdComposition)
-                ? 'Remove the additional guides first, or clear the selection.' : '';
+                ? 'Remove the additional guides first, or reset the selection.' : '';
         }
         if (isFixedTopology && guide.id === 'pd-disaggregation' && wideCapabilities?.splitRoles) return 'P/D is already included in this Wide-EP source.';
         if (!guide.accelerators?.some(item => item.id === selection.accelerator && item.modelServers.some(server => server.id === selection.modelServer))) return 'Unavailable for the selected accelerator and runtime.';
@@ -1112,12 +1114,12 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
             if (COMPOSABLE_GUIDE_IDS.includes(guide.id) && sourcePreparation.status === 'checking') return 'Checking Wide-EP compatibility…';
             return wideRestriction([...selectedGuideIds, guide.id]);
         }
-        if (!COMPOSABLE_GUIDE_IDS.includes(guide.id)) return 'This Guide only runs on its own. Clear the current selection, then select it directly.';
-        if (!canComposeGuides) return 'Combining guides requires the official source and vLLM. Clear the selection to change guides.';
+        if (!COMPOSABLE_GUIDE_IDS.includes(guide.id)) return 'This Guide only runs on its own. Reset to baseline, then select it directly.';
+        if (!canComposeGuides) return 'Combining guides requires the official source and vLLM. Reset to baseline to change guides.';
         if ((guide.id === 'pd-disaggregation' && supportsPdComposition)
             || (guide.id === 'precise-prefix-cache-routing' && supportsPreciseComposition)
             || (guide.id === 'tiered-prefix-cache' && supportsCpuCacheComposition)) return '';
-        return 'These templates cannot be combined. Clear the selection to use this guide separately.';
+        return 'Incompatible with the selected Guide. Reset the selection to use this Guide separately.';
     };
     const configurationInputErrors = validateConfigurationInputs({
         ...topologyInputs, modelServer: selection.modelServer, guideVariant, guideVariants, guideSettings, customRows,
@@ -1187,10 +1189,10 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
 
     const toggleGuide = id => {
         if (!id || (id === selection.guide && selectedGuideIds.size === 1)) {
-            selectGuide('');
+            selectGuide(baselineGuide?.id || '', baselineGuide?.accelerators?.find(item => item.id === selection.accelerator));
             setGuideComposition(current => ({ ...current, precisePrefixRouting: false, nativeCpuCacheEnabled: false }));
-        } else if (!selection.guide) {
-            selectGuide(id);
+        } else if (!selectedGuideIds.size) {
+            selectGuide(id, id === 'wide-ep' ? wideAccelerator : undefined);
         } else if (id === 'wide-ep') {
             if (wideTargets.length === 1) {
                 selectGuide(id, wideAccelerator);
@@ -1263,12 +1265,10 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
         model: model.trim(),
         modelSource,
         modelPath: modelSource === 'huggingface' ? '' : modelPath.trim(),
-        // `local-disk` Model Cache volumes patch a raw hostPath (modelPath above);
-        // `nfs`/`dynamic-pvc` volumes have no hostPath and instead patch a
-        // `persistentVolumeClaim` volume referencing the already-provisioned
-        // PVC -- see server/guidePlanning.ts.
+        // `local-disk` Model Cache volumes also patch a raw hostPath (modelPath
+        // above); other volume kinds mount inline from `storageVolumeId`.
         modelStorageKind: modelSource === 'auto-cache' ? (selectedModelCacheVolume?.kind || '') : '',
-        modelPvcClaimName: modelSource === 'auto-cache' ? (selectedModelCacheVolume?.pvcName || '') : '',
+        storageVolumeId: modelSource === 'auto-cache' ? modelCacheVolumeId : '',
         ...configurationTopologyRequest(guideSelection.guide, replicaCount, tpCount, prefillReplicaCount, prefillTpCount, wideEpInputs, wideCapabilities?.splitRoles),
         maxModelLen: (selection.modelServer === 'vllm' && maxModelLen !== '' ? Number(maxModelLen) : undefined),
         maxNumSeqs: (selection.modelServer === 'vllm' && maxNumSeqs !== '' ? Number(maxNumSeqs) : undefined),
@@ -1464,11 +1464,10 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
                     guide_variant: guideVariant,
                     runtime: {
                         image, ...(runtimeImageOverride ? { imageOverride: true } : {}), imageMode, buildSourceUrl, modelServer: selection.modelServer, resourceBasis,
-                        modelPvcClaimName: selectedModelCacheVolume?.pvcName || '',
                         modelSource,
                         mountPath: modelSource === 'huggingface' ? '' : modelPath.trim(),
-                        // The actual Deploy providers resolve this into a PVC mount
-                        // (any storage kind) via storage_mount.py::resolve_mount(),
+                        // Deploy providers resolve this into an inline NFS/hostPath
+                        // mount (any storage kind) via storage_mount.py::resolve_mount(),
                         // taking priority over the hostPath-only mountPath above.
                         storageVolumeId: modelSource === 'auto-cache' ? modelCacheVolumeId : '',
                     },
@@ -1579,7 +1578,6 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
                 decode: { replicas: variant.replicaCount, tensor_parallel_size: variant.tpCount, max_model_len: (selection.modelServer === 'vllm' && maxModelLen !== '' ? Number(maxModelLen) : undefined), max_num_seqs: (selection.modelServer === 'vllm' && maxNumSeqs !== '' ? Number(maxNumSeqs) : undefined) },
                 runtime: {
                     image, ...(runtimeImageOverride ? { imageOverride: true } : {}), imageMode, buildSourceUrl, modelSource, modelServer: selection.modelServer,
-                    modelPvcClaimName: selectedModelCacheVolume?.pvcName || '',
                     mountPath: modelSource === 'huggingface' ? '' : modelPath.trim(),
                     storageVolumeId: modelSource === 'auto-cache' ? modelCacheVolumeId : '',
                 },
@@ -1906,7 +1904,7 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
                                 <ConfigurationField field="guide">
                                     <span className={labelClass}>Guide</span>
                                     <MultiSelectDropdown variant="field" label="Guide" options={guideOptions} selected={displayedGuideIds} onChange={toggleGuide}
-                                        formatLabel={guideLabel} emptyLabel="Select guides" clearLabel="Clear selection"
+                                        formatLabel={guideLabel} emptyLabel={baselineGuide?.label || baselineGuide?.id || 'Select guides'} clearLabel={baselineGuide ? 'Reset to baseline' : 'Clear selection'}
                                         disabledOptions={new Set(guides.filter(guideRestriction).map(guide => guide.id))}
                                         optionDescription={id => guideRestriction(guides.find(guide => guide.id === id)) || ({
                                             'wide-ep': isBaseline ? 'Switch from Optimized Baseline to Wide-EP.' : '',
@@ -1930,6 +1928,13 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
                                 </ConfigurationField>}
                             </div>
                         )}
+                        {selection.guide === 'predicted-latency-routing' && <ConfigurationField field="predictedLatencyMode">
+                            <span className={labelClass}>Latency routing mode</span>
+                            <select aria-label="Latency routing mode" className={inputClass} value={guideSettings.predictedLatencyMode || 'routing-only'} onChange={event => setGuideSettings(current => ({ ...current, predictedLatencyMode: event.target.value }))}>
+                                <option value="routing-only">Routing only</option>
+                                <option value="slo-aware">SLO-aware (allow admission rejection)</option>
+                            </select>
+                        </ConfigurationField>}
                         {selection.guide === 'pd-disaggregation' && <div className="mt-3 grid gap-3 md:grid-cols-2">
                                 <ConfigurationField field="guideVariant"><span className={labelClass}>P/D Guide variant</span><select className={inputClass} value={guideVariant} onChange={(event) => { explicitGuideVariant.current = selection.guide; setGuideVariant(event.target.value); setGuideSettings(current => ({ routerValues: current.routerValues || '' })); }}>{guideVariants.map((variant) => <option key={variant} value={variant}>{variantLabel(variant)}</option>)}{unavailableGuideVariants.map((item) => <option key={item.id} value={item.id} disabled>{`${item.label} (unavailable)`}</option>)}</select><FieldHelp>RDMA is selected by default when the cluster advertises the profile’s RDMA device class. Set NIC count in Cache & network. Network selectors and alignment constraints come from the selected Guide.</FieldHelp></ConfigurationField>
                             </div>}

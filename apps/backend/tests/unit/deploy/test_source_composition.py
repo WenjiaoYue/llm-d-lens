@@ -1,7 +1,10 @@
 import asyncio
 import json
+import re
+import tarfile
 from copy import deepcopy
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 import yaml
@@ -36,7 +39,14 @@ def workload(args=None, *, name="engine", role="serving", replicas=1):
     }
 
 
-BINDING = {"model": "example/model", "revision": "pinned", "pvcName": "weights", "namespace": "cache"}
+BINDING = {
+    "model": "example/model",
+    "revision": "pinned",
+    "storageVolumeId": "volume",
+    "namespace": "cache",
+    "volumeSource": {"nfs": {"server": "nfs.example.com", "path": "/exports"}},
+    "pvcName": "weights",
+}
 
 
 def test_single_node_disaggregated_roles_preserve_controller_and_use_requested_sizing():
@@ -109,6 +119,46 @@ def test_placeholders_accept_only_shell_references_defined_by_their_container():
         "${TP_SIZE}",
         "REPLACE_MODEL_SERVER_IMAGE",
     ]
+    lws_container = {
+        "name": "vllm",
+        "command": ["/bin/bash", "-c"],
+        "args": [
+            "START_RANK=$(( ${LWS_WORKER_INDEX:-0} * DP_SIZE_LOCAL ))\n"
+            "exec vllm serve m --data-parallel-address ${LWS_LEADER_ADDRESS} --data-parallel-start-rank ${START_RANK}"
+        ],
+        "env": [{"name": "DP_SIZE_LOCAL", "value": "8"}],
+    }
+    lws_doc = {
+        "kind": "DisaggregatedSet",
+        "spec": {
+            "roles": [
+                {
+                    "name": "prefill",
+                    "spec": {"leaderWorkerTemplate": {"workerTemplate": {"spec": {"containers": [lws_container]}}}},
+                }
+            ]
+        },
+    }
+    assert list(composition.unresolved_placeholders([lws_doc])) == []
+    assert list(
+        composition.unresolved_placeholders(
+            [
+                {
+                    "kind": "Deployment",
+                    "spec": {
+                        "template": {
+                            "spec": {"containers": [{"name": "vllm", "args": ["--addr", "${LWS_LEADER_ADDRESS}"]}]}
+                        }
+                    },
+                }
+            ]
+        )
+    ) == ["${LWS_LEADER_ADDRESS}"]
+    lws_with_bad_sidecar = deepcopy(lws_doc)
+    lws_with_bad_sidecar["spec"]["roles"][0]["spec"]["leaderWorkerTemplate"]["workerTemplate"]["spec"][
+        "containers"
+    ].append({"name": "sidecar", "args": ["echo ${START_RANK}"]})
+    assert list(composition.unresolved_placeholders([lws_with_bad_sidecar])) == ["${START_RANK}"]
 
 
 def test_bind_model_points_hf_hub_cache_at_mounted_model_cache():
@@ -380,12 +430,59 @@ def test_model_binding_is_idempotent_and_preserves_user_resources():
     composition.bind_model(parsed, BINDING)
     assert parsed == once
     pod = parsed[0]["spec"]["template"]["spec"]
-    assert [volume["name"] for volume in pod["volumes"]] == ["lens-model-cache", "lens-hf-modules"]
+    assert pod["volumes"] == [
+        {"name": "lens-model-cache", **BINDING["volumeSource"]},
+        {"name": "lens-hf-modules", "emptyDir": {}},
+    ]
     assert pod["containers"][0]["args"][0] == "example/model"
     assert "--revision=pinned" in pod["containers"][0]["args"]
+    assert pod["containers"][0]["volumeMounts"] == [
+        {"name": "lens-model-cache", "mountPath": "/model-cache", "readOnly": True},
+        {"name": "lens-hf-modules", "mountPath": "/hf-modules"},
+    ]
     pod["containers"][0]["volumeMounts"][0]["readOnly"] = False
     with pytest.raises(GuideError, match="Conflicting"):
         composition.bind_model(parsed, BINDING)
+
+
+def test_bind_model_replaces_matching_legacy_pvc_and_rejects_other_claims():
+    parsed = [workload()]
+    pod = parsed[0]["spec"]["template"]["spec"]
+    pod["volumes"] = [
+        {
+            "name": "lens-model-cache",
+            "persistentVolumeClaim": {"claimName": BINDING["pvcName"]},
+        }
+    ]
+    pod["containers"][0]["volumeMounts"] = [{"name": "lens-model-cache", "mountPath": "/model-cache", "readOnly": True}]
+    composition.bind_model(parsed, BINDING)
+    assert pod["volumes"] == [
+        {"name": "lens-model-cache", **BINDING["volumeSource"]},
+        {"name": "lens-hf-modules", "emptyDir": {}},
+    ]
+
+    legacy = [workload()]
+    legacy_pod = legacy[0]["spec"]["template"]["spec"]
+    legacy_pod["volumes"] = [
+        {
+            "name": "lens-model-cache",
+            "persistentVolumeClaim": {"claimName": "another-claim"},
+        }
+    ]
+    with pytest.raises(GuideError, match="Conflicting lens-model-cache volume"):
+        composition.bind_model(legacy, BINDING)
+
+    unresolved = [workload()]
+    unresolved_pod = unresolved[0]["spec"]["template"]["spec"]
+    unresolved_pod["volumes"] = [
+        {
+            "name": "lens-model-cache",
+            "persistentVolumeClaim": {"claimName": BINDING["pvcName"]},
+        }
+    ]
+    binding_without_claim = {key: value for key, value in BINDING.items() if key != "pvcName"}
+    with pytest.raises(GuideError, match="Conflicting lens-model-cache volume"):
+        composition.bind_model(unresolved, binding_without_claim)
 
 
 def test_effective_facts_are_role_scoped_and_not_runtime_success():
@@ -548,6 +645,62 @@ def test_source_environment_preserves_literal_and_default_chart_pins(source_tree
     }
 
 
+def test_real_kustomize_renders_a_kustomize_component_asset(tmp_path, monkeypatch):
+    # kubectl's default loader rejects an absolute path in a Component's wrapper
+    # kustomization.yaml ("new root ... cannot be absolute"); render_unit must
+    # pass --load-restrictor=LoadRestrictionsNone for this synthetic wrapper.
+    monkeypatch.setenv("LENS_SCRATCH_DIR", str(tmp_path / "scratch"))
+    monkeypatch.setenv("LENS_CACHE_DIR", str(tmp_path / "cache"))
+    root = tmp_path / "source"
+    root.mkdir()
+    shell.run_sync(["git", "-C", str(root), "init", "-q"])
+    guide = root / "guides" / "optimized-baseline"
+    component = guide / "modelserver" / "component"
+    component.mkdir(parents=True)
+    (guide / "README.md").write_text("# Optimized baseline\n", encoding="utf-8")
+    (guide / "guide.yaml").write_text(
+        yaml.safe_dump({"name": "optimized-baseline", "env": {"static": {}}}), encoding="utf-8"
+    )
+    (component / "extra-configmap.yaml").write_text(
+        yaml.safe_dump({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "extra"}, "data": {"k": "v"}}),
+        encoding="utf-8",
+    )
+    (component / "kustomization.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "apiVersion": "kustomize.config.k8s.io/v1alpha1",
+                "kind": "Component",
+                "resources": ["extra-configmap.yaml"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    shell.run_sync(["git", "-C", str(root), "add", "."])
+    result = shell.run_sync(
+        [
+            "git",
+            "-C",
+            str(root),
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            "fixture",
+        ]
+    )
+    assert result.ok
+
+    async def run():
+        catalog = await catalog_module.inventory(root)
+        asset = next(item for item in catalog["assets"] if item["kind"] == "component")
+        return await composition.render_unit(root, catalog, {"path": asset["path"]})
+
+    preview = asyncio.run(run())
+    assert any(doc.get("kind") == "ConfigMap" and doc["metadata"]["name"] == "extra" for doc in preview["documents"])
+
+
 def test_real_kustomize_applies_replacement_before_feature_detection(source_tree):
     async def run():
         catalog = await catalog_module.inventory(source_tree)
@@ -587,6 +740,244 @@ def test_source_checkout_is_extracted_once_per_commit(source_tree, monkeypatch):
 
     asyncio.run(run())
     assert sum(argv[:2] == ["git", "-C"] for argv in archives) == 1
+
+
+SOURCE_ARCHIVE_ERROR = "Source archive contains escaping paths or unsupported links."
+
+
+def _symlink_source_repo(root, links, *, directories=()):
+    root.mkdir(parents=True)
+    shell.run_sync(["git", "-C", str(root), "init", "-q"])
+    (root / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+    for directory in directories:
+        path = root / directory
+        path.mkdir(parents=True, exist_ok=True)
+        (path / "README.md").write_text(f"# {directory}\n", encoding="utf-8")
+    for link, target in links.items():
+        link_path = root / link
+        link_path.parent.mkdir(parents=True, exist_ok=True)
+        link_path.symlink_to(target)
+    shell.run_sync(["git", "-C", str(root), "add", "."])
+    result = shell.run_sync(
+        [
+            "git",
+            "-C",
+            str(root),
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            "symlinks",
+        ]
+    )
+    assert result.ok
+    return shell.run_sync(["git", "-C", str(root), "rev-parse", "HEAD"]).stdout.strip()
+
+
+def test_source_checkout_keeps_internal_symlinks(tmp_path, monkeypatch):
+    monkeypatch.setenv("LENS_SCRATCH_DIR", str(tmp_path / "scratch"))
+    monkeypatch.setenv("LENS_CACHE_DIR", str(tmp_path / "cache"))
+    repo = tmp_path / "source"
+    head = _symlink_source_repo(
+        repo,
+        {
+            "CLAUDE.md": "AGENTS.md",
+            ".github/copilot-instructions.md": "../AGENTS.md",
+            "docs": "guides",
+        },
+        directories=("guides",),
+    )
+
+    checkout = asyncio.run(composition.source_checkout(repo, head))
+
+    assert (checkout / "CLAUDE.md").is_symlink()
+    assert (checkout / "CLAUDE.md").read_text(encoding="utf-8") == "# Agents\n"
+    assert (checkout / ".github/copilot-instructions.md").is_symlink()
+    assert (checkout / ".github/copilot-instructions.md").read_text(encoding="utf-8") == "# Agents\n"
+    assert (checkout / "CLAUDE.md").resolve() == (checkout / "AGENTS.md").resolve()
+    assert (checkout / "docs").is_symlink()
+    assert (checkout / "docs/README.md").read_text(encoding="utf-8") == "# guides\n"
+
+
+@pytest.mark.parametrize(
+    ("name", "links"),
+    [
+        ("escaping", {"escape.md": "../outside.md"}),
+        ("absolute", {"absolute.md": "/etc/passwd"}),
+        ("dangling", {"dangling.md": "missing.md"}),
+        ("chain", {"a.md": "b.md", "b.md": "AGENTS.md"}),
+        ("loop", {"a.md": "b.md", "b.md": "a.md"}),
+        ("directory-cycle", {"a/loop": "."}),
+        ("mutual-directory-cycle", {"a/to_b": "../b", "b/to_a": "../a"}),
+    ],
+)
+def test_source_checkout_rejects_unsafe_symlinks(tmp_path, monkeypatch, name, links):
+    monkeypatch.setenv("LENS_SCRATCH_DIR", str(tmp_path / "scratch"))
+    monkeypatch.setenv("LENS_CACHE_DIR", str(tmp_path / "cache"))
+    repo = tmp_path / name
+    head = _symlink_source_repo(repo, links)
+
+    with pytest.raises(composition.GuideError, match=re.escape(SOURCE_ARCHIVE_ERROR)):
+        asyncio.run(composition.source_checkout(repo, head))
+
+
+def _tar_member(name, kind=tarfile.REGTYPE, linkname=""):
+    member = tarfile.TarInfo(name)
+    member.type = kind
+    member.linkname = linkname
+    return member
+
+
+@pytest.mark.parametrize(
+    "members",
+    [
+        pytest.param([_tar_member("hardlink", tarfile.LNKTYPE, "AGENTS.md")], id="hardlink"),
+        pytest.param([_tar_member("pipe", tarfile.FIFOTYPE)], id="fifo"),
+        pytest.param([_tar_member("/etc/passwd")], id="absolute"),
+        pytest.param([_tar_member("../escape")], id="parent-escape"),
+        pytest.param(
+            [
+                _tar_member("real", tarfile.DIRTYPE),
+                _tar_member("link", tarfile.SYMTYPE, "real"),
+                _tar_member("link/child"),
+            ],
+            id="under-symlink",
+        ),
+        pytest.param([_tar_member("a"), _tar_member("a")], id="duplicate"),
+        pytest.param(
+            [_tar_member("a/", tarfile.DIRTYPE), _tar_member("a")],
+            id="duplicate-dir-file",
+        ),
+        pytest.param([_tar_member("a//b"), _tar_member("a/b")], id="duplicate-normalized"),
+        pytest.param([_tar_member("a"), _tar_member("a/b")], id="file-parent-conflict"),
+        pytest.param(
+            [
+                _tar_member("a", tarfile.DIRTYPE),
+                _tar_member("a/loop", tarfile.SYMTYPE, "."),
+            ],
+            id="directory-cycle",
+        ),
+        pytest.param(
+            [
+                _tar_member("a", tarfile.DIRTYPE),
+                _tar_member("b", tarfile.DIRTYPE),
+                _tar_member("a/to_b", tarfile.SYMTYPE, "../b"),
+                _tar_member("b/to_a", tarfile.SYMTYPE, "../a"),
+            ],
+            id="mutual-directory-cycle",
+        ),
+        pytest.param(
+            [
+                _tar_member("sub", tarfile.DIRTYPE),
+                _tar_member("f"),
+                _tar_member("d", tarfile.SYMTYPE, "sub"),
+                _tar_member("x", tarfile.SYMTYPE, "d/../f"),
+            ],
+            id="traverses-symlink-component",
+        ),
+        pytest.param(
+            [
+                _tar_member("p", tarfile.DIRTYPE),
+                _tar_member("p/q", tarfile.DIRTYPE),
+                _tar_member("p/r", tarfile.DIRTYPE),
+                _tar_member("p/z"),
+                _tar_member("p/q/a", tarfile.SYMTYPE, "../r"),
+                _tar_member("x", tarfile.SYMTYPE, "p/q/a/../../z"),
+            ],
+            id="traverses-symlink-before-parent",
+        ),
+        pytest.param(
+            [
+                _tar_member("AGENTS.md"),
+                _tar_member("link", tarfile.SYMTYPE, "AGENTS.md/"),
+            ],
+            id="trailing-slash-file",
+        ),
+    ],
+)
+def test_validate_source_archive_rejects_unsafe_members(members):
+    with pytest.raises(composition.GuideError, match=re.escape(SOURCE_ARCHIVE_ERROR)):
+        composition._validate_source_archive(members)
+
+
+def test_validate_source_archive_accepts_safe_symlinks():
+    composition._validate_source_archive(
+        [
+            _tar_member("AGENTS.md"),
+            _tar_member("guides", tarfile.DIRTYPE),
+            _tar_member("guides/README.md"),
+            _tar_member("CLAUDE.md", tarfile.SYMTYPE, "AGENTS.md"),
+            _tar_member("docs", tarfile.SYMTYPE, "guides"),
+            _tar_member(".github/copilot-instructions.md", tarfile.SYMTYPE, "../AGENTS.md"),
+            _tar_member("root-instructions.md", tarfile.SYMTYPE, ".github/../AGENTS.md"),
+        ]
+    )
+
+
+@pytest.mark.asyncio
+async def test_compose_binds_only_the_precise_tokenizer_pool_and_rebinds_edited_yaml(source_tree, monkeypatch):
+    catalog = await catalog_module.inventory(source_tree)
+    monkeypatch.setattr(composition, "authorized_inventory", AsyncMock(return_value=(source_tree, catalog)))
+    monkeypatch.setattr(composition, "model_binding", AsyncMock(return_value=BINDING))
+    monkeypatch.setattr(composition, "check_target", AsyncMock(return_value={"warnings": []}))
+
+    pool = workload(name="tokenizer")
+    template = pool["spec"]["template"]
+    template["metadata"]["labels"] = {
+        "app.kubernetes.io/component": "tokenizer",
+        "app.kubernetes.io/part-of": "precise-prefix-cache-routing",
+    }
+    template["spec"] = {
+        "containers": [
+            {
+                "name": "tokenizer",
+                "image": "cpu:pinned",
+                "command": ["vllm", "launch", "render"],
+                "args": ["original/model", "--renderer-num-workers=4"],
+                "env": [{"name": "HF_HOME", "value": "/tmp/hf"}],
+                "volumeMounts": [{"name": "hf-cache", "mountPath": "/tmp/hf"}],
+            }
+        ],
+        "volumes": [{"name": "hf-cache", "emptyDir": {}}],
+    }
+    other = deepcopy(pool)
+    other["metadata"]["name"] = "other-tokenizer"
+    other["spec"]["template"]["metadata"]["labels"]["app.kubernetes.io/part-of"] = "other-guide"
+    body = {
+        "commit": catalog["commit"],
+        "clusterId": "fixture",
+        "namespace": "cache",
+        "units": [{"path": "guides/optimized-baseline/modelserver/overlay"}],
+        "sourcePlan": {"documents": [pool, other]},
+    }
+    result = await composition.compose(None, body)
+    docs = composition.documents(result["files"][0]["content"])
+    pods = {d["metadata"]["name"]: d["spec"]["template"]["spec"] for d in docs if d["kind"] == "Deployment"}
+    tokenizer = pods["tokenizer"]["containers"][0]
+    assert tokenizer["args"] == [
+        BINDING["model"],
+        "--renderer-num-workers=4",
+        f"--revision={BINDING['revision']}",
+    ]
+    assert tokenizer["image"] == "cpu:pinned"
+    assert pods["tokenizer"]["volumes"] == [{"name": "lens-model-cache", **BINDING["volumeSource"]}]
+    assert pods["engine"]["volumes"] == [*pods["tokenizer"]["volumes"], {"name": "lens-hf-modules", "emptyDir": {}}]
+    assert tokenizer["volumeMounts"] == [{"name": "lens-model-cache", "mountPath": "/model-cache", "readOnly": True}]
+    env = {item["name"]: item["value"] for item in tokenizer["env"]}
+    assert env["HF_HOME"] == "/model-cache"
+    assert env["HF_HUB_OFFLINE"] == env["TRANSFORMERS_OFFLINE"] == "1"
+    assert pods["other-tokenizer"] == other["spec"]["template"]["spec"]
+
+    tokenizer["args"][0] = "stale/model"
+    pods["tokenizer"]["volumes"][0] = {
+        "name": "lens-model-cache",
+        "persistentVolumeClaim": {"claimName": BINDING["pvcName"]},
+    }
+    body["finalConfiguration"] = {"baseChecksum": result["compositionChecksum"], "content": composition.dump(docs)}
+    edited = await composition.compose(None, body)
+    assert edited["files"][0]["content"] == result["files"][0]["content"]
 
 
 def test_python_composition_round_trip_and_stale_edits(source_tree, monkeypatch):
@@ -847,6 +1238,80 @@ def test_prefix_affinity_insertion_preserves_decode_profile():
         {"pluginRef": "prefix-cache-affinity-filter"} in profile["plugins"]
         for profile in updated["schedulingProfiles"][:2]
     )
+
+
+def _latency_router(plugins, *, streaming=True):
+    """An EPP Deployment whose --config-file names one of two ConfigMap policies."""
+    producer = {"type": "predicted-latency-producer", "parameters": {"streamingMode": streaming}}
+    configs = {
+        "active.yaml": {"kind": "EndpointPickerConfig", "plugins": [producer, *plugins], "schedulingProfiles": []},
+        # An unused sibling policy must never decide the result.
+        "unused.yaml": {
+            "kind": "EndpointPickerConfig",
+            "plugins": [{"type": "latency-slo-admitter"}, {"type": "slo-headroom-tier-filter"}],
+            "schedulingProfiles": [],
+        },
+    }
+    container = {"name": "epp", "args": ["--config-file", "/config/active.yaml"]}
+    return [
+        {"kind": "Deployment", "spec": {"template": {"spec": {"containers": [container]}}}},
+        {"kind": "ConfigMap", "data": {name: yaml.safe_dump(config) for name, config in configs.items()}},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("file", "plugins", "streaming", "rejected"),
+    [
+        (
+            "predicted-latency-slo",
+            [{"type": "latency-slo-admitter"}, {"type": "slo-headroom-tier-filter"}],
+            True,
+            False,
+        ),
+        ("predicted-latency-slo", [{"type": "slo-headroom-tier-filter"}], True, True),
+        (
+            "predicted-latency-slo",
+            [{"type": "latency-slo-admitter"}, {"type": "slo-headroom-tier-filter"}],
+            False,
+            True,
+        ),
+        ("predicted-latency", [{"type": "latency-scorer"}], False, False),
+        ("predicted-latency", [{"type": "latency-slo-admitter"}], False, True),
+    ],
+)
+def test_predicted_latency_mode_must_match_the_policy_the_router_starts_with(file, plugins, streaming, rejected):
+    body = {"router": {"values": [{"path": f"guides/predicted-latency-routing/router/{file}.values.yaml"}]}}
+    parsed = _latency_router(plugins, streaming=streaming)
+    if rejected:
+        with pytest.raises(GuideError, match="predicted latency routing"):
+            composition.verify_predicted_latency_mode(parsed, body)
+    else:
+        composition.verify_predicted_latency_mode(parsed, body)
+
+
+def test_predicted_latency_check_ignores_other_guides_and_rejects_unreadable_policy():
+    other = {"router": {"values": [{"path": "guides/optimized-baseline/router/standalone.values.yaml"}]}}
+    composition.verify_predicted_latency_mode([], other)
+    slo = {
+        "router": {"values": [{"path": "guides/predicted-latency-routing/router/predicted-latency-slo.values.yaml"}]}
+    }
+    with pytest.raises(GuideError, match="no readable router plugin configuration"):
+        composition.verify_predicted_latency_mode([], slo)
+
+
+@pytest.mark.parametrize(
+    ("plugins", "mode"),
+    [
+        ([{"type": "latency-scorer"}], "routing-only"),
+        ([{"type": "latency-scorer"}, {"type": "latency-slo-admitter"}], "slo-aware"),
+        ([{"type": "token-load-scorer"}], None),
+    ],
+)
+def test_rendered_facts_report_predicted_latency_routing_and_its_mode(plugins, mode):
+    facts = composition.rendered_optimizations(_latency_router(plugins), "a" * 40)
+    latency = next(item for item in facts["features"] if item["id"] == "latency")
+    assert latency["state"] == ("configured" if mode else "not-declared")
+    assert latency["mode"] == mode
 
 
 def test_check_target_handles_403_external_refs_prometheus_fallback_and_401(monkeypatch):
@@ -1231,9 +1696,10 @@ def test_discover_remote_environment_device_classes_verification_and_401(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_model_binding_resolves_local_disk_and_nfs_namespace(monkeypatch):
+async def test_model_binding_resolves_inline_sources_across_namespaces(monkeypatch):
     from llm_d_lens.model_cache import router as model_cache_router
     from llm_d_lens.storage import router as storage_router
+    from llm_d_lens.storage import service as storage_service
 
     async def fake_require_internal(_request, _path):
         return None
@@ -1248,25 +1714,43 @@ async def test_model_binding_resolves_local_disk_and_nfs_namespace(monkeypatch):
             "source": {"kind": "huggingface", "huggingface": {"repoId": "org/model", "revision": "main"}},
         }
 
+    def no_runner(_cluster_id):
+        raise FileNotFoundError("no kubeconfig")
+
     monkeypatch.setattr(composition, "require_internal_permission", fake_require_internal)
     monkeypatch.setattr(model_cache_router, "get_entry", fake_get_entry)
-
-    for volume_payload in (
-        {
-            "id": "vol-1",
-            "clusterId": "cluster-1",
-            "status": "ready",
-            "pvcName": "prism-storage-vol-1",
-            "localDisk": {"hostPath": "/data/models", "namespace": "lens-edit"},
-        },
-        {
-            "id": "vol-1",
-            "clusterId": "cluster-1",
-            "status": "ready",
-            "pvcName": "prism-storage-vol-1",
-            "nfs": {"server": "nfs.example.com", "path": "/exports", "namespace": "lens-edit"},
-        },
-    ):
+    monkeypatch.setattr(storage_service, "scoped_runner", no_runner)
+    cases = (
+        (
+            {
+                "id": "vol-1",
+                "clusterId": "cluster-1",
+                "name": "models",
+                "status": "ready",
+                "kind": "local-disk",
+                "capacity": "10Gi",
+                "readOnly": True,
+                "purposes": ["model-cache"],
+                "localDisk": {"hostPath": "/data/models", "namespace": "lens-edit"},
+            },
+            {"hostPath": {"path": "/data/models", "type": "DirectoryOrCreate"}},
+        ),
+        (
+            {
+                "id": "vol-1",
+                "clusterId": "cluster-1",
+                "name": "models",
+                "status": "ready",
+                "kind": "nfs",
+                "capacity": "10Gi",
+                "readOnly": True,
+                "purposes": ["model-cache"],
+                "nfs": {"server": "nfs.example.com", "path": "/exports", "namespace": "lens-edit"},
+            },
+            {"nfs": {"server": "nfs.example.com", "path": "/exports"}},
+        ),
+    )
+    for volume_payload, expected_source in cases:
 
         async def fake_get_volume(_volume_id, _request, _payload=volume_payload):
             return _payload
@@ -1274,10 +1758,207 @@ async def test_model_binding_resolves_local_disk_and_nfs_namespace(monkeypatch):
         monkeypatch.setattr(storage_router, "get_volume", fake_get_volume)
         binding = await composition.model_binding(
             None,
-            {"clusterId": "cluster-1", "namespace": "lens-edit", "modelCacheEntryId": "mc-1"},
+            {"clusterId": "cluster-1", "namespace": "deploy-ns", "modelCacheEntryId": "mc-1"},
         )
-        assert binding["namespace"] == "lens-edit"
-        assert binding["pvcName"] == "prism-storage-vol-1"
+        assert binding["namespace"] == "deploy-ns"
+        assert binding["volumeSource"] == expected_source
+        assert binding["storageVolumeId"] == "vol-1"
+        assert "pvcName" not in binding
+
+
+@pytest.mark.asyncio
+async def test_model_binding_reports_storage_auth_failure_as_401(monkeypatch):
+    from llm_d_lens.deploy.slice_capacity import ClusterInventoryAuthError
+    from llm_d_lens.model_cache import router as model_cache_router
+    from llm_d_lens.storage import router as storage_router
+    from llm_d_lens.storage import service as storage_service
+
+    async def fake_require_internal(_request, _path):
+        return None
+
+    async def fake_get_entry(entry_id, _request):
+        return {
+            "id": entry_id,
+            "clusterId": "cluster-1",
+            "storageVolumeId": "vol-1",
+            "status": "ready",
+            "nodeProgress": [{"node": "*", "status": "ready"}],
+            "source": {"kind": "huggingface", "huggingface": {"repoId": "org/model", "revision": "main"}},
+        }
+
+    async def fake_get_volume(_volume_id, _request):
+        return {
+            "id": "vol-1",
+            "clusterId": "cluster-1",
+            "name": "models",
+            "status": "ready",
+            "kind": "nfs",
+            "capacity": "10Gi",
+            "readOnly": True,
+            "purposes": ["model-cache"],
+            "nfs": {"server": "nfs.example.com", "path": "/exports", "namespace": "lens-edit"},
+        }
+
+    async def unauthorized(*_args, **_kwargs):
+        raise ClusterInventoryAuthError("Cluster kubeconfig is unauthorized (401).")
+
+    monkeypatch.setattr(composition, "require_internal_permission", fake_require_internal)
+    monkeypatch.setattr(model_cache_router, "get_entry", fake_get_entry)
+    monkeypatch.setattr(storage_router, "get_volume", fake_get_volume)
+    monkeypatch.setattr(storage_service, "resolve_mount_source", unauthorized)
+    response = await source_response(
+        composition.model_binding(
+            None,
+            {"clusterId": "cluster-1", "namespace": "deploy-ns", "modelCacheEntryId": "mc-1"},
+        )
+    )
+    assert response.status_code == 401
+
+
+@pytest.mark.parametrize(
+    ("level", "volume", "allowed"),
+    [
+        ("baseline", {"nfs": {"server": "nfs.example.com", "path": "/exports"}}, True),
+        (
+            "baseline",
+            {"hostPath": {"path": "/data/models", "type": "DirectoryOrCreate"}},
+            False,
+        ),
+        ("restricted", {"nfs": {"server": "nfs.example.com", "path": "/exports"}}, False),
+        (
+            "restricted",
+            {"hostPath": {"path": "/data/models", "type": "DirectoryOrCreate"}},
+            False,
+        ),
+    ],
+)
+def test_check_target_enforces_pod_security_for_inline_storage(monkeypatch, level, volume, allowed):
+    parsed = [workload(replicas=1)]
+    pod = parsed[0]["spec"]["template"]["spec"]
+    pod["volumes"] = [{"name": "model-cache", **volume}]
+
+    async def session(*_):
+        return SimpleNamespace(server_id="fixture")
+
+    async def kubectl(args, **kwargs):
+        if args[:2] == ["get", "namespace"]:
+            return SimpleNamespace(
+                ok=True,
+                stdout=json.dumps(
+                    {
+                        "metadata": {
+                            "name": "lens-deploy-1",
+                            "labels": {"pod-security.kubernetes.io/enforce": level},
+                        }
+                    }
+                ),
+                stderr="",
+            )
+        return SimpleNamespace(ok=True, stdout='{"items":[]}', stderr="")
+
+    monkeypatch.setattr(composition, "validate_planning_session", session)
+    monkeypatch.setattr(composition, "run_kubectl", kubectl)
+    body = {"clusterId": "fixture", "clusterSessionId": "session", "namespace": "lens-deploy-1"}
+    if allowed:
+        result = asyncio.run(composition.check_target(None, body, parsed))
+        assert result["demand"] == {}
+        assert not any("Pod Security" in warning for warning in result["warnings"])
+    else:
+        with pytest.raises(GuideError, match="Pod Security"):
+            asyncio.run(composition.check_target(None, body, parsed))
+
+
+def test_check_target_uses_planned_namespace_labels_and_warns_when_unreadable(monkeypatch):
+    parsed = [
+        {
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": {
+                "name": "lens-deploy-1",
+                "labels": {"pod-security.kubernetes.io/enforce": "restricted"},
+            },
+        },
+        workload(replicas=1),
+    ]
+    parsed[1]["spec"]["template"]["spec"]["volumes"] = [
+        {"name": "model-cache", "nfs": {"server": "nfs.example.com", "path": "/exports"}}
+    ]
+
+    async def session(*_):
+        return SimpleNamespace(server_id="fixture")
+
+    async def kubectl_403(args, **kwargs):
+        if args[:2] == ["get", "namespace"]:
+            return SimpleNamespace(ok=False, stdout="", stderr="Error from server (Forbidden): is forbidden")
+        return SimpleNamespace(ok=True, stdout='{"items":[]}', stderr="")
+
+    monkeypatch.setattr(composition, "validate_planning_session", session)
+    monkeypatch.setattr(composition, "run_kubectl", kubectl_403)
+    body = {"clusterId": "fixture", "clusterSessionId": "session", "namespace": "lens-deploy-1"}
+    with pytest.raises(GuideError, match="Pod Security"):
+        asyncio.run(composition.check_target(None, body, parsed))
+
+    parsed[0]["metadata"]["labels"] = {}
+    result = asyncio.run(composition.check_target(None, body, parsed))
+    assert any("could not be read" in warning for warning in result["warnings"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "entry_override",
+    [
+        {"pendingSyncNodes": ["node-2"]},
+        {"nodeProgress": [{"node": "node-1", "status": "ready"}, {"node": "node-2", "status": "downloading"}]},
+        {"status": "downloading"},
+    ],
+)
+async def test_model_binding_rejects_pending_sync_and_unready_entries(monkeypatch, entry_override):
+    from llm_d_lens.model_cache import router as model_cache_router
+    from llm_d_lens.storage import router as storage_router
+    from llm_d_lens.storage import service as storage_service
+
+    async def fake_require_internal(_request, _path):
+        return None
+
+    entry = {
+        "id": "mc-1",
+        "clusterId": "cluster-1",
+        "storageVolumeId": "vol-1",
+        "status": "ready",
+        "nodeProgress": [{"node": "*", "status": "ready"}],
+        "source": {"kind": "huggingface", "huggingface": {"repoId": "org/model", "revision": "main"}},
+        **entry_override,
+    }
+    volume = {
+        "id": "vol-1",
+        "clusterId": "cluster-1",
+        "name": "models",
+        "status": "ready",
+        "kind": "nfs",
+        "capacity": "10Gi",
+        "readOnly": True,
+        "purposes": ["model-cache"],
+        "nfs": {"server": "nfs.example.com", "path": "/exports", "namespace": "lens-edit"},
+    }
+
+    async def fake_get_entry(_entry_id, _request):
+        return entry
+
+    async def fake_get_volume(_volume_id, _request):
+        return volume
+
+    monkeypatch.setattr(composition, "require_internal_permission", fake_require_internal)
+    monkeypatch.setattr(model_cache_router, "get_entry", fake_get_entry)
+    monkeypatch.setattr(storage_router, "get_volume", fake_get_volume)
+    monkeypatch.setattr(
+        storage_service, "scoped_runner", lambda _cluster_id: (_ for _ in ()).throw(FileNotFoundError("missing"))
+    )
+    with pytest.raises(GuideError, match="ready and synchronized") as error:
+        await composition.model_binding(
+            None,
+            {"clusterId": "cluster-1", "namespace": "deploy-ns", "modelCacheEntryId": "mc-1"},
+        )
+    assert error.value.status == 409
 
 
 @pytest.mark.asyncio
@@ -1333,6 +2014,131 @@ async def test_render_router_applies_provider_transport_after_overrides(tmp_path
     }
     await composition.render_router(catalog, override_set_body)
     assert calls[-1][-4:] == expected_transport
+
+
+@pytest.mark.asyncio
+async def test_render_router_marks_namespaced_rbac_only(tmp_path, monkeypatch):
+    from llm_d_lens.deploy.capabilities import deployment_rbac_labels
+
+    archive = tmp_path / "llm-d-router-standalone-1.0.0.tgz"
+    archive.write_bytes(b"tgz")
+    chart_labels = {"app.kubernetes.io/component": "router"}
+    chart_annotations = {"chart.example/keep": "true"}
+    rendered = [
+        {
+            "apiVersion": "v1",
+            "kind": "ServiceAccount",
+            "metadata": {
+                "name": "rel-epp",
+                "namespace": "models",
+                "labels": {"app.kubernetes.io/name": "router"},
+                "annotations": chart_annotations,
+            },
+        },
+        {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "Role",
+            "metadata": {
+                "name": "rel-epp",
+                "namespace": "models",
+                "labels": chart_labels,
+                "annotations": chart_annotations,
+            },
+            "rules": [{"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get"]}],
+        },
+        {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "RoleBinding",
+            "metadata": {
+                "name": "rel-epp",
+                "namespace": "models",
+                "labels": chart_labels,
+                "annotations": chart_annotations,
+            },
+            "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "rel-epp"},
+            "subjects": [{"kind": "ServiceAccount", "name": "rel-epp", "namespace": "models"}],
+        },
+        {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "ClusterRole",
+            "metadata": {"name": "rel-auth", "labels": chart_labels, "annotations": chart_annotations},
+            "rules": [{"apiGroups": ["authentication.k8s.io"], "resources": ["tokenreviews"], "verbs": ["create"]}],
+        },
+        {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "ClusterRoleBinding",
+            "metadata": {"name": "rel-auth", "labels": chart_labels, "annotations": chart_annotations},
+            "roleRef": {
+                "apiGroup": "rbac.authorization.k8s.io",
+                "kind": "ClusterRole",
+                "name": "rel-auth",
+            },
+            "subjects": [{"kind": "ServiceAccount", "name": "rel-epp", "namespace": "models"}],
+        },
+        {
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {
+                "name": "rel-epp",
+                "namespace": "models",
+                "labels": chart_labels,
+                "annotations": chart_annotations,
+            },
+            "spec": {"template": {"spec": {"containers": [{"name": "epp", "image": "router:pinned"}]}}},
+        },
+        {
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "rel-config", "namespace": "models", "labels": chart_labels},
+            "data": {"key": "value"},
+        },
+    ]
+    rendered_text = composition.dump(rendered)
+
+    async def fake_chart_archive(chart, version):
+        return archive
+
+    async def fake_command(argv, timeout=90):
+        return rendered_text
+
+    monkeypatch.setattr(composition, "chart_archive", fake_chart_archive)
+    monkeypatch.setattr(composition, "command", fake_command)
+    catalog = {"assets": [{"path": "router.yaml", "kind": "values", "content": "router: {}\n"}]}
+    body = {
+        "namespace": "models",
+        "router": {"mode": "standalone", "release": "rel", "values": [{"path": "router.yaml"}]},
+    }
+
+    docs = await composition.render_router(catalog, body)
+    by_ref = {(doc["kind"], doc["metadata"]["name"]): doc for doc in docs}
+    marker = deployment_rbac_labels("models")
+    assert by_ref[("ServiceAccount", "rel-epp")]["metadata"]["labels"] == {
+        "app.kubernetes.io/name": "router",
+        **marker,
+    }
+    for kind, name in (("Role", "rel-epp"), ("RoleBinding", "rel-epp")):
+        metadata = by_ref[(kind, name)]["metadata"]
+        assert metadata["annotations"] == chart_annotations
+        assert metadata["labels"] == {**chart_labels, **marker}
+    assert by_ref[("ServiceAccount", "rel-epp")]["metadata"]["annotations"] == chart_annotations
+    for kind, name in (("ClusterRole", "rel-auth"), ("ClusterRoleBinding", "rel-auth")):
+        metadata = by_ref[(kind, name)]["metadata"]
+        assert metadata == {
+            "name": name,
+            "labels": chart_labels,
+            "annotations": chart_annotations,
+        }
+    assert by_ref[("Deployment", "rel-epp")]["metadata"] == {
+        "name": "rel-epp",
+        "namespace": "models",
+        "labels": chart_labels,
+        "annotations": chart_annotations,
+    }
+    assert by_ref[("ConfigMap", "rel-config")]["metadata"] == {
+        "name": "rel-config",
+        "namespace": "models",
+        "labels": chart_labels,
+    }
 
 
 @pytest.mark.asyncio
@@ -1609,6 +2415,44 @@ def test_guide_planning_image_priority_and_override_preservation():
             None,
             {"accelerator": "nvidia", "runtimeImage": "untagged"},
         )
+
+
+def test_compose_falls_back_to_profile_image_without_cluster_image(source_tree, monkeypatch):
+    seen = []
+
+    async def authorized(request, body):
+        return source_tree, await catalog_module.inventory(source_tree)
+
+    async def binding(request, body):
+        return BINDING
+
+    async def render(root, catalog, selection):
+        seen.append(selection["runtimeImage"])
+        raise GuideError("stop")
+
+    monkeypatch.setattr(composition, "authorized_inventory", authorized)
+    monkeypatch.setattr(composition, "model_binding", binding)
+    monkeypatch.setattr(composition, "render_unit", render)
+    monkeypatch.setattr(composition, "resolve_cluster_vllm_image", lambda _cid: None)
+
+    async def run():
+        catalog = await catalog_module.inventory(source_tree)
+        with pytest.raises(GuideError, match="stop"):
+            await composition.compose(
+                None,
+                {
+                    "commit": catalog["commit"],
+                    "clusterId": "fixture",
+                    "namespace": "cache",
+                    "units": [{"path": "guides/optimized-baseline/modelserver/overlay"}],
+                    "guideSelection": {"accelerator": "gpu"},
+                    "validateCluster": False,
+                },
+            )
+
+    asyncio.run(run())
+    assert seen == [composition.runtime_image(accelerator="gpu")]
+    assert seen[0]
 
 
 def test_compose_inherits_cluster_vllm_image_and_respects_explicit_override(source_tree, monkeypatch):
@@ -2897,3 +3741,208 @@ def test_check_target_403_fallback_regressions_401_502_insufficient_gpus_and_bud
     budget_body = {**body, "deploymentIntent": {"maxDevices": 1}}
     with pytest.raises(GuideError, match="above the budget"):
         asyncio.run(composition.check_target(None, budget_body, parsed))
+
+
+def _autoscaling_catalog(guide="workload-autoscaling/keda-epp"):
+    return {"assets": [{"path": "guides/scaling/unit", "guide": guide}]}
+
+
+def _autoscaling_units():
+    return [{"path": "guides/scaling/unit"}]
+
+
+def test_validate_autoscaling_request_allows_requests_without_autoscaling_guides():
+    composition.validate_autoscaling_request(
+        [{"path": "guides/optimized-baseline/unit"}],
+        {"assets": [{"path": "guides/optimized-baseline/unit", "guide": "optimized-baseline"}]},
+        {},
+    )
+
+
+def test_validate_autoscaling_request_rejects_enabled_flag_without_autoscaling_unit():
+    with pytest.raises(GuideError, match="workload-autoscaling/keda-epp must be included"):
+        composition.validate_autoscaling_request(
+            [{"path": "guides/optimized-baseline/unit"}],
+            {"assets": [{"path": "guides/optimized-baseline/unit", "guide": "optimized-baseline"}]},
+            {"autoscalingEnabled": True},
+        )
+
+
+def test_validate_autoscaling_request_rejects_pd_disaggregation():
+    pd_catalog = {
+        "assets": [
+            {"path": "guides/pd/unit", "guide": "pd-disaggregation"},
+            {"path": "guides/scaling/unit", "guide": "workload-autoscaling/keda-epp"},
+        ]
+    }
+    with pytest.raises(GuideError, match="Prefill / Decode separation"):
+        composition.validate_autoscaling_request(
+            [{"path": "guides/pd/unit"}, {"path": "guides/scaling/unit"}],
+            pd_catalog,
+            {"autoscalingEnabled": True},
+        )
+    with pytest.raises(GuideError, match="Prefill / Decode separation"):
+        composition.validate_autoscaling_request(
+            _autoscaling_units(),
+            _autoscaling_catalog(),
+            {"autoscalingEnabled": True, "guideSelection": {"capabilities": {"transfer": True}}},
+        )
+
+
+def test_validate_autoscaling_request_rejects_disabled_autoscaling():
+    with pytest.raises(GuideError, match="Automatic scaling is disabled"):
+        composition.validate_autoscaling_request(_autoscaling_units(), _autoscaling_catalog(), {})
+
+
+def test_validate_autoscaling_request_rejects_unsupported_autoscaling_guide():
+    catalog = _autoscaling_catalog(guide="workload-autoscaling/keda-epp-token-aware")
+    with pytest.raises(GuideError, match="Only workload-autoscaling/keda-epp"):
+        composition.validate_autoscaling_request(_autoscaling_units(), catalog, {"autoscalingEnabled": True})
+
+
+def test_validate_autoscaling_request_rejects_non_inflight_signal():
+    body = {
+        "autoscalingEnabled": True,
+        "variables": {"workload-autoscaling/keda-epp": {"SIGNAL": "saturation"}},
+    }
+    with pytest.raises(GuideError, match="in-flight scaling signal"):
+        composition.validate_autoscaling_request(_autoscaling_units(), _autoscaling_catalog(), body)
+
+
+def test_validate_autoscaling_request_allows_inflight_keda_epp():
+    composition.validate_autoscaling_request(_autoscaling_units(), _autoscaling_catalog(), {"autoscalingEnabled": True})
+    composition.validate_autoscaling_request(
+        _autoscaling_units(),
+        _autoscaling_catalog(),
+        {"autoscalingEnabled": True, "variables": {"workload-autoscaling/keda-epp": {"SIGNAL": "inflight"}}},
+    )
+    with pytest.raises(GuideError, match="cannot be combined with predicted latency routing"):
+        composition.validate_autoscaling_request(
+            _autoscaling_units(),
+            _autoscaling_catalog(),
+            {
+                "autoscalingEnabled": True,
+                "router": {
+                    "values": [{"path": "guides/predicted-latency-routing/router/predicted-latency.values.yaml"}]
+                },
+            },
+        )
+
+
+def _scaled_workloads(gpus=2, replicas=1, max_replicas=8):
+    decode = workload(name="optimized-baseline-rocm-vllm-decode", role="decode", replicas=replicas)
+    decode["spec"]["template"]["spec"]["containers"][0]["resources"] = {"limits": {"nvidia.com/gpu": gpus}}
+    scaled = {
+        "apiVersion": "keda.sh/v1alpha1",
+        "kind": "ScaledObject",
+        "metadata": {"name": "optimized-baseline-keda-epp", "namespace": "cache"},
+        "spec": {
+            "scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "missing-decode"},
+            "minReplicaCount": 1,
+            "maxReplicaCount": max_replicas,
+            "triggers": [{"type": "prometheus", "metadata": {"serverAddress": "http://default:9090"}}],
+        },
+    }
+    return [decode, scaled]
+
+
+def test_bind_autoscaling_targets_uses_rendered_workload_and_cluster_prometheus(monkeypatch):
+    from llm_d_lens.monitoring import service_links
+
+    parsed = _scaled_workloads()
+    monkeypatch.setattr(
+        service_links,
+        "monitoring_service_reference",
+        lambda cluster_id, kind: {"namespace": "observability", "service": "prom", "port": None},
+    )
+    composition.bind_autoscaling_targets(parsed, "cluster-a")
+    spec = parsed[1]["spec"]
+    assert spec["scaleTargetRef"] == {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "name": "optimized-baseline-rocm-vllm-decode",
+    }
+    assert spec["triggers"][0]["metadata"]["serverAddress"] == "http://prom.observability.svc.cluster.local:9090"
+
+    ambiguous = [*_scaled_workloads(), workload(name="second-decode", role="decode")]
+    with pytest.raises(GuideError, match="exactly one model-server workload"):
+        composition.bind_autoscaling_targets(ambiguous, "cluster-a")
+
+    disaggregated = {
+        "apiVersion": "llmd.ai/v1alpha1",
+        "kind": "DisaggregatedSet",
+        "metadata": {"name": "pd-serving", "namespace": "cache"},
+        "spec": {
+            "roles": [
+                {
+                    "name": "decode",
+                    "spec": {
+                        "replicas": 1,
+                        "leaderWorkerTemplate": {
+                            "workerTemplate": {"spec": {"containers": [{"name": "modelserver", "image": "vllm:test"}]}}
+                        },
+                    },
+                }
+            ]
+        },
+    }
+    epp_router = {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {"name": "llm-d-epp", "namespace": "cache"},
+        "spec": {"replicas": 1, "template": {"spec": {"containers": [{"name": "epp", "image": "epp:test"}]}}},
+    }
+    pd_with_router = [disaggregated, epp_router, deepcopy(_scaled_workloads()[1])]
+    with pytest.raises(GuideError, match="exactly one model-server workload"):
+        composition.bind_autoscaling_targets(pd_with_router, "cluster-a")
+
+
+def test_fit_autoscalers_lowers_max_replicas_to_capacity_and_budget():
+    parsed = _scaled_workloads(replicas=8)
+    parsed[1]["spec"]["scaleTargetRef"]["name"] = "optimized-baseline-rocm-vllm-decode"
+
+    warnings = composition.fit_autoscalers(parsed, None, 10)
+    assert parsed[1]["spec"]["maxReplicaCount"] == 5
+    assert parsed[0]["spec"]["replicas"] == 5
+    assert "from 8 to 5" in warnings[0] and "budget of 10" in warnings[0]
+
+    warnings = composition.fit_autoscalers(parsed, {"nvidia.com/gpu": 6}, 10)
+    assert parsed[1]["spec"]["maxReplicaCount"] == 3
+    assert "from 5 to 3" in warnings[0] and "available devices" in warnings[0]
+    assert composition.accelerator_demand(parsed)[0] == {"nvidia.com/gpu": 6}
+
+    assert composition.fit_autoscalers(parsed, {"nvidia.com/gpu": 6}, None) == []
+    assert composition.fit_autoscalers([workload()], {}, 1) == []
+
+
+def test_check_target_sizes_autoscaling_headroom_to_free_devices(monkeypatch):
+    parsed = _scaled_workloads()
+    parsed[1]["spec"]["scaleTargetRef"]["name"] = "optimized-baseline-rocm-vllm-decode"
+    free = {"value": "4"}
+
+    async def session(*_):
+        return SimpleNamespace(server_id="fixture")
+
+    async def kubectl(args, **kwargs):
+        nodes = [
+            {
+                "metadata": {"name": "gpu-node"},
+                "status": {
+                    "conditions": [{"type": "Ready", "status": "True"}],
+                    "allocatable": {"nvidia.com/gpu": free["value"], "pods": "110"},
+                },
+            }
+        ]
+        return SimpleNamespace(ok=True, stdout=json.dumps({"items": nodes if args[1] == "nodes" else []}))
+
+    monkeypatch.setattr(composition, "validate_planning_session", session)
+    monkeypatch.setattr(composition, "run_kubectl", kubectl)
+    body = {"clusterId": "fixture", "clusterSessionId": "session"}
+    result = asyncio.run(composition.check_target(None, body, parsed))
+    assert parsed[1]["spec"]["maxReplicaCount"] == 2
+    assert result["demand"] == {"nvidia.com/gpu": 4}
+    assert any("from 8 to 2" in warning for warning in result["warnings"])
+
+    free["value"] = "1"
+    with pytest.raises(GuideError, match="only 1 currently available"):
+        asyncio.run(composition.check_target(None, body, parsed))

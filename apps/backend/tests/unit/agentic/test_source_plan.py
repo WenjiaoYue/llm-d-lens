@@ -1,16 +1,25 @@
 import asyncio
 import json
 from copy import deepcopy
+from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
 from llm_d_lens.agentic import source_plan as source
+from llm_d_lens.agentic.facts import PlanningEvidence
 from llm_d_lens.agentic.models import AgenticCandidate, AgenticDeploymentCreateRequest, AgenticDeploymentRun
-from llm_d_lens.agentic.planner import PlannedCandidate, PlanningFacts, WorkloadProfile
+from llm_d_lens.agentic.planner import (
+    PlannedCandidate,
+    PlannerDecision,
+    PlanningFacts,
+    StreamingAdmissionBudgets,
+    WorkloadProfile,
+)
 from llm_d_lens.agentic.planning_snapshot import PlanningSnapshotStore
 from llm_d_lens.agentic.service import AgenticDeploymentService
-from llm_d_lens.configuration.decision_engine import rank_manual_candidates
+from llm_d_lens.configuration.decision_engine import optimization_choices, rank_manual_candidates
 from llm_d_lens.configuration.plan_models import ConfigurationPlan, DeploymentRequirements
 from llm_d_lens.deploy.source_composition import bind_model, dump
 
@@ -21,6 +30,7 @@ def bundle(features=("prefix",)):
         "storageVolumeId": "volume",
         "model": "test/model",
         "revision": "pinned",
+        "volumeSource": {"nfs": {"server": "nfs.example.com", "path": "/exports"}},
         "pvcName": "weights",
         "namespace": "cache",
     }
@@ -76,6 +86,68 @@ def bundle(features=("prefix",)):
             },
         ],
     }
+
+
+def test_joint_candidate_rejects_changed_topology_missing_cache_and_imprecise_router(monkeypatch):
+    candidate = PlannedCandidate(
+        id="joint",
+        provider_ref="optimized-baseline",
+        replicas=1,
+        tensor_parallel_size=1,
+        required_gpus=1,
+        deployable=True,
+        max_model_len=1024,
+        gpu_memory_utilization=0.9,
+        native_cpu_cache_gib=2,
+        prefix_routing=True,
+        evidence_ids=[source.JOINT_SEARCH_ID],
+    )
+    manifest = bundle(features=("prefix", "affinity"))
+    with pytest.raises(ValueError, match="native CPU KV cache"):
+        source.candidate_from_bundle(candidate, manifest)
+    docs = source.bundle_documents(manifest)
+    cfg = {"kv_connector": "OffloadingConnector", "kv_connector_extra_config": {"cpu_bytes_to_use": 2 * 1024**3}}
+    deployment = next(doc for doc in docs if doc["kind"] == "Deployment")
+    deployment["spec"]["template"]["spec"]["containers"][0]["args"].append("--kv-transfer-config=" + json.dumps(cfg))
+    manifest["files"][0]["content"] = dump(docs)
+    with pytest.raises(ValueError, match="precise prefix-aware routing"):
+        source.candidate_from_bundle(candidate, manifest)
+    monkeypatch.setattr(source, "has_precise_router_policy", lambda _docs: True)
+    assert source.candidate_from_bundle(candidate, manifest).evidence_ids == [source.JOINT_SEARCH_ID]
+    with pytest.raises(ValueError, match="changed a topology"):
+        source.candidate_from_bundle(candidate.model_copy(update={"replicas": 2}), manifest)
+
+
+@pytest.mark.parametrize(("offload", "routing"), [(False, False), (False, True), (True, False)])
+def test_joint_manifest_preserves_independent_feature_choices(workflow, monkeypatch, offload, routing):
+    _, run, _ = workflow
+    candidate = run.candidates[0].model_copy(
+        update={
+            "native_cpu_cache_gib": 2 if offload else None,
+            "prefix_routing": routing,
+            "evidence_ids": [source.JOINT_SEARCH_ID],
+        }
+    )
+    manifest = bundle(features=("prefix", "affinity") if routing else ("prefix",))
+    if offload:
+        docs = source.bundle_documents(manifest)
+        cfg = {"kv_connector": "OffloadingConnector", "kv_connector_extra_config": {"cpu_bytes_to_use": 2 * 1024**3}}
+        deployment = next(doc for doc in docs if doc["kind"] == "Deployment")
+        deployment["spec"]["template"]["spec"]["containers"][0]["args"].append(
+            "--kv-transfer-config=" + json.dumps(cfg)
+        )
+        manifest["files"][0]["content"] = dump(docs)
+    monkeypatch.setattr(source, "has_precise_router_policy", lambda _docs: routing)
+    actual = source.candidate_from_bundle(candidate, manifest)
+    assert actual.native_cpu_cache_gib == candidate.native_cpu_cache_gib
+    assert actual.prefix_routing is routing
+    assert actual.evidence_ids == [source.JOINT_SEARCH_ID]
+    with pytest.raises(ValueError, match="native CPU KV cache"):
+        source.candidate_from_bundle(
+            candidate.model_copy(update={"native_cpu_cache_gib": None if offload else 2}), manifest
+        )
+    with pytest.raises(ValueError, match="prefix-aware routing"):
+        source.candidate_from_bundle(candidate.model_copy(update={"prefix_routing": not routing}), manifest)
 
 
 @pytest.fixture
@@ -160,15 +232,24 @@ def test_option_values_resolve_references_to_the_containers_own_literal_environm
         source._option_value({}, tokens, {"--tensor-parallel-size"}, "test")
 
 
-def test_manual_compares_final_features_persists_revision_and_restores(workflow):
+def test_manual_compares_final_features_persists_revision_and_restores(workflow, monkeypatch):
     service, run, proposals = workflow
     run.configuration_plan.resource_estimate = {"available_accelerators": 99}
+    original_convert = source.candidate_from_bundle
+    converted_ids = []
+
+    def convert(candidate, rendered, **kwargs):
+        converted_ids.append(candidate.id)
+        return original_convert(candidate, rendered, **kwargs)
+
+    monkeypatch.setattr(source, "candidate_from_bundle", convert)
     result = asyncio.run(
         source.render_source_plan(
             service, run.id, source.SourcePlanRequest(revision=1, compare=True, candidates=proposals), None
         )
     )
     assert result.selected_candidate.id == "b"
+    assert sorted(converted_ids) == ["a", "b"]
     assert result.revision == 2
     assert {"prefix", "chunked"} <= set(result.configuration_plan.selected_capabilities)
     assert len(result.configuration_plan.decisions) == 40
@@ -183,6 +264,85 @@ def test_manual_compares_final_features_persists_revision_and_restores(workflow)
     assert estimate["cluster_id"] == "cluster"
     assert estimate["source"] == "cluster-planning-facts"
     assert restored.configuration_plan.resource_estimate == estimate
+
+
+@pytest.mark.parametrize(
+    ("score", "gpus", "rejected", "winner"),
+    [(1, 1, False, "b"), (0.9, 1, False, "a"), (1, 2, False, "a"), (1, 1, True, "a")],
+)
+def test_joint_source_comparison_breaks_only_simulator_ties_by_verified_coverage(
+    workflow, monkeypatch, score, gpus, rejected, winner
+):
+    service, run, proposals = workflow
+    for candidate in run.candidates:
+        candidate.evidence_ids = [source.JOINT_SEARCH_ID]
+        candidate.prefix_routing = False
+    offload = run.candidates[1]
+    offload.native_cpu_cache_gib = 2
+    offload.tensor_parallel_size = gpus
+    offload.required_gpus = gpus
+    run.planning_evidence = [
+        PlanningEvidence(
+            id=source.JOINT_SEARCH_ID,
+            source="fixture",
+            status="complete",
+            details={
+                "candidates": [
+                    {
+                        **{field: getattr(candidate, field) for field in source.JOINT_TOPOLOGY_FIELDS},
+                        "cache_gib": candidate.native_cpu_cache_gib,
+                        "prefix_routing": candidate.prefix_routing,
+                        "used_gpus": candidate.required_gpus,
+                        "optimization_score": score if candidate.id == "b" else 1,
+                    }
+                    for candidate in run.candidates
+                ]
+            },
+        )
+    ]
+    run.configuration_plan.optimization_choices = optimization_choices(run.request.requirements)
+    run.decision = PlannerDecision(
+        action="select_candidate", candidate_id="a", fallback_candidate_ids=["b"], confidence=0.7, rationale="Fixture."
+    )
+    if rejected:
+        proposals[1]["error"] = "Source check failed."
+
+    async def compose(_request, body, **_):
+        if not body.get("extra"):
+            return bundle()
+        manifest = bundle(("prefix", "cache"))
+        docs = source.bundle_documents(manifest)
+        deployment = next(doc for doc in docs if doc["kind"] == "Deployment")
+        args = deployment["spec"]["template"]["spec"]["containers"][0]["args"]
+        args[1] = f"--tensor-parallel-size={gpus}"
+        connector = {
+            "kv_connector": "OffloadingConnector",
+            "kv_connector_extra_config": {"cpu_bytes_to_use": 2 * 1024**3},
+        }
+        args.append("--kv-transfer-config=" + json.dumps(connector))
+        manifest["files"][0]["content"] = dump(docs)
+        manifest["validation"]["hardware"]["demand"]["fixture/device"] = gpus
+        return manifest
+
+    monkeypatch.setattr(source, "compose", compose)
+    result = asyncio.run(
+        source.render_source_plan(
+            service, run.id, source.SourcePlanRequest(revision=1, compare=True, candidates=proposals[::-1]), None
+        )
+    )
+    assert result.selected_candidate.id == result.candidates[0].id == winner
+    alternative = "b" if winner == "a" else "a"
+    assert result.decision.fallback_candidate_ids == ([] if rejected else [alternative])
+
+    def cache_choice(reviewed):
+        return next(
+            c for c in reviewed.configuration_plan.optimization_choices if c.capability_id == "external_kv_cache"
+        )
+
+    choice = cache_choice(result)
+    assert choice.intended and choice.checked is (winner == "b")
+    if not rejected:
+        assert cache_choice(service.select_candidate(run.id, alternative)).checked is (alternative == "b")
     with pytest.raises(ValueError, match="plan changed"):
         asyncio.run(
             source.render_source_plan(
@@ -214,6 +374,69 @@ def test_selecting_reviewed_source_candidate_restores_exact_parameters(workflow)
     selected.optimization = {"status": "running"}
     with pytest.raises(ValueError, match="Finish or clean up"):
         service.select_candidate(run.id, "b")
+
+
+@pytest.mark.parametrize("failure", ["model_binding_guide_error", "compose_auth_error"])
+def test_composition_route_maps_storage_auth_failure_to_401_and_preserves_plan(workflow, monkeypatch, failure):
+    from fastapi.responses import JSONResponse
+
+    from llm_d_lens.agentic import router
+    from llm_d_lens.auth import context as auth_context
+    from llm_d_lens.deploy.guide_planning import GuideError
+    from llm_d_lens.deploy.slice_capacity import ClusterInventoryAuthError
+
+    service, run, proposals = workflow
+    previous = asyncio.run(
+        source.render_source_plan(
+            service, run.id, source.SourcePlanRequest(revision=1, compare=True, candidates=proposals), None
+        )
+    )
+    prior_bundle = previous.configuration_plan.source_bundle
+    prior_revision = previous.revision
+    if failure == "model_binding_guide_error":
+
+        async def unauthorized(*_args, **_kwargs):
+            raise GuideError("Cluster kubeconfig is unauthorized (401).", 401)
+
+        monkeypatch.setattr(source, "model_binding", unauthorized)
+    else:
+
+        async def unauthorized_compose(*_args, **_kwargs):
+            raise ClusterInventoryAuthError("Cluster kubeconfig is unauthorized (401).")
+
+        monkeypatch.setattr(source, "compose", unauthorized_compose)
+    monkeypatch.setattr(router, "service", service)
+    monkeypatch.setattr(router, "_optimization_run", lambda _rid, _req: service.get(run.id))
+    monkeypatch.setattr(auth_context, "require_route_permission", AsyncMock())
+    request = SimpleNamespace(
+        state=SimpleNamespace(principal=None),
+        scope={
+            "type": "http",
+            "method": "POST",
+            "path": f"/api/agentic-deployments/{run.id}/composition",
+            "headers": [],
+            "query_string": b"",
+            "root_path": "",
+            "scheme": "http",
+            "server": ("testserver", 80),
+            "client": ("testclient", 123),
+        },
+    )
+    response = asyncio.run(
+        router.compose_deployment_plan(
+            run.id,
+            source.SourcePlanRequest(revision=prior_revision, compare=True, candidates=proposals),
+            request,
+        )
+    )
+    assert isinstance(response, JSONResponse)
+    assert response.status_code == 401
+    payload = json.loads(response.body)
+    assert payload["status"] == 401
+    assert payload["code"] == "kubeconfig_unauthorized"
+    unchanged = service.get(run.id)
+    assert unchanged.revision == prior_revision
+    assert unchanged.configuration_plan.source_bundle == prior_bundle
 
 
 @pytest.mark.parametrize("edit", [{"render_resources": True}, {"replicas": 2}])
@@ -252,6 +475,40 @@ def test_required_feature_failure_and_foreign_cluster_leave_original_untouched(w
         )
     assert service.get(run.id) is run
     assert run.configuration_plan.source_bundle is None
+
+
+@pytest.mark.parametrize(
+    ("mode_file", "approved", "message"),
+    [
+        ("predicted-latency.values.yaml", False, None),
+        ("predicted-latency.values.yaml", True, None),
+        ("predicted-latency-slo.values.yaml", True, None),
+        ("predicted-latency-slo.values.yaml", False, "SLO-aware admission can reject requests"),
+        ("predicted-latency-pd.values.yaml", True, "exactly one pinned router mode"),
+    ],
+)
+def test_slo_aware_latency_routing_needs_the_operators_explicit_admission_permission(
+    workflow, mode_file, approved, message
+):
+    service, run, proposals = workflow
+    if approved:
+        budgets = StreamingAdmissionBudgets(ttft_ms=1375, tpot_ms=73)
+        run.request = run.request.model_copy(
+            update={"planning_facts": replace(run.request.planning_facts, streaming_admission=budgets)}
+        )
+    proposal = proposals[0]
+    proposal["composition"]["router"] = {
+        "values": [
+            {"path": "guides/recipes/router/base.values.yaml"},
+            {"path": f"guides/predicted-latency-routing/router/{mode_file}"},
+        ]
+    }
+    request = source.SourcePlanRequest(revision=1, candidates=[proposal])
+    if message is None:
+        asyncio.run(source.render_source_plan(service, run.id, request, None))
+    else:
+        with pytest.raises(ValueError, match=message):
+            asyncio.run(source.render_source_plan(service, run.id, request, None))
 
 
 def test_identical_source_failures_are_reported_once_without_changing_plan(workflow, monkeypatch):
@@ -554,6 +811,59 @@ def test_managed_artifact_uses_the_selected_service_and_exact_manifest(workflow,
     assert result.content["officialGuide"]["deployment"]["endpoint"]["serviceName"] == "inference"
     assert "--enable-prefix-caching" in result.content["officialGuide"]["renderedManifest"]
     assert result.content["runtime"]["storageVolumeId"] == "volume"
+    assert "modelPvcClaimName" not in result.content["runtime"]
+
+
+def test_shared_prometheus_address_is_not_rebound_to_the_deployment_namespace(workflow, monkeypatch):
+    import yaml
+
+    import llm_d_lens.configuration.service as configuration_service
+    import llm_d_lens.monitoring.service_links as service_links
+
+    service, run, proposals = workflow
+    rendered = bundle()
+    docs = list(yaml.safe_load_all(rendered["files"][0]["content"]))
+    docs.append(
+        {
+            "apiVersion": "keda.sh/v1alpha1",
+            "kind": "ScaledObject",
+            "metadata": {"name": "scaler", "namespace": "cache"},
+            "spec": {
+                "scaleTargetRef": {"name": "engine"},
+                "triggers": [
+                    {
+                        "type": "prometheus",
+                        "metadata": {
+                            "serverAddress": "http://prom.cache.svc.cluster.local:9090",
+                            "query": 'sum(inflight{namespace="cache"})',
+                        },
+                    }
+                ],
+            },
+        }
+    )
+    rendered["files"][0]["content"] = dump(docs)
+
+    async def compose(*_args, **_kwargs):
+        return rendered
+
+    monkeypatch.setattr(source, "compose", compose)
+    monkeypatch.setattr(
+        service_links,
+        "monitoring_service_reference",
+        lambda *_: {"namespace": "cache", "service": "prom", "port": 9090},
+    )
+    monkeypatch.setattr(
+        source.registry, "require_cluster", lambda _: SimpleNamespace(llm_d_repo_path="/fixture", llm_d_ref="pinned")
+    )
+    monkeypatch.setattr(configuration_service, "require_active_session", source.require_active_session)
+    reviewed = asyncio.run(
+        source.render_source_plan(service, run.id, source.SourcePlanRequest(revision=1, candidates=proposals[:1]), None)
+    )
+    manifest = source.source_configuration(reviewed, reviewed.configuration_plan.source_bundle, "inference:8000")
+    text = manifest.content["officialGuide"]["renderedManifest"]
+    assert "http://prom.cache.svc.cluster.local:9090" in text
+    assert 'namespace="__PRISM_NAMESPACE__"' in text
 
 
 def test_source_plan_checksum_matches_non_canonical_yaml_and_threads_namespace_and_guide_error(workflow, monkeypatch):
@@ -636,3 +946,63 @@ def test_source_plan_checksum_matches_non_canonical_yaml_and_threads_namespace_a
         )
     assert exc_info.value.status_code == 409
     assert exc_info.value.detail == "Target cluster check rejected the composition."
+
+
+def test_validate_requirements_enforces_autoscaling_scaled_object(workflow):
+    _, run, _ = workflow
+    without_scaler = bundle()
+    run_requiring_autoscaling = run.model_copy(
+        update={
+            "request": run.request.model_copy(
+                update={
+                    "requirements": run.request.requirements.model_copy(update={"required_features": ["autoscaling"]})
+                }
+            )
+        }
+    )
+    with pytest.raises(ValueError, match="Required optimization autoscaling"):
+        source.validate_requirements(run_requiring_autoscaling, without_scaler)
+
+    docs = source.bundle_documents(without_scaler)
+    docs.append({"apiVersion": "keda.sh/v1alpha1", "kind": "ScaledObject", "metadata": {"name": "scaler"}})
+    with_scaler = {**without_scaler, "files": [{"name": "deployment.yaml", "content": dump(docs)}]}
+    source.validate_requirements(run_requiring_autoscaling, with_scaler)
+
+    run_forbidding_autoscaling = run.model_copy(
+        update={
+            "request": run.request.model_copy(
+                update={
+                    "requirements": run.request.requirements.model_copy(update={"forbidden_features": ["autoscaling"]})
+                }
+            )
+        }
+    )
+    with pytest.raises(ValueError, match="Forbidden optimization autoscaling"):
+        source.validate_requirements(run_forbidding_autoscaling, with_scaler)
+
+
+def test_candidate_from_bundle_rejects_changed_provider_ref_on_joint_candidate():
+    joint_candidate = PlannedCandidate(
+        id="joint-1",
+        provider_ref="optimized-baseline",
+        replicas=1,
+        tensor_parallel_size=2,
+        max_model_len=8192,
+        gpu_memory_utilization=0.9,
+        required_gpus=2,
+        deployable=True,
+        evidence_ids=[source.JOINT_SEARCH_ID],
+    )
+    altered_bundle = bundle()
+    docs = source.bundle_documents(altered_bundle)
+    docs[1]["spec"]["replicas"] = 1
+    docs[1]["spec"]["template"]["spec"]["containers"][0]["args"] = ["--tensor-parallel-size", "2"]
+    altered_bundle["files"] = [
+        {"name": "deployment.yaml", "content": dump(docs)},
+        {
+            "name": "provenance.json",
+            "content": json.dumps({"components": [{"path": "guides/tiered-prefix-cache/fixture"}]}),
+        },
+    ]
+    with pytest.raises(ValueError, match="topology selected by joint recommendation"):
+        source.candidate_from_bundle(joint_candidate, altered_bundle)

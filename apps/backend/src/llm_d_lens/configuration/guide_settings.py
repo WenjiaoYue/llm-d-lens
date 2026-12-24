@@ -44,12 +44,31 @@ def _merge(base: dict, overlay: dict) -> dict:
     return base
 
 
+def predicted_latency_mode(guide: str, settings: dict) -> str:
+    mode = settings.get("predictedLatencyMode", "routing-only")
+    if "predictedLatencyMode" in settings and (
+        guide != "predicted-latency-routing" or mode not in ("routing-only", "slo-aware")
+    ):
+        raise ValueError("predictedLatencyMode requires the predicted-latency-routing Guide and a supported mode")
+    return mode
+
+
 def validate_guide_settings(content: dict[str, Any], manifest: str, guide: str) -> None:
     settings = content.get("guideSettings", {})
     if settings is None:
         settings = {}
-    if not isinstance(settings, dict) or set(settings) - {"cacheCpuGiB", "rdmaNicCount", "rdmaNicMtu", "routerValues"}:
+    if not isinstance(settings, dict) or set(settings) - {
+        "cacheCpuGiB",
+        "rdmaNicCount",
+        "rdmaNicMtu",
+        "routerValues",
+        "predictedLatencyMode",
+    }:
         raise ValueError("Unknown Guide settings")
+    mode = predicted_latency_mode(guide, settings)
+    bundle = (content.get("officialGuide") or {}).get("deploymentBundle") or {}
+    if guide == "predicted-latency-routing" and bundle.get("predictedLatencyMode", "routing-only") != mode:
+        raise ValueError("Saved router bundle does not match the requested predicted latency mode")
     for key in ("cacheCpuGiB", "rdmaNicCount", "rdmaNicMtu"):
         value = settings.get(key)
         if value is not None and (
@@ -272,6 +291,7 @@ def validate_configuration_extensions(content: dict[str, Any], manifest: str) ->
             if source.get("guide") not in {
                 "optimized-baseline",
                 "precise-prefix-cache-routing",
+                "predicted-latency-routing",
                 "pd-disaggregation",
                 "wide-ep",
             }:

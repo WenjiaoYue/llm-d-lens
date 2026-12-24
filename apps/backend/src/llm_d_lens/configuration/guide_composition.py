@@ -74,7 +74,13 @@ def _set_group_arguments(server, overrides):
 
 def compose_native_cpu_cache(base, donor, *, guide, capacity_gib):
     """Return a new manifest; never overwrite a transport connector or import a router."""
-    if guide not in {"optimized-baseline", "precise-prefix-cache-routing", "pd-disaggregation", "wide-ep"}:
+    if guide not in {
+        "optimized-baseline",
+        "precise-prefix-cache-routing",
+        "predicted-latency-routing",
+        "pd-disaggregation",
+        "wide-ep",
+    }:
         raise ValueError("No native CPU cache composition adapter exists for this Guide.")
     if (
         isinstance(capacity_gib, bool)
@@ -145,10 +151,15 @@ def compose_native_cpu_cache(base, donor, *, guide, capacity_gib):
                 or existing.get("kv_role") not in {"kv_both", expected_role}
                 or existing.get("kv_connector_module_path")
             ):
+                actual_connector = existing.get("kv_connector", "<missing>")
+                actual_role = existing.get("kv_role", "<missing>")
+                module_detail = (
+                    " and a custom connector module path" if existing.get("kv_connector_module_path") else ""
+                )
                 raise ValueError(
-                    f"Cannot add CPU KV cache to the {workload['role']} transport. "
-                    f"The planner found {existing.get('kv_connector')!r} with kv_role {existing.get('kv_role')!r} "
-                    f"and expected the built-in NixlConnector with kv_role 'kv_both' or {expected_role!r}."
+                    f"Adding CPU KV cache to P/D is not supported for the {workload['role']} transport: "
+                    f"expected the built-in NixlConnector with kv_role 'kv_both' or '{expected_role}', "
+                    f"found '{actual_connector}' with kv_role '{actual_role}'{module_detail}."
                 )
             # Keep transport-specific settings in the child; engine identity belongs
             # to the wrapper and is inherited by both children in MultiConnector.
