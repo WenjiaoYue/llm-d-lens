@@ -77,6 +77,7 @@ from llm_d_lens.monitoring.service_links import (
 )
 
 from .discovery import (
+    _dashboard_component,
     discover_cluster_stack,
     discover_cluster_stack_non_admin,
     discover_cluster_stack_via_http,
@@ -358,6 +359,40 @@ def _invalidate_cluster_monitoring_cache(cluster_id: str | None) -> None:
         invalidate(cluster_id)
 
 
+async def _check_reused_dashboards(snapshot: ClusterStackStatusResponse, cluster_id: str) -> None:
+    """An HTTP health check cannot tell whether the Grafana sidecar received our dashboards."""
+    if not any(c.name == "grafana" and c.status == "ready" for c in snapshot.components):
+        return
+    from llm_d_lens.monitoring.service_links import resolve_grafana_namespace  # noqa: PLC0415
+
+    placement = grafana_dashboard_placement(
+        cluster_id,
+        default_namespace=resolve_grafana_namespace(cluster_id, fallback=snapshot.namespace),
+        lens_namespace=_lens_namespace(cluster_id),
+    )
+    if not placement.sidecar:
+        return
+    selector = f"{placement.label}={placement.label_value}"
+    try:
+        result = await _runner(cluster_id).run(
+            ["kubectl", "get", "configmaps", "-n", placement.namespace, "-l", selector, "-o", "name"],
+            timeout=10,
+        )
+    except Exception:  # noqa: BLE001 - a failed inventory must not turn HTTP health into a stack outage
+        logger.debug("Dashboard inventory unavailable for cluster %s", cluster_id, exc_info=True)
+        return
+    if result.returncode != 0:
+        return
+    names = [line.split("/", 1)[-1] for line in result.stdout.splitlines() if line.strip()]
+    dashboards = _dashboard_component(
+        [{"metadata": {"name": name}} for name in names], dashboard_configmap_names(cluster_id)
+    )
+    snapshot.components = [dashboards if c.name == "llm_d_dashboards" else c for c in snapshot.components]
+    if dashboards.status != "ready" and snapshot.status == "ready":
+        snapshot.status = "degraded"
+        snapshot.message = dashboards.diagnostics[0].message
+
+
 async def get_status(namespace: str | None = None, *, cluster_id: str | None = None) -> ClusterStackStatusResponse:
     settings = _safe_monitoring_settings(cluster_id)
     if cluster_id and settings:
@@ -395,7 +430,7 @@ async def get_status(namespace: str | None = None, *, cluster_id: str | None = N
                 settings=settings,
             )
         if access.access_mode == "admin" and (settings or {}).get("monitoring_mode") == "existing":
-            return await discover_cluster_stack_via_http(
+            snapshot = await discover_cluster_stack_via_http(
                 namespace,
                 cluster_id,
                 context=access.context,
@@ -404,6 +439,8 @@ async def get_status(namespace: str | None = None, *, cluster_id: str | None = N
                 can_manage=True,
                 allow_port_forward=True,
             )
+            await _check_reused_dashboards(snapshot, cluster_id)
+            return snapshot
 
     snapshot = await discover_cluster_stack(
         namespace,
@@ -1669,6 +1706,9 @@ async def cluster_dashboard_manifests(
     return manifests, placement
 
 
+_DASHBOARD_APPLY = ["kubectl", "apply", "--server-side", "--field-manager=lens-grafana-dashboards", "-f", "-"]
+
+
 async def apply_cluster_dashboards(
     cluster_id: str | None,
     *,
@@ -1692,7 +1732,9 @@ async def apply_cluster_dashboards(
         )
         return placement
     document = yaml_dumps_all(manifests, sort_keys=False)
-    result = await runner.run(["kubectl", "apply", "-f", "-"], input=document, timeout=60)
+    # Client-side apply duplicates dashboard JSON in the last-applied annotation.
+    # Valid dashboard ConfigMaps can exceed Kubernetes' 256 KiB annotation limit.
+    result = await runner.run(_DASHBOARD_APPLY, input=document, timeout=60)
     if getattr(result, "returncode", 1) != 0:
         detail = (getattr(result, "stderr", "") or getattr(result, "stdout", "") or "").strip()
         raise RuntimeError(detail or "Could not apply Lens Grafana dashboards")
@@ -2131,7 +2173,9 @@ def render_monitoring_stack_script(
                 "data": {"dashboard.json": dash_content},
             }
             encoded = base64.b64encode(yaml_dumps(manifest, sort_keys=False).encode("utf-8")).decode("ascii")
-            extra_dashboard_lines.append(f"printf '%s\\n' {shlex.quote(encoded)} | base64 -d | kubectl apply -f -")
+            extra_dashboard_lines.append(
+                f"printf '%s\\n' {shlex.quote(encoded)} | base64 -d | {shlex.join(_DASHBOARD_APPLY)}"
+            )
 
     sed_expr = (
         'sed -e "s/[\'\\"]*__OP_ENABLED__[\'\\"]*/${OP_ENABLED}/g" '
@@ -2389,7 +2433,7 @@ def render_monitoring_stack_script(
         rbac_yaml,
         "LENS_METRICS_READER_RBAC",
         "",
-        "kubectl apply -f - <<'LENS_OVERVIEW_DASHBOARD'",
+        f"{shlex.join(_DASHBOARD_APPLY)} <<'LENS_OVERVIEW_DASHBOARD'",
         overview_json,
         "LENS_OVERVIEW_DASHBOARD",
         *extra_dashboard_lines,

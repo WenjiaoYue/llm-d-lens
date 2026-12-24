@@ -4927,3 +4927,83 @@ exit 0
         assert f'namespace: "{placement}"' in applied
         deleted = deleted_path.read_text(encoding="utf-8").splitlines()
         assert deleted == [f"{legacy}|{placement}"]
+
+
+@pytest.mark.asyncio
+async def test_large_dashboard_avoids_client_side_last_applied_annotation(monkeypatch, tmp_path):
+    import yaml
+
+    from llm_d_lens.monitoring.cluster_stack import service
+    from llm_d_lens.monitoring.service_links import GrafanaDashboardPlacement
+
+    content = json.dumps({"description": "x" * (256 * 1024)})
+    (tmp_path / "large.json").write_text(content, encoding="utf-8")
+    placement = GrafanaDashboardPlacement(namespace="grafana", label="dashboard", label_value="1")
+    monkeypatch.setattr(service, "dashboards_dir", AsyncMock(return_value=tmp_path))
+    monkeypatch.setattr("llm_d_lens.monitoring.service_links.grafana_dashboard_placement", lambda *a, **kw: placement)
+    runner = AsyncMock()
+    runner.run.return_value = _result([])
+    await service.apply_cluster_dashboards(
+        "demo", monitoring_namespace="monitoring", lens_namespace="lens-x", runner=runner
+    )
+    argv = runner.run.call_args.args[0]
+    manifests = list(yaml.safe_load_all(runner.run.call_args.kwargs["input"]))
+    large = next(item for item in manifests if item["metadata"]["name"] == "large")
+    assert large["data"]["dashboard.json"] == content
+    assert large["metadata"]["namespace"] == "grafana"
+    assert len(json.dumps(large).encode()) > 256 * 1024
+    assert "--server-side" in argv
+    assert "--force-conflicts" not in argv
+
+    script = service.render_monitoring_stack_script(extra_dashboards={"large": content})
+    assert "base64 -d | kubectl apply --server-side" in script
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "inventory", "expected", "stack"),
+    [
+        (0, "configmap/llm-d-overview\nconfigmap/large", "ready", "ready"),
+        (0, "configmap/llm-d-overview", "degraded", "degraded"),
+        (0, "", "missing", "degraded"),
+        (1, "", "unknown", "ready"),
+    ],
+)
+async def test_reused_stack_reports_missing_dashboards_only_after_successful_read(
+    monkeypatch, code, inventory, expected, stack
+):
+    from types import SimpleNamespace
+
+    from llm_d_lens.monitoring.cluster_stack import service
+    from llm_d_lens.monitoring.service_links import GrafanaDashboardPlacement, MonitoringAccessResult
+
+    snapshot = SimpleNamespace(
+        namespace="monitoring",
+        status="ready",
+        message="Endpoints are healthy",
+        components=[
+            SimpleNamespace(name="grafana", status="ready"),
+            SimpleNamespace(name="llm_d_dashboards", status="unknown"),
+        ],
+    )
+    monkeypatch.setattr(service, "_safe_monitoring_settings", lambda *_: {"monitoring_mode": "existing"})
+    access = MonitoringAccessResult(reachable=True, access_mode="admin", can_manage=True, context="test")
+    monkeypatch.setattr(service, "probe_monitoring_access", AsyncMock(return_value=access))
+    monkeypatch.setattr(service, "discover_cluster_stack_via_http", AsyncMock(return_value=snapshot))
+    monkeypatch.setattr(service, "dashboard_configmap_names", lambda _: ["llm-d-overview", "large"])
+    placement = GrafanaDashboardPlacement(namespace="grafana", label="dashboard", label_value="yes")
+    monkeypatch.setattr(service, "grafana_dashboard_placement", lambda *a, **kw: placement)
+    runner = AsyncMock()
+    runner.run.return_value = _result([], stdout=inventory, returncode=code)
+    monkeypatch.setattr(service, "_runner", lambda _: runner)
+
+    result = await service.get_status("monitoring", cluster_id="demo")
+
+    dashboards = next(component for component in result.components if component.name == "llm_d_dashboards")
+    assert dashboards.status == expected
+    assert result.status == stack
+    argv = runner.run.call_args.args[0]
+    assert "grafana" in argv and "dashboard=yes" in argv and "--all-namespaces" not in argv
+    if expected == "degraded":
+        assert (dashboards.ready, dashboards.desired) == (1, 2)
+        assert "large" in dashboards.diagnostics[0].message
