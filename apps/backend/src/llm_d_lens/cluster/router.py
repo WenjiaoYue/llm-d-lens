@@ -4859,7 +4859,7 @@ async def detect_cluster_components(cluster_id: str, request: Request) -> Compon
     from llm_d_lens.infrastructure.kubernetes import scoped_runner  # noqa: PLC0415
 
     try:
-        runner = scoped_runner(cluster.id)
+        runner = scoped_runner(cluster.id, strict=True)
         live_results = await component_detection.detect_components_with_admin_record(
             runner,
             state.plan,
