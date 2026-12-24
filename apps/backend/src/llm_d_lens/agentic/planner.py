@@ -89,6 +89,7 @@ class PlannedCandidate(BaseModel):
         "tiered-prefix-cache",
         "precise-prefix-cache-routing",
         "predicted-latency-routing",
+        "wide-ep",
     ] = "optimized-baseline"
     replicas: int = Field(ge=1)
     tensor_parallel_size: int = Field(ge=1)
@@ -1332,6 +1333,7 @@ class DeterministicPlanner:
                 "optimized-baseline": 2,
                 "baseline-vllm": 3,
                 "pd-disaggregation": 4,
+                "wide-ep": 5,
             }[candidate.provider_ref]
         if facts.prefill_heavy:
             return {
@@ -1340,6 +1342,7 @@ class DeterministicPlanner:
                 "baseline-vllm": 2,
                 "precise-prefix-cache-routing": 3,
                 "tiered-prefix-cache": 4,
+                "wide-ep": 5,
             }[candidate.provider_ref]
         return {
             "optimized-baseline": 0,
@@ -1347,6 +1350,7 @@ class DeterministicPlanner:
             "pd-disaggregation": 2,
             "precise-prefix-cache-routing": 3,
             "tiered-prefix-cache": 4,
+            "wide-ep": 5,
         }[candidate.provider_ref]
 
 
