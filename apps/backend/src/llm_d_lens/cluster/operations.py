@@ -71,10 +71,11 @@ from llm_d_lens.storage.contracts import (
     NfsSpec,
     StorageVolume,
     StorageVolumeKind,
-    StorageVolumePurpose,
+    derived_storage_name,
 )
 from llm_d_lens.versions import (
     LWS_CHART,
+    LWS_NAMESPACE,
     LWS_RELEASE,
     gateway_provider_version,
     inference_payload_processor_chart,
@@ -218,6 +219,9 @@ class OperationApply:
     skip_if_driver_ready: str | None = None
     #: Runtime NFD detection, NodeFeatureRule application, and Helm value overrides.
     nfd_coexistence: NfdCoexistence | None = None
+    #: Additional Lens-owned namespaces where an existing installation may be
+    #: upgraded in place (for example the legacy ``lws-system`` LWS namespace).
+    owned_namespaces: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -373,10 +377,45 @@ def _gateway_namespace_operation(plan: ProvisioningPlan) -> Operation:
     )
 
 
+def _lens_namespace_operation(plan: ProvisioningPlan, *, cluster_id: str | None) -> Operation:
+    labels = dict(LENS_NAMESPACE_LABELS)
+    if cluster_id:
+        labels[CLUSTER_ID_LABEL] = cluster_id
+    manifest = {
+        "apiVersion": "v1",
+        "kind": "Namespace",
+        "metadata": {"name": plan.lens_namespace, "labels": labels},
+    }
+    return Operation(
+        id="lens.namespace",
+        step="prepare",
+        title="Check the Lens namespace; create only if missing",
+        scope="cluster",
+        namespace=None,
+        apply=OperationApply(kind="manifests", manifests=(manifest,), create_if_absent=True),
+        requirement=OperationRequirement(
+            checks=_checks_from_step(
+                plan,
+                "prepare",
+                ("core.namespaces",),
+                resources=("namespaces",),
+            )
+        ),
+        component_key=f"namespace:{plan.lens_namespace}",
+    )
+
+
 def _inotify_operation(plan: ProvisioningPlan, *, gateway_namespace_planned: bool) -> Operation:
-    namespace = plan.gateway.namespace
+    namespace = plan.lens_namespace
     image = os.environ.get("LENS_NODE_SYSCTL_IMAGE")
     manifest = yaml.safe_load(render_node_inotify_daemonset(plan.runtime.inotify_limit, namespace, image=image))
+    lens_namespace_planned = plan.gateway.namespace != plan.lens_namespace and plan.lens_namespace_mode == "create"
+    if lens_namespace_planned:
+        depends_on: tuple[str, ...] = ("lens.namespace",)
+    elif plan.gateway.namespace == plan.lens_namespace and gateway_namespace_planned:
+        depends_on = ("gateway.namespace",)
+    else:
+        depends_on = ()
     return Operation(
         id="inotify.daemonset",
         step="prepare",
@@ -408,7 +447,7 @@ def _inotify_operation(plan: ProvisioningPlan, *, gateway_namespace_planned: boo
         ),
         # A create-mode namespace operation owns the Namespace; the DaemonSet
         # must wait for it. An existing namespace needs no such edge.
-        depends_on=("gateway.namespace",) if gateway_namespace_planned else (),
+        depends_on=depends_on,
         component_key="inotify",
     )
 
@@ -1308,6 +1347,7 @@ def _lws_operations(plan: ProvisioningPlan) -> list[Operation]:
                     timeout_seconds=300,
                 ),
             ),
+            owned_namespaces=(LWS_NAMESPACE,),
         ),
         requirement=OperationRequirement(
             checks=_combine_checks(
@@ -1536,7 +1576,6 @@ LENS_ACTION_HANDLERS = frozenset(
         "model-cache-jobs",
         "monitoring-dashboards",
         "monitoring-verify",
-        "storage-satellites",
     }
 )
 
@@ -1579,11 +1618,11 @@ def _storage_identity(
     """``(volume_id, pvc_name, pv_name)`` for storage operations.
 
     A record is authoritative for an existing volume; otherwise the stable
-    plan id derives the same ``prism-storage-<id>`` names.
+    plan id derives the same ``lens-<id>`` names.
     """
 
     if storage_volume is not None:
-        derived = f"prism-storage-{storage_volume.id}"
+        derived = derived_storage_name(storage_volume.id)
         pv_name = None if storage_volume.kind == StorageVolumeKind.DYNAMIC_PVC else storage_volume.pv_name or derived
         return storage_volume.id, storage_volume.pvc_name or derived, pv_name
     adopt = getattr(plan.storage, "adopt_existing", None)
@@ -1593,9 +1632,9 @@ def _storage_identity(
     volume_id = plan.storage.volume_id
     if not volume_id:
         # An old plan may predate the stable identity; callers must not derive
-        # names like ``prism-storage-None``.
+        # names like ``lens-None``.
         return None, None, None
-    name = f"prism-storage-{volume_id}"
+    name = derived_storage_name(volume_id)
     pv_name = None if plan.storage.kind == "dynamic-pvc" else name
     return volume_id, name, pv_name
 
@@ -2072,17 +2111,16 @@ def _storage_volume_from_plan(plan: ProvisioningPlan, *, volume_id: str, cluster
         "capacity": storage.capacity or "",
         "read_only": storage.read_only,
         "purposes": storage.purposes,
-        "pvc_name": adopt.pvc_name if adopt is not None else f"prism-storage-{volume_id}",
+        "pvc_name": adopt.pvc_name if adopt is not None else derived_storage_name(volume_id),
         "pv_name": (
             None
             if storage.kind == "dynamic-pvc"
-            else (adopt.pv_name if adopt is not None else f"prism-storage-{volume_id}")
+            else (adopt.pv_name if adopt is not None else derived_storage_name(volume_id))
         ),
     }
     if storage.kind == "local-disk" and storage.host_path:
-        # An adopted volume's PV may be unreadable to the edit identity; the
-        # source is then unknown and a cross-namespace satellite must fail with
-        # a clear admin-path error instead of inventing a hostPath.
+        # An adopted volume's PV may be unreadable to the edit identity; keep
+        # the source unknown instead of inventing a hostPath.
         values["local_disk"] = LocalDiskSpec(hostPath=storage.host_path, namespace=storage.namespace)
     elif storage.kind == "nfs" and storage.nfs_server and storage.nfs_path:
         values["nfs"] = NfsSpec(
@@ -2097,143 +2135,6 @@ def _storage_volume_from_plan(plan: ProvisioningPlan, *, volume_id: str, cluster
             accessMode=storage.access_mode or "ReadWriteOnce",
         )
     return StorageVolume(**values)
-
-
-def _storage_satellites_operation(
-    *,
-    cluster_id: str | None,
-    volume: StorageVolume,
-    volume_id: str,
-) -> Operation | None:
-    """Permission-driven satellite pre-creation for the planned model-cache volume.
-
-    The manifests target the standard ``lens-deploy-NN`` names the pool will
-    ensure (not only registry rows), so the operation is valid before the pool
-    is initialized. It runs as Lens after ``cluster.pool`` when the kubeconfig
-    may apply it, and appears in the administrator script (after the embedded
-    pool script) when a required check is denied.
-    """
-    from llm_d_lens.deploy.namespace_pool import standard_pool_namespaces  # noqa: PLC0415
-    from llm_d_lens.storage.service import (  # noqa: PLC0415
-        satellite_manifests_for_namespaces,
-        volume_source_unknown,
-    )
-
-    if StorageVolumePurpose.MODEL_CACHE not in volume.purposes:
-        return None
-    if volume.kind not in (StorageVolumeKind.LOCAL_DISK, StorageVolumeKind.NFS):
-        return None
-    if volume_source_unknown(volume):
-        return None
-    namespaces = standard_pool_namespaces(cluster_id)
-    if not namespaces:
-        return None
-    per_namespace = {
-        namespace: satellite_manifests_for_namespaces(volume, [namespace], cluster_id=cluster_id)
-        for namespace in namespaces
-    }
-    if not any(per_namespace.values()):
-        return None
-    from llm_d_lens.deploy.capabilities import _satellite_storage_bash  # noqa: PLC0415
-    from llm_d_lens.storage.service import (  # noqa: PLC0415
-        _accepted_satellite_owner_ids,
-        _pvc_name,
-        pvc_namespace,
-    )
-
-    digest = hashlib.sha256(f"{volume_id}:{','.join(namespaces)}".encode()).hexdigest()[:12].upper()
-    delimiter = f"LENS_SATELLITES_{digest}"
-    accepted_owner_ids = sorted(_accepted_satellite_owner_ids(volume))
-    lines = [
-        "set -euo pipefail",
-        f"printf 'Pre-creating Model Cache satellites for storage volume %s\\n' {shlex.quote(volume_id)}",
-    ]
-    for namespace in namespaces:
-        manifests = per_namespace[namespace]
-        if not manifests:
-            continue
-        pv_manifest = next((item for item in manifests if item.get("kind") == "PersistentVolume"), None)
-        pvc_manifest = next((item for item in manifests if item.get("kind") == "PersistentVolumeClaim"), None)
-        if pv_manifest is None or pvc_manifest is None:
-            continue
-        # Reuse the deploy bootstrap recovery: a Released satellite PV with a
-        # stale claimRef must be reset (or recreated) before apply, otherwise the
-        # PVC stays Pending forever. A non-Lens PV/PVC makes the block exit
-        # nonzero so the operation is reported and retried by an administrator.
-        recovery = _satellite_storage_bash(
-            {
-                "volumeId": volume.id,
-                "acceptedOwnerIds": accepted_owner_ids,
-                "pvManifest": pv_manifest,
-                "pvcManifest": pvc_manifest,
-                "homePvcName": volume.pvc_name or _pvc_name(volume),
-                "homePvcNamespace": pvc_namespace(volume),
-            }
-        )
-        body = json.dumps({"apiVersion": "v1", "kind": "List", "items": manifests}, indent=2)
-        lines.extend(
-            [
-                f"NS={shlex.quote(namespace)}",
-                'if kubectl get namespace "$NS" >/dev/null 2>&1; then',
-                '  PHASE="$(kubectl get namespace "$NS" -o jsonpath=\'{.status.phase}\' 2>/dev/null || true)"',
-                '  if [ "$PHASE" != "Terminating" ]; then',
-                '    TARGET_NAMESPACE="$NS"',
-                "    (",
-                *recovery,
-                f"      kubectl apply -f - <<'{delimiter}'",
-                body,
-                delimiter,
-                "    )",
-                "  fi",
-                "fi",
-            ]
-        )
-    checks: list[CheckRule] = []
-    for namespace in namespaces:
-        for verb in ("get", "create", "patch", "delete"):
-            checks.append(
-                CheckRule(
-                    verb=verb,
-                    api_group="",
-                    resource="persistentvolumeclaims",
-                    scope="namespace",
-                    namespace=namespace,
-                )
-            )
-    # The embedded PV recovery deletes a mismatched Lens-owned satellite, so
-    # the cluster-scoped delete is a real requirement, not an optimisation.
-    satellite_reason = (
-        "Creates cluster-scoped PersistentVolumes; needs an administrator unless your identity "
-        "can manage PersistentVolumes."
-    )
-    for verb in ("get", "create", "patch", "delete"):
-        checks.append(
-            CheckRule(
-                verb=verb,
-                api_group="",
-                resource="persistentvolumes",
-                scope="cluster",
-                reason=satellite_reason,
-            )
-        )
-    # The operation only needs the pool namespaces, which the administrator
-    # script creates first (embedded pool script) and Lens creates first
-    # (``cluster.pool`` is the catalog's first operation). Declaring either as a
-    # dependency would make an admin operation depend on a non-admin one, which
-    # the splitter rejects, without changing the real order.
-    return Operation(
-        id="storage.satellites",
-        step="storage",
-        title="Pre-create Model Cache satellites in deployment pool namespaces",
-        scope="cluster",
-        namespace=None,
-        apply=OperationApply(kind="command", argv=("bash", "-s"), stdin="\n".join(lines) + "\n"),
-        requirement=OperationRequirement(checks=tuple(sorted(set(checks), key=_check_sort_key))),
-        depends_on=(),
-        component_key=f"storage-satellites:{volume_id}",
-        lens_action="storage-satellites",
-        lens_fallback=True,
-    )
 
 
 def _storage_operations(
@@ -2352,13 +2253,6 @@ def _storage_operations(
             )
         )
 
-    satellites = _storage_satellites_operation(
-        cluster_id=cluster_id,
-        volume=volume,
-        volume_id=volume_id,
-    )
-    if satellites is not None:
-        operations.append(satellites)
     return operations
 
 
@@ -3183,12 +3077,15 @@ def build_operations(
     """
 
     namespace_planned = plan.gateway.namespace_mode == "create"
+    lens_namespace_planned = plan.gateway.namespace != plan.lens_namespace and plan.lens_namespace_mode == "create"
     operations: list[Operation] = []
     pool = _pool_operation(plan, cluster_id=cluster_id)
     if pool is not None:
         operations.append(pool)
     if namespace_planned:
         operations.append(_gateway_namespace_operation(plan))
+    if lens_namespace_planned:
+        operations.append(_lens_namespace_operation(plan, cluster_id=cluster_id))
     if plan.runtime.inotify_enabled:
         operations.append(_inotify_operation(plan, gateway_namespace_planned=namespace_planned))
     # GKE provides the Gateway API through its managed control plane and the

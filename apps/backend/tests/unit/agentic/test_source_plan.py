@@ -3,15 +3,23 @@ import json
 from copy import deepcopy
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
 from llm_d_lens.agentic import source_plan as source
+from llm_d_lens.agentic.facts import PlanningEvidence
 from llm_d_lens.agentic.models import AgenticCandidate, AgenticDeploymentCreateRequest, AgenticDeploymentRun
-from llm_d_lens.agentic.planner import PlannedCandidate, PlanningFacts, StreamingAdmissionBudgets, WorkloadProfile
+from llm_d_lens.agentic.planner import (
+    PlannedCandidate,
+    PlannerDecision,
+    PlanningFacts,
+    StreamingAdmissionBudgets,
+    WorkloadProfile,
+)
 from llm_d_lens.agentic.planning_snapshot import PlanningSnapshotStore
 from llm_d_lens.agentic.service import AgenticDeploymentService
-from llm_d_lens.configuration.decision_engine import rank_manual_candidates
+from llm_d_lens.configuration.decision_engine import optimization_choices, rank_manual_candidates
 from llm_d_lens.configuration.plan_models import ConfigurationPlan, DeploymentRequirements
 from llm_d_lens.deploy.source_composition import bind_model, dump
 
@@ -22,6 +30,7 @@ def bundle(features=("prefix",)):
         "storageVolumeId": "volume",
         "model": "test/model",
         "revision": "pinned",
+        "volumeSource": {"nfs": {"server": "nfs.example.com", "path": "/exports"}},
         "pvcName": "weights",
         "namespace": "cache",
     }
@@ -77,6 +86,68 @@ def bundle(features=("prefix",)):
             },
         ],
     }
+
+
+def test_joint_candidate_rejects_changed_topology_missing_cache_and_imprecise_router(monkeypatch):
+    candidate = PlannedCandidate(
+        id="joint",
+        provider_ref="optimized-baseline",
+        replicas=1,
+        tensor_parallel_size=1,
+        required_gpus=1,
+        deployable=True,
+        max_model_len=1024,
+        gpu_memory_utilization=0.9,
+        native_cpu_cache_gib=2,
+        prefix_routing=True,
+        evidence_ids=[source.JOINT_SEARCH_ID],
+    )
+    manifest = bundle(features=("prefix", "affinity"))
+    with pytest.raises(ValueError, match="native CPU KV cache"):
+        source.candidate_from_bundle(candidate, manifest)
+    docs = source.bundle_documents(manifest)
+    cfg = {"kv_connector": "OffloadingConnector", "kv_connector_extra_config": {"cpu_bytes_to_use": 2 * 1024**3}}
+    deployment = next(doc for doc in docs if doc["kind"] == "Deployment")
+    deployment["spec"]["template"]["spec"]["containers"][0]["args"].append("--kv-transfer-config=" + json.dumps(cfg))
+    manifest["files"][0]["content"] = dump(docs)
+    with pytest.raises(ValueError, match="precise prefix-aware routing"):
+        source.candidate_from_bundle(candidate, manifest)
+    monkeypatch.setattr(source, "has_precise_router_policy", lambda _docs: True)
+    assert source.candidate_from_bundle(candidate, manifest).evidence_ids == [source.JOINT_SEARCH_ID]
+    with pytest.raises(ValueError, match="changed a topology"):
+        source.candidate_from_bundle(candidate.model_copy(update={"replicas": 2}), manifest)
+
+
+@pytest.mark.parametrize(("offload", "routing"), [(False, False), (False, True), (True, False)])
+def test_joint_manifest_preserves_independent_feature_choices(workflow, monkeypatch, offload, routing):
+    _, run, _ = workflow
+    candidate = run.candidates[0].model_copy(
+        update={
+            "native_cpu_cache_gib": 2 if offload else None,
+            "prefix_routing": routing,
+            "evidence_ids": [source.JOINT_SEARCH_ID],
+        }
+    )
+    manifest = bundle(features=("prefix", "affinity") if routing else ("prefix",))
+    if offload:
+        docs = source.bundle_documents(manifest)
+        cfg = {"kv_connector": "OffloadingConnector", "kv_connector_extra_config": {"cpu_bytes_to_use": 2 * 1024**3}}
+        deployment = next(doc for doc in docs if doc["kind"] == "Deployment")
+        deployment["spec"]["template"]["spec"]["containers"][0]["args"].append(
+            "--kv-transfer-config=" + json.dumps(cfg)
+        )
+        manifest["files"][0]["content"] = dump(docs)
+    monkeypatch.setattr(source, "has_precise_router_policy", lambda _docs: routing)
+    actual = source.candidate_from_bundle(candidate, manifest)
+    assert actual.native_cpu_cache_gib == candidate.native_cpu_cache_gib
+    assert actual.prefix_routing is routing
+    assert actual.evidence_ids == [source.JOINT_SEARCH_ID]
+    with pytest.raises(ValueError, match="native CPU KV cache"):
+        source.candidate_from_bundle(
+            candidate.model_copy(update={"native_cpu_cache_gib": None if offload else 2}), manifest
+        )
+    with pytest.raises(ValueError, match="prefix-aware routing"):
+        source.candidate_from_bundle(candidate.model_copy(update={"prefix_routing": not routing}), manifest)
 
 
 @pytest.fixture
@@ -149,15 +220,24 @@ def workflow(monkeypatch, tmp_path):
     return service, run, proposals
 
 
-def test_manual_compares_final_features_persists_revision_and_restores(workflow):
+def test_manual_compares_final_features_persists_revision_and_restores(workflow, monkeypatch):
     service, run, proposals = workflow
     run.configuration_plan.resource_estimate = {"available_accelerators": 99}
+    original_convert = source.candidate_from_bundle
+    converted_ids = []
+
+    def convert(candidate, rendered, **kwargs):
+        converted_ids.append(candidate.id)
+        return original_convert(candidate, rendered, **kwargs)
+
+    monkeypatch.setattr(source, "candidate_from_bundle", convert)
     result = asyncio.run(
         source.render_source_plan(
             service, run.id, source.SourcePlanRequest(revision=1, compare=True, candidates=proposals), None
         )
     )
     assert result.selected_candidate.id == "b"
+    assert sorted(converted_ids) == ["a", "b"]
     assert result.revision == 2
     assert {"prefix", "chunked"} <= set(result.configuration_plan.selected_capabilities)
     assert len(result.configuration_plan.decisions) == 40
@@ -172,6 +252,85 @@ def test_manual_compares_final_features_persists_revision_and_restores(workflow)
     assert estimate["cluster_id"] == "cluster"
     assert estimate["source"] == "cluster-planning-facts"
     assert restored.configuration_plan.resource_estimate == estimate
+
+
+@pytest.mark.parametrize(
+    ("score", "gpus", "rejected", "winner"),
+    [(1, 1, False, "b"), (0.9, 1, False, "a"), (1, 2, False, "a"), (1, 1, True, "a")],
+)
+def test_joint_source_comparison_breaks_only_simulator_ties_by_verified_coverage(
+    workflow, monkeypatch, score, gpus, rejected, winner
+):
+    service, run, proposals = workflow
+    for candidate in run.candidates:
+        candidate.evidence_ids = [source.JOINT_SEARCH_ID]
+        candidate.prefix_routing = False
+    offload = run.candidates[1]
+    offload.native_cpu_cache_gib = 2
+    offload.tensor_parallel_size = gpus
+    offload.required_gpus = gpus
+    run.planning_evidence = [
+        PlanningEvidence(
+            id=source.JOINT_SEARCH_ID,
+            source="fixture",
+            status="complete",
+            details={
+                "candidates": [
+                    {
+                        **{field: getattr(candidate, field) for field in source.JOINT_TOPOLOGY_FIELDS},
+                        "cache_gib": candidate.native_cpu_cache_gib,
+                        "prefix_routing": candidate.prefix_routing,
+                        "used_gpus": candidate.required_gpus,
+                        "optimization_score": score if candidate.id == "b" else 1,
+                    }
+                    for candidate in run.candidates
+                ]
+            },
+        )
+    ]
+    run.configuration_plan.optimization_choices = optimization_choices(run.request.requirements)
+    run.decision = PlannerDecision(
+        action="select_candidate", candidate_id="a", fallback_candidate_ids=["b"], confidence=0.7, rationale="Fixture."
+    )
+    if rejected:
+        proposals[1]["error"] = "Source check failed."
+
+    async def compose(_request, body, **_):
+        if not body.get("extra"):
+            return bundle()
+        manifest = bundle(("prefix", "cache"))
+        docs = source.bundle_documents(manifest)
+        deployment = next(doc for doc in docs if doc["kind"] == "Deployment")
+        args = deployment["spec"]["template"]["spec"]["containers"][0]["args"]
+        args[1] = f"--tensor-parallel-size={gpus}"
+        connector = {
+            "kv_connector": "OffloadingConnector",
+            "kv_connector_extra_config": {"cpu_bytes_to_use": 2 * 1024**3},
+        }
+        args.append("--kv-transfer-config=" + json.dumps(connector))
+        manifest["files"][0]["content"] = dump(docs)
+        manifest["validation"]["hardware"]["demand"]["fixture/device"] = gpus
+        return manifest
+
+    monkeypatch.setattr(source, "compose", compose)
+    result = asyncio.run(
+        source.render_source_plan(
+            service, run.id, source.SourcePlanRequest(revision=1, compare=True, candidates=proposals[::-1]), None
+        )
+    )
+    assert result.selected_candidate.id == result.candidates[0].id == winner
+    alternative = "b" if winner == "a" else "a"
+    assert result.decision.fallback_candidate_ids == ([] if rejected else [alternative])
+
+    def cache_choice(reviewed):
+        return next(
+            c for c in reviewed.configuration_plan.optimization_choices if c.capability_id == "external_kv_cache"
+        )
+
+    choice = cache_choice(result)
+    assert choice.intended and choice.checked is (winner == "b")
+    if not rejected:
+        assert cache_choice(service.select_candidate(run.id, alternative)).checked is (alternative == "b")
     with pytest.raises(ValueError, match="plan changed"):
         asyncio.run(
             source.render_source_plan(
@@ -203,6 +362,69 @@ def test_selecting_reviewed_source_candidate_restores_exact_parameters(workflow)
     selected.optimization = {"status": "running"}
     with pytest.raises(ValueError, match="Finish or clean up"):
         service.select_candidate(run.id, "b")
+
+
+@pytest.mark.parametrize("failure", ["model_binding_guide_error", "compose_auth_error"])
+def test_composition_route_maps_storage_auth_failure_to_401_and_preserves_plan(workflow, monkeypatch, failure):
+    from fastapi.responses import JSONResponse
+
+    from llm_d_lens.agentic import router
+    from llm_d_lens.auth import context as auth_context
+    from llm_d_lens.deploy.guide_planning import GuideError
+    from llm_d_lens.deploy.slice_capacity import ClusterInventoryAuthError
+
+    service, run, proposals = workflow
+    previous = asyncio.run(
+        source.render_source_plan(
+            service, run.id, source.SourcePlanRequest(revision=1, compare=True, candidates=proposals), None
+        )
+    )
+    prior_bundle = previous.configuration_plan.source_bundle
+    prior_revision = previous.revision
+    if failure == "model_binding_guide_error":
+
+        async def unauthorized(*_args, **_kwargs):
+            raise GuideError("Cluster kubeconfig is unauthorized (401).", 401)
+
+        monkeypatch.setattr(source, "model_binding", unauthorized)
+    else:
+
+        async def unauthorized_compose(*_args, **_kwargs):
+            raise ClusterInventoryAuthError("Cluster kubeconfig is unauthorized (401).")
+
+        monkeypatch.setattr(source, "compose", unauthorized_compose)
+    monkeypatch.setattr(router, "service", service)
+    monkeypatch.setattr(router, "_optimization_run", lambda _rid, _req: service.get(run.id))
+    monkeypatch.setattr(auth_context, "require_route_permission", AsyncMock())
+    request = SimpleNamespace(
+        state=SimpleNamespace(principal=None),
+        scope={
+            "type": "http",
+            "method": "POST",
+            "path": f"/api/agentic-deployments/{run.id}/composition",
+            "headers": [],
+            "query_string": b"",
+            "root_path": "",
+            "scheme": "http",
+            "server": ("testserver", 80),
+            "client": ("testclient", 123),
+        },
+    )
+    response = asyncio.run(
+        router.compose_deployment_plan(
+            run.id,
+            source.SourcePlanRequest(revision=prior_revision, compare=True, candidates=proposals),
+            request,
+        )
+    )
+    assert isinstance(response, JSONResponse)
+    assert response.status_code == 401
+    payload = json.loads(response.body)
+    assert payload["status"] == 401
+    assert payload["code"] == "kubeconfig_unauthorized"
+    unchanged = service.get(run.id)
+    assert unchanged.revision == prior_revision
+    assert unchanged.configuration_plan.source_bundle == prior_bundle
 
 
 @pytest.mark.parametrize("edit", [{"render_resources": True}, {"replicas": 2}])
@@ -320,30 +542,61 @@ def test_compare_requires_all_candidates_and_rejects_midflight_revisions(workflo
     assert run.configuration_plan.source_bundle is None
 
 
-def test_agentic_preserves_selected_candidate_instead_of_maximizing_coverage(workflow):
+def test_ai_assisted_plan_uses_same_source_coverage_selection(workflow):
     service, run, proposals = workflow
     run.request.planning_mode = "agentic"
-    result = asyncio.run(
-        source.render_source_plan(
-            service, run.id, source.SourcePlanRequest(revision=1, compare=True, candidates=proposals), None
-        )
-    )
-    assert result.selected_candidate.id == "a"
-    assert len(result.configuration_plan.source_candidates) == 2
-
-
-def test_agentic_can_select_a_checked_alternative_with_explicit_reason(workflow):
-    service, run, proposals = workflow
-    run.request.planning_mode = "agentic"
-    proposals[0]["error"] = "This source variant has unsupported prerequisites."
     result = asyncio.run(
         source.render_source_plan(
             service, run.id, source.SourcePlanRequest(revision=1, compare=True, candidates=proposals), None
         )
     )
     assert result.selected_candidate.id == "b"
-    assert "first recommendation failed" in result.configuration_plan.validation["warnings"][-1]
-    assert result.configuration_plan.validation["coverage"]["rejected"][0]["candidate_id"] == "a"
+    assert len(result.configuration_plan.source_candidates) == 2
+
+
+@pytest.mark.parametrize("reject_first", [False, True])
+def test_agentic_source_review_keeps_ai_reason_and_evidence_only_for_original_choice(workflow, reject_first):
+    service, run, proposals = workflow
+    run.request.planning_mode = "agentic"
+    run.planner = "openai-compatible"
+    run.decision = PlannerDecision(
+        action="select_candidate",
+        candidate_id="a",
+        fallback_candidate_ids=["b"],
+        confidence=0.9,
+        rationale="AI prefers candidate a based on its benchmark.",
+        evidence_ids=["benchmark:first"],
+        reference_material_ids=["case:first"],
+    )
+    run.decision_evidence_ids = ["cluster-overview:cluster", "benchmark:first"]
+    run.decision_metadata = service._decision_metadata(run.planner, None, 2)
+    if reject_first:
+        proposals[0]["error"] = "This source variant has unsupported prerequisites."
+    result = asyncio.run(
+        source.render_source_plan(
+            service, run.id, source.SourcePlanRequest(revision=1, compare=True, candidates=proposals), None
+        )
+    )
+    assert result.decision.candidate_id == result.selected_candidate.id
+    if reject_first:
+        assert result.selected_candidate.id == "b"
+        assert "Source checks selected compatible alternative b." in result.decision.rationale
+        assert run.decision.rationale not in result.decision.rationale
+        assert result.decision.evidence_ids == result.decision_evidence_ids == []
+        assert result.decision.reference_material_ids == []
+        assert result.decision.confidence == 0
+        assert "Source" in result.decision_metadata.selection_method
+        assert "first recommendation failed" in result.configuration_plan.validation["warnings"][-1]
+        assert result.configuration_plan.validation["coverage"]["rejected"][0]["candidate_id"] == "a"
+        assert result.configuration_plan.validation["coverage"]["rejected"][0]["candidate"]["replicas"] == 1
+        assert result.configuration_plan.validation["coverage"]["rejected"][0]["candidate"]["provider_ref"] == (
+            "optimized-baseline"
+        )
+    else:
+        assert result.selected_candidate.id == "a"
+        assert result.decision.rationale == run.decision.rationale
+        assert result.decision.evidence_ids == run.decision.evidence_ids
+        assert result.decision_evidence_ids == run.decision_evidence_ids
 
 
 def test_memory_and_required_exclusion_use_final_manifest(workflow):
@@ -577,6 +830,7 @@ def test_managed_artifact_uses_the_selected_service_and_exact_manifest(workflow,
     assert result.content["officialGuide"]["deployment"]["endpoint"]["serviceName"] == "inference"
     assert "--enable-prefix-caching" in result.content["officialGuide"]["renderedManifest"]
     assert result.content["runtime"]["storageVolumeId"] == "volume"
+    assert "modelPvcClaimName" not in result.content["runtime"]
 
 
 def test_shared_prometheus_address_is_not_rebound_to_the_deployment_namespace(workflow, monkeypatch):
@@ -744,3 +998,30 @@ def test_validate_requirements_enforces_autoscaling_scaled_object(workflow):
     )
     with pytest.raises(ValueError, match="Forbidden optimization autoscaling"):
         source.validate_requirements(run_forbidding_autoscaling, with_scaler)
+
+
+def test_candidate_from_bundle_rejects_changed_provider_ref_on_joint_candidate():
+    joint_candidate = PlannedCandidate(
+        id="joint-1",
+        provider_ref="optimized-baseline",
+        replicas=1,
+        tensor_parallel_size=2,
+        max_model_len=8192,
+        gpu_memory_utilization=0.9,
+        required_gpus=2,
+        deployable=True,
+        evidence_ids=[source.JOINT_SEARCH_ID],
+    )
+    altered_bundle = bundle()
+    docs = source.bundle_documents(altered_bundle)
+    docs[1]["spec"]["replicas"] = 1
+    docs[1]["spec"]["template"]["spec"]["containers"][0]["args"] = ["--tensor-parallel-size", "2"]
+    altered_bundle["files"] = [
+        {"name": "deployment.yaml", "content": dump(docs)},
+        {
+            "name": "provenance.json",
+            "content": json.dumps({"components": [{"path": "guides/tiered-prefix-cache/fixture"}]}),
+        },
+    ]
+    with pytest.raises(ValueError, match="topology selected by joint recommendation"):
+        source.candidate_from_bundle(joint_candidate, altered_bundle)

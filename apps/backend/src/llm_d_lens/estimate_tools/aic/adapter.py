@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import logging
 import math
@@ -30,6 +31,7 @@ from . import service
 from .models import AICEstimateRequest, AICRequest
 
 PROFILE_ID = "aisimulate-engine-replay-v1"
+logger = logging.getLogger(__name__)
 
 
 def capabilities() -> list[Capability]:
@@ -42,7 +44,7 @@ def capabilities() -> list[Capability]:
 
 
 def availability() -> ToolSupport:
-    available = importlib.util.find_spec("aisimulate") is not None
+    available = importlib.util.find_spec("aisim") is not None
     return ToolSupport(
         tool="aisimulate",
         runtime_profile=PROFILE_ID,
@@ -135,7 +137,12 @@ def representation_problem(request: Request) -> Problem | None:
     if configuration.pod_placement is not None:
         return Problem(code="placement_not_representable", message="AISimulate cannot represent Pod placement")
     if configuration.offload is not None:
-        return Problem(code="offload_not_representable", message="AISimulate cannot represent KV offloading")
+        if not is_estimate:
+            return Problem(code="offload_not_representable", message="AISimulate search cannot verify KV offloading")
+        if configuration.engine != "vllm":
+            return Problem(
+                code="offload_not_representable", message="AISimulate KV offloading is only supported for vLLM"
+            )
     if request.runtime_profiles.get("aisimulate", PROFILE_ID) != PROFILE_ID:
         return Problem(code="unknown_runtime_profile", message="Unknown AISimulate runtime profile")
     if system_name(request) is None:
@@ -174,6 +181,11 @@ def representation_problem(request: Request) -> Problem | None:
         for settings in settings_by_role:
             if sglang_replay and settings.keys() - service.SGLANG_CONTEXT_SETTINGS:
                 return Problem(code="settings_not_representable", message="SGLang replay only accepts context settings")
+            if configuration.offload is not None and settings.get("enable_prefix_caching") is False:
+                return Problem(
+                    code="offload_not_representable",
+                    message="AISimulate KV offloading requires prefix caching to be enabled",
+                )
             if problem := service.vllm_settings_problem(settings):
                 return Problem(code="settings_not_representable", message=problem)
     distributions = ("native_mean", "constant", "native_random") if is_estimate else ("native_mean",)
@@ -316,7 +328,7 @@ def _validate_backend_setting(key: str, value: object, *, mode: str):
             raise ValueError("Unsupported AISimulate value for wideep_num_slots")
         return value
     if key == "speculation":
-        from aisimulate.config.engine import NgramSpeculationConfig
+        from aisim.config.engine import NgramSpeculationConfig
 
         return NgramSpeculationConfig.model_validate(value).model_dump(mode="json")
     if key == "kv_transfer_bytes_per_token":
@@ -376,9 +388,15 @@ def recommendation_settings(request: RecommendationRequest) -> tuple[dict, dict]
         if fixed.setdefault("gemm_dtype", dtype) != dtype:
             raise ValueError("Model precision or quantization conflicts with gemm_dtype")
     if problem := service.vllm_settings_problem(
-        {key: value for key, value in fixed.items() if key not in RECOMMENDATION_BACKEND_SETTINGS}
+        {
+            key: value
+            for key, value in fixed.items()
+            if key not in RECOMMENDATION_BACKEND_SETTINGS and key != "host_offload"
+        }
     ):
         raise ValueError(problem)
+    if "host_offload" in fixed:
+        fixed["host_offload"] = service.parse_host_offload(fixed["host_offload"]).model_dump(mode="json")
     options = {native: fixed[key] for key, native in RECOMMENDATION_DTYPES.items() if key in fixed}
     for key in RECOMMENDATION_BACKEND_SETTINGS & fixed.keys():
         normalized = _validate_backend_setting(key, fixed[key], mode=request.configuration.mode)
@@ -396,19 +414,15 @@ def recommendation_settings(request: RecommendationRequest) -> tuple[dict, dict]
         if not isinstance(overrides, dict) or overrides.keys() - RECOMMENDATION_SCHEDULER:
             raise ValueError(f"AISimulate recommendation cannot pin these {role.role} settings")
         settings = {key: value for key, value in {**fixed, **overrides}.items() if key in RECOMMENDATION_SCHEDULER}
-        if problem := service.vllm_settings_problem(settings):
+        if problem := service.vllm_settings_problem(
+            {key: value for key, value in settings.items() if key != "host_offload"}
+        ):
             raise ValueError(problem)
         if "host_offload" in settings:
-            if settings["host_offload"] is None:
-                settings.pop("host_offload")
-            else:
-                from aisimulate.config.engine import HostOffloadConfig
-
-                if request.configuration.engine != "vllm" or "kv_cache_bytes_per_token" not in settings:
-                    raise ValueError("host_offload requires vLLM and kv_cache_bytes_per_token for the same role")
-                settings["host_offload"] = HostOffloadConfig.model_validate(settings["host_offload"]).model_dump(
-                    mode="json"
-                )
+            if "host_offload" in overrides:
+                settings["host_offload"] = service.parse_host_offload(overrides["host_offload"]).model_dump(mode="json")
+            if request.configuration.engine != "vllm" or "kv_cache_bytes_per_token" not in settings:
+                raise ValueError("host_offload requires vLLM and kv_cache_bytes_per_token for the same role")
         prefix = "agg" if role.role == "colocated" else role.role
         for key, value in settings.items():
             native = {"kv_cache_bytes_per_token": "kv_bytes_per_token", "host_offload": "native_host_offload"}.get(
@@ -423,7 +437,18 @@ def recommendation_settings(request: RecommendationRequest) -> tuple[dict, dict]
     return options, fixed
 
 
+def _model_is_moe(model_name: str) -> bool:
+    try:
+        from aisim.sweeper.model_hw import check_is_moe
+
+        return bool(check_is_moe(model_name))
+    except Exception as error:
+        logger.debug("Falling back to dense model assumption for %s: %s", model_name, error)
+        return False
+
+
 def recommendation_topologies(request: RecommendationRequest, gpu_count: int) -> dict:
+    is_moe = _model_is_moe(request.model.name)
     domains = {}
     for role, axes in request.recommendation_axes().items():
         domains[role] = []
@@ -436,7 +461,7 @@ def recommendation_topologies(request: RecommendationRequest, gpu_count: int) ->
                     "pp": pp,
                     "attention_dp": dp,
                     "replicas": replicas,
-                    "moe_tp": 1 if ep else tp,
+                    "moe_tp": 1 if ep or not is_moe else tp * dp,
                     "moe_ep": tp * dp if ep else 1,
                 }
             )
@@ -510,7 +535,7 @@ async def recommend(request: RecommendationRequest) -> ToolRecommendations:
         }
     )
     mode = request.configuration.mode
-    topologies = recommendation_topologies(request, native.gpu_count)
+    topologies = await asyncio.to_thread(recommendation_topologies, request, native.gpu_count)
     if not topologies:
         return ToolRecommendations(tool="aisimulate", status="succeeded", search_complete=True)
     load_domain = None
@@ -745,6 +770,9 @@ async def estimate(request: EstimateRequest) -> Evaluation:
         "aic_system_name": system_name(request),
         "aic_backend_name": request.configuration.engine,
         "engine_version": request.configuration.engine_version,
+        "offload_bytes": (
+            request.configuration.offload.tiers[0].bytes if request.configuration.offload is not None else None
+        ),
         "engine_settings": role_settings["colocated"] if "colocated" in roles else replay_engine_settings(request),
         "role_engine_settings": {
             role: replay_engine_settings(request, role, overrides_only=True) for role in ("prefill", "decode")
@@ -824,11 +852,43 @@ async def estimate(request: EstimateRequest) -> Evaluation:
                     accounting.get("request_throughput_rps"),
                 )
             )
+        values.append(
+            (
+                "prefix_cache_reused_ratio",
+                "ratio",
+                "rate",
+                "prefix_cache_reused_ratio",
+                "queried_prompt_tokens",
+                accounting.get("prefix_cache_reused_ratio"),
+            )
+        )
+        if request.configuration.offload is not None:
+            native = "first_admission_prefix_cache_reused_ratio"
+            values.append(
+                (
+                    "cache_hit_rate",
+                    "ratio",
+                    "rate",
+                    native,
+                    "total_input_tokens",
+                    accounting.get(native),
+                )
+            )
+            native = "first_admission_host_reuse_ratio"
+            values.append(
+                ("cpu_tier_hit_rate", "ratio", "rate", native, "first_admission_input_tokens", accounting.get(native))
+            )
         metrics = []
         for name, unit, statistic, native, population, value in values:
             if value is None:
                 continue
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or value < 0
+                or (name in {"cache_hit_rate", "cpu_tier_hit_rate"} and value > 1)
+            ):
                 return Evaluation(
                     **base,
                     status="failed",
@@ -866,7 +926,7 @@ async def estimate(request: EstimateRequest) -> Evaluation:
             error=Problem(code="engine_replay_failed", message=_sanitize_replay_error(error)),
         )
     try:
-        revision = version("aisimulate")
+        revision = version("aisim")
     except PackageNotFoundError:
         revision = "unknown"
     return Evaluation(

@@ -4,7 +4,6 @@ import { cn } from '../../../shared/lib/cn';
 import { Badge, Button, Spinner } from '../../../shared/ui';
 import { optimizationRows } from '../model/deploymentPlan';
 
-// Checked but not established by this plan; the reason is shown on the row.
 const NOT_APPLIED = { Off: 'Off', 'Auto: off': 'Not needed', 'Not selected': 'Not selected', Degraded: 'Not applied', 'Checks pending': 'Checks pending' };
 
 /** Every optimization of the plan in one list: check to enable, settings to adjust parameters. */

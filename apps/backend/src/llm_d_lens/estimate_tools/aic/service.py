@@ -15,10 +15,18 @@ import json
 import logging
 import math
 import os
+import signal
+import sys
+from contextlib import suppress
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import monotonic
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
+
+if TYPE_CHECKING:
+    from aisim.config.engine import HostOffloadConfig
 
 from .models import (
     AICEstimateRequest,
@@ -45,6 +53,10 @@ class AICPerformanceDataMissingError(AICError):
 
 class AICPlanningPolicyError(AICError):
     """Invalid server-side configuration, not an unavailable prediction."""
+
+
+class AICDynamoUnsupportedTopologyError(AICError):
+    """The Dynamo CLI rejected the requested topology before starting replay."""
 
 
 PLANNING_SEARCH_ENV = "LENS_AISIMULATE_PLANNING_OPTIONS"
@@ -140,16 +152,22 @@ VLLM_ENGINE_SETTINGS = (
 )
 
 
+def parse_host_offload(value: object) -> HostOffloadConfig:
+    from aisim.config.engine import HostOffloadConfig
+
+    try:
+        return HostOffloadConfig.model_validate(value)
+    except ValidationError as error:
+        raise ValueError("Invalid AISimulate host_offload configuration") from error
+
+
 def vllm_settings_problem(settings: dict[str, Any]) -> str | None:
     for key, value in settings.items():
         if key == "host_offload":
-            from aisimulate.config.engine import HostOffloadConfig
-            from pydantic import ValidationError
-
             try:
-                HostOffloadConfig.model_validate(value)
-            except ValidationError:
-                return "Invalid AISimulate host_offload configuration"
+                parse_host_offload(value)
+            except ValueError as error:
+                return str(error)
             continue
         if key in VLLM_INTEGER_SETTINGS and type(value) is int and value > 0:
             continue
@@ -158,7 +176,7 @@ def vllm_settings_problem(settings: dict[str, Any]) -> str | None:
         if key == "gpu_memory_utilization" and type(value) in (int, float) and 0 < value <= 1:
             continue
         if key in VLLM_DTYPE_SETTINGS and isinstance(value, str):
-            from aisimulate_core import quantization
+            from aisim_core import quantization
 
             if value in getattr(quantization, VLLM_DTYPE_SETTINGS[key]).__members__:
                 continue
@@ -172,8 +190,8 @@ class _SearchBudgetExceededError(Exception):
 
 def _support_sdk():
     try:
-        from aisimulate.sdk.common import check_support as sdk_check_support
-        from aisimulate.sdk.utils import get_model_config_from_model_path
+        from aisim.sdk.common import check_support as sdk_check_support
+        from aisim.sdk.utils import get_model_config_from_model_path
     except ImportError as error:
         raise AICError(
             "AISimulate is unavailable; install the project dependencies with python -m pip install -e .",
@@ -230,6 +248,15 @@ async def check_support(request: AICRequest) -> AICSupportResponse:
     return await asyncio.to_thread(check_support_sync, request)
 
 
+def search_rank_key(item: dict[str, Any], *, has_load: bool) -> tuple[float, ...]:
+    return (
+        -item.get("load", 0),
+        item["num_total_gpus"] if has_load else -item["throughput_tokens_per_sec"],
+        -item["throughput_tokens_per_sec"],
+        item["ttft_ms"],
+    )
+
+
 def search_sync(
     request: AICRequest,
     *,
@@ -255,9 +282,9 @@ def search_sync(
             return AICSearchResponse(search_complete=True)
         search_space = {"deployment_mode": ["agg"], "parallel_configs": grid}
     try:
-        from aisimulate.runner import EngineReplayRunnerFactory
-        from aisimulate.sweeper import SmartSearchConfig, Sweeper
-        from aisimulate.sweeper.model_hw import NoViableParallelConfig
+        from aisim.runner import EngineReplayRunnerFactory
+        from aisim.sweeper import SmartSearchConfig, Sweeper
+        from aisim.sweeper.model_hw import NoViableParallelConfig
 
         has_load = load_domain is None and (
             request.target_concurrency is not None or request.target_request_rate is not None
@@ -497,14 +524,7 @@ def search_sync(
                     decode_replicas=topology["decode_replicas"],
                 )
             configs.append(item)
-        configs.sort(
-            key=lambda item: (
-                -item.get("load", 0),
-                item["num_total_gpus"] if has_load else -item["throughput_tokens_per_sec"],
-                -item["throughput_tokens_per_sec"],
-                item["ttft_ms"],
-            )
-        )
+        configs.sort(key=lambda item: search_rank_key(item, has_load=has_load))
         if not configs and search_space is None and not policy:
             raise AICError(
                 "AISimulate engine replay found no complete configuration meeting the TTFT/TPOT SLOs "
@@ -547,6 +567,107 @@ async def search(request: AICRequest, *, for_planning: bool = False) -> AICSearc
     if not options:
         return await asyncio.to_thread(search_sync, request)
     return await asyncio.to_thread(search_sync, request, planning_options=options)
+
+
+def _read_worker_log_tail(log_path: Path) -> str:
+    with log_path.open("rb") as output:
+        output.seek(max(0, output.seek(0, os.SEEK_END) - 4096))
+        return output.read().decode(errors="replace")
+
+
+async def dynamo_recommend(config: dict[str, Any]) -> dict[str, Any]:
+    """Run the Dynamo adapter without importing its dependencies into Lens."""
+    python = os.environ.get("LENS_DYNAMO_PYTHON") or str(Path(sys.prefix) / "dynamo/bin/python")
+    with TemporaryDirectory(prefix="lens-dynamo-") as directory:
+        root = Path(directory)
+        input_path = root / "input.json"
+        input_path.write_text(json.dumps(config, allow_nan=False), encoding="utf-8")
+        try:
+            with (root / "worker.log").open("wb") as output:
+                process = await asyncio.create_subprocess_exec(
+                    python,
+                    "-I",
+                    "-m",
+                    "aisim",
+                    "recommend",
+                    "--stack",
+                    "dynamo",
+                    "--config",
+                    str(input_path),
+                    "--output-dir",
+                    str(root / "output"),
+                    stdout=output,
+                    stderr=asyncio.subprocess.STDOUT,
+                    start_new_session=True,
+                )
+                try:
+                    await asyncio.wait_for(process.wait(), timeout=120)
+                except (TimeoutError, asyncio.CancelledError):
+                    with suppress(ProcessLookupError):
+                        os.killpg(process.pid, signal.SIGINT)
+                    try:
+                        await asyncio.wait_for(process.wait(), timeout=8)
+                    except (TimeoutError, asyncio.CancelledError):
+                        with suppress(ProcessLookupError):
+                            os.killpg(process.pid, signal.SIGKILL)
+                        await process.wait()
+                    raise
+            ledger = root / "output/recommendation.json"
+            diagnostic = ""
+            if process.returncode:
+                diagnostic = _read_worker_log_tail(root / "worker.log")
+                logger.warning("AISimulate Dynamo failed (%s): %s", process.returncode, diagnostic)
+            if process.returncode == 0 or (process.returncode == 1 and ledger.is_file()):
+                report = json.loads(ledger.read_text(encoding="utf-8"))
+                if not isinstance(report, dict) or not isinstance(report.get("candidates"), list):
+                    raise ValueError("Invalid recommendation ledger")
+                if process.returncode == 0 or (
+                    isinstance(report.get("counts"), dict) and report["counts"].get("feasible") == 0
+                ):
+                    return report
+            topology_unsupported = any(
+                message in diagnostic
+                for message in (
+                    "no configured backend can run the pinned parallel_configs",
+                    "no deployment_mode has a viable parallel config",
+                )
+            )
+            if process.returncode == 2 and topology_unsupported:
+                raise AICDynamoUnsupportedTopologyError(
+                    "No simulator backend or performance data supports this topology.", public=True
+                )
+            raise AICError("AISimulate Dynamo could not complete the joint search. Check simulator logs.", public=True)
+        except FileNotFoundError as error:
+            message = (
+                "The isolated AISimulate Dynamo runtime is not installed."
+                if error.filename == python
+                else "AISimulate Dynamo did not write a recommendation ledger."
+            )
+            raise AICError(message, public=True) from error
+        except TimeoutError as error:
+            raise AICError("AISimulate Dynamo joint search timed out.", public=True) from error
+        except (OSError, ValueError) as error:
+            raise AICError("AISimulate Dynamo returned an unreadable recommendation.", public=True) from error
+
+
+def _first_admission_host_reuse_ratio(native_report: object) -> float | None:
+    if not isinstance(native_report, dict) or not isinstance(records := native_report.get("per_request"), list):
+        return None
+    total_input = total_reused = 0
+    for record in records:
+        if not isinstance(record, dict):
+            raise AICError("Engine replay returned an invalid per-request record")
+        if record.get("first_admit_ms") is None:
+            continue
+        reused = record.get("first_admission_host_reused_input_tokens")
+        if reused is None:
+            return None  # The runtime did not report tier attribution for every admitted request.
+        input_tokens = record.get("input_length")
+        if type(input_tokens) is not int or type(reused) is not int or not 0 <= reused <= input_tokens:
+            raise AICError("Engine replay returned invalid CPU cache reuse counts")
+        total_input += input_tokens
+        total_reused += reused
+    return total_reused / total_input if total_input else None
 
 
 def estimate_sync(payload: AICEstimateRequest) -> dict[str, Any]:
@@ -598,22 +719,70 @@ def estimate_sync(payload: AICEstimateRequest) -> dict[str, Any]:
     if payload.gpu_count != required_gpus:
         raise AICError(f"Requested topology requires {required_gpus} GPUs, not {payload.gpu_count}")
     try:
-        from aisimulate.runner import EngineReplayRunner, EngineReplayRunnerFactory
-        from aisimulate.sweeper.replay import BackendDeploymentSpec, ReplaySpec
-        from aisimulate_core.sdk.errors import PerfDataNotAvailableError
+        from aisim.runner import EngineReplayRunner, EngineReplayRunnerFactory
+        from aisim.sweeper.replay import BackendDeploymentSpec, ReplayOutputRequirements, ReplaySpec
+        from aisim_core.sdk.errors import PerfDataNotAvailableError
 
         mode = "agg" if is_agg else "disagg"
 
         def engine_args(tp: int, pp: int, dp: int, role: str) -> dict[str, Any]:
             settings = payload.engine_settings | payload.role_engine_settings.get(role, {})
-            if "host_offload" in settings:
-                from aisimulate.config.engine import HostOffloadConfig
+            if payload.offload_bytes is not None or "host_offload" in settings:
+                from aisim.config.engine import HostOffloadConfig
 
-                if "kv_cache_bytes_per_token" not in settings:
-                    raise AICError("host_offload requires kv_cache_bytes_per_token for the same role", public=True)
-                settings["native_host_offload"] = HostOffloadConfig.model_validate(
-                    settings.pop("host_offload")
-                ).model_dump(mode="json")
+                if payload.offload_bytes is not None:
+                    kv_bytes_per_token = settings.get("kv_cache_bytes_per_token")
+                    if kv_bytes_per_token is None:
+                        try:
+                            from aisim.capacity import estimate_kv_bytes_per_token
+
+                            kv_bytes_per_token = estimate_kv_bytes_per_token(
+                                payload.model_name,
+                                tp_size=tp,
+                                pp_size=pp,
+                                moe_tp_size=settings.get("moe_tp_size", 1),
+                                moe_ep_size=settings.get("moe_ep_size", 1),
+                                kvcache_quant_mode=settings.get("kv_cache_dtype"),
+                                worker_type=role,
+                                system=payload.aic_system_name,
+                                backend=backend,
+                                backend_version=payload.engine_version,
+                                attention_dp_size=dp,
+                            )
+                        except Exception as error:
+                            raise AICError(
+                                f"Could not derive KV cache bytes per token for offload: {error}",
+                                public=True,
+                            ) from error
+                        settings["kv_cache_bytes_per_token"] = kv_bytes_per_token
+                    if (
+                        isinstance(kv_bytes_per_token, bool)
+                        or not isinstance(kv_bytes_per_token, int | float)
+                        or int(kv_bytes_per_token) <= 0
+                    ):
+                        raise AICError(
+                            "KV cache bytes per token must be a positive integer for offload",
+                            public=True,
+                        )
+                    block_size = settings.get("block_size")
+                    if block_size is None:
+                        block_size = {"vllm": 64, "sglang": 1, "trtllm": 32}.get(backend, 64)
+                    if isinstance(block_size, bool) or not isinstance(block_size, int | float) or int(block_size) <= 0:
+                        raise AICError("KV cache block_size must be a positive integer for offload", public=True)
+                    num_host_blocks = payload.offload_bytes // (int(kv_bytes_per_token) * int(block_size))
+                    if num_host_blocks < 1:
+                        raise AICError("KV offload capacity is smaller than one KV cache block", public=True)
+                    host_offload_cfg = dict(settings.pop("host_offload", {}))
+                    host_offload_cfg.setdefault("num_host_blocks", num_host_blocks)
+                    settings["native_host_offload"] = HostOffloadConfig.model_validate(host_offload_cfg).model_dump(
+                        mode="json"
+                    )
+                else:
+                    if "kv_cache_bytes_per_token" not in settings:
+                        raise AICError("host_offload requires kv_cache_bytes_per_token for the same role", public=True)
+                    settings["native_host_offload"] = HostOffloadConfig.model_validate(
+                        settings.pop("host_offload")
+                    ).model_dump(mode="json")
             moe_width = settings.get("moe_tp_size", 1) * settings.get("moe_ep_size", 1)
             if {"moe_tp_size", "moe_ep_size"} & settings.keys() and moe_width != tp * dp * context_size(role):
                 raise AICError("MoE TP x EP must equal attention TP x DP x PCP", public=True)
@@ -679,12 +848,20 @@ def estimate_sync(payload: AICEstimateRequest) -> dict[str, Any]:
             determinism="canonical_v1",
         )
         try:
-            report = runner.run(spec)
+            report = (
+                runner.run(spec, output_requirements=ReplayOutputRequirements(capture_per_request=True))
+                if payload.offload_bytes is not None
+                else runner.run(spec)
+            )
         except PerfDataNotAvailableError as error:
             raise AICPerformanceDataMissingError(str(error)) from error
         finally:
             runner.close()
-        metrics = report.metrics
+        metrics = dict(report.metrics)
+        if payload.offload_bytes is not None:
+            ratio = _first_admission_host_reuse_ratio(report.metadata.get("native_report"))
+            if ratio is not None:
+                metrics["first_admission_host_reuse_ratio"] = ratio
         for name in ("num_requests", "completed_requests", "num_ttft_samples", "num_tpot_samples", "duration_ms"):
             value = metrics.get(name)
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
@@ -714,7 +891,7 @@ def estimate_sync(payload: AICEstimateRequest) -> dict[str, Any]:
             "ttft_ms": metrics.get("mean_ttft_ms") if metrics["num_ttft_samples"] else None,
             "tpot_ms": metrics.get("mean_tpot_ms") if metrics["num_tpot_samples"] else None,
             "throughput_tokens_per_sec": metrics.get("output_throughput_tok_s") if metrics["duration_ms"] else None,
-            "replay_metrics": dict(metrics),
+            "replay_metrics": metrics,
         }
         if is_agg:
             prediction.update(tp=payload.tp, pp=payload.pp, dp=payload.dp, replicas=payload.replicas)

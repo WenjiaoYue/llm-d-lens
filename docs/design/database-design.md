@@ -262,8 +262,9 @@ Corresponds to `llm_d_lens.cluster.registry.Cluster` (actual implemented fields,
 | `llm_d_lensmark_ref` | String(128) | NULL |  |  | - | `llm_d_lensmark_ref` |
 | `llm_d_repo_path` | Text | NULL |  |  | - | `llm_d_repo_path` |
 | `llm_d_lensmark_repo_path` | Text | NULL |  |  | - | `llm_d_lensmark_repo_path` |
-| `lens_namespace` | String(63) | NULL |  |  | - | The unified namespace that holds every namespaced Lens component; defaults to `lens-system-<short id>` for new plans (migration `d4f9b2e6a8c1`) |
+| `lens_namespace` | String(63) | NULL |  |  | - | The Lens control-plane namespace; defaults to `lens-system-<short id>` for new plans (migration `d4f9b2e6a8c1`) |
 | `component_detections` | JSON/JSONB | NULL |  |  | - | Detection cache, durable component locations, `crdsCreated` ownership proof, namespace creation proof, and per-run install decisions (migration `d4f9b2e6a8c1`) |
+| `gateway_namespace` | String(253) | NULL |  |  | - | Effective Gateway/data-plane namespace; defaults to the Lens namespace (migration `c1f7a2b9d4e6`) |
 | `created_at` | DateTime(timezone=True) | NOT NULL |  |  | `func.now()` |  |
 | `updated_at` | DateTime(timezone=True) | NOT NULL |  |  | `func.now()` | `onupdate=func.now()` |
 | `version_id` | Integer | NOT NULL |  |  | `1` | Optimistic-lock version number (SQLAlchemy `version_id_col`); see §6.7 for the concurrent dirty-write prevention mechanism |
@@ -323,7 +324,7 @@ Corresponds to `llm_d_lens.storage.contracts.StorageVolume`. The three mutually 
 | `updated_at` | DateTime(timezone=True) | NOT NULL |  |  | `func.now()` |  |
 | `version_id` | Integer | NOT NULL |  |  | `1` | Optimistic-lock version number; see §6.7 |
 
-Unique constraint: `uq_storage_volumes_cluster_id_name(cluster_id, lower(name))` — a volume name is a display label scoped to its cluster, not an identity (the identity is `id`, and the PVC/PV it owns are named `prism-storage-{id}`), so two clusters may each hold an `a100-model-cache`. The `lower(name)` expression keeps the index consistent with the case-insensitive conflict the Storage API reports. Indexes: `(cluster_id)`, `(kind)`, `(status)`.
+Unique constraint: `uq_storage_volumes_cluster_id_name(cluster_id, lower(name))` — a volume name is a display label scoped to its cluster, not an identity (the identity is `id`, and the PVC/PV it owns are named `lens-{id}`; reused or adopted objects keep their existing recorded PVC/PV names), so two clusters may each hold an `a100-model-cache`. The `lower(name)` expression keeps the index consistent with the case-insensitive conflict the Storage API reports. Indexes: `(cluster_id)`, `(kind)`, `(status)`.
 
 ##### 5.4.3 `model_cache_entries`
 

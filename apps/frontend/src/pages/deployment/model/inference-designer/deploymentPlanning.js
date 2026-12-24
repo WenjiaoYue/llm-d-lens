@@ -10,6 +10,7 @@ import { listModelCacheEntries } from '../../../model-cache/ui/ModelCache/modelC
 import { hasPendingSync, sourceRepository } from '../../../model-cache/ui/ModelCache/modelCachePresentation';
 import { listStorageVolumes } from '../../../storage/ui/StorageManagement/storageManagementBackend';
 import { postJson } from '../../../../shared/api/httpClient';
+import { JOINT_SEARCH_EVIDENCE_ID } from '../../lib/agenticPresentation';
 
 export const catalogCapability = id => ({
     prefix_cache: 'prefix', chunked_prefill: 'chunked', pd_disaggregation: 'transfer',
@@ -27,9 +28,9 @@ export const requirementCapability = id => ({
 }[id]);
 
 // Bump the version whenever the backend composition adapter starts accepting new transports.
-const UNSUPPORTED_KEY = 'lens-unsupported-source-combinations:v2';
+const UNSUPPORTED_KEY = 'lens-unsupported-source-combinations:v3';
 // Rejections fixed by the pinned source transport, not by cluster state.
-const SOURCE_FIXED_REJECTIONS = [/Adding CPU KV cache to P\/D is not yet supported/];
+const SOURCE_FIXED_REJECTIONS = [/Adding CPU KV cache to P\/D is not supported for the/];
 
 export function combinationKey(commit, accelerator, candidate) {
     if (!candidate.native_cpu_cache_gib || candidate.provider_ref !== 'pd-disaggregation') return null;
@@ -63,7 +64,16 @@ export function candidateCompositionDraft(run, candidate, catalog, profile, entr
     // CPU cache is a donor component, not a second complete serving Guide.
     const selectedGuides = [guide === 'tiered-prefix-cache' ? 'optimized-baseline' : guide];
     const userChoices = new Set(Object.keys(overrides));
-    if (candidate.prefix_routing != null && overrides.affinity === undefined && (run.request.planning_mode !== 'manual' || candidate.prefix_routing)) overrides.affinity = candidate.prefix_routing;
+    const manual = run.request.planning_mode === 'manual';
+    const joint = manual && candidate.evidence_ids?.includes(JOINT_SEARCH_EVIDENCE_ID);
+    if (candidate.prefix_routing != null && overrides.affinity === undefined && (joint || !manual || candidate.prefix_routing)) {
+        overrides.affinity = candidate.prefix_routing;
+    }
+    if (joint) {
+        overrides.index ??= candidate.prefix_routing;
+        if (!candidate.native_cpu_cache_gib) overrides.cache ??= false;
+        strictTopology = true;
+    }
     if (candidate.native_cpu_cache_gib) {
         if (overrides.prefix === false || overrides.cache === false) throw new Error('CPU KV cache conflicts with a forbidden cache capability.');
         overrides.prefix = true;
@@ -77,7 +87,7 @@ export function candidateCompositionDraft(run, candidate, catalog, profile, entr
         sourceCommit: catalog.commit, sourceNamespace: volume.namespace || volume.dynamicPvc?.namespace || volume.localDisk?.namespace || volume.nfs?.namespace || 'lens-system',
         sourceVariables: compositionDefaults(catalog), selectedGuides, capabilityOverrides: overrides, guideChoices: {},
         candidateCapabilities: Object.keys(overrides).filter(id => !userChoices.has(id)),
-        planningMode: run.request.planning_mode,
+        planningMode: 'manual',
         nativeCpuCacheGiB: candidate.native_cpu_cache_gib ?? undefined,
         deploymentIntent: { ...DEFAULT_DEPLOYMENT_INTENT, objective: requirements.objective,
             scenario: requirements.workload.prefillHeavy ? 'agent' : 'chat',
@@ -134,6 +144,7 @@ export async function renderDeploymentPlan(run, { compare = false, editedDraft, 
     if (!entry || !volume) throw new Error('The selected cached model is no longer ready and synchronized.');
     const candidates = compare ? run.candidates : run.candidates.filter(item => item.id === run.selected_candidate.id);
     let generated = false;
+    let retriableGenerated = false;
     const known = knownUnsupported();
     const proposalsFor = strictTopology => Promise.all(candidates.map(async candidate => {
         try {
@@ -141,7 +152,12 @@ export async function renderDeploymentPlan(run, { compare = false, editedDraft, 
                 || (candidate.id === run.selected_candidate.id ? run.configuration_plan?.source_draft : null);
             const skipped = !savedDraft && known[combinationKey(catalog.commit, profile.upstream_variant, candidate)];
             if (skipped) return { candidate_id: candidate.id, error: skipped };
-            if (!savedDraft) generated = true;
+            if (!savedDraft) {
+                generated = true;
+                if (!(run.request.planning_mode === 'manual' && candidate.evidence_ids?.includes(JOINT_SEARCH_EVIDENCE_ID))) {
+                    retriableGenerated = true;
+                }
+            }
             let draft = savedDraft ? resolveCompositionDraft(catalog, savedDraft)
                 : candidateCompositionDraft(run, candidate, catalog, profile, entry, volume, { strictTopology });
             if (draft.sourceCommit !== catalog.commit) throw new Error('The source revision changed. Rebuild the plan before editing.');
@@ -166,7 +182,7 @@ export async function renderDeploymentPlan(run, { compare = false, editedDraft, 
         return await submit(false);
     } catch (error) {
         // A replaced serving recipe may fail source checks; retry once with the sized recipe kept.
-        if (!generated) throw error;
+        if (!generated || !retriableGenerated) throw error;
         onProgress?.('A Guide recipe failed its checks; retrying with the sized serving recipe kept.');
         return submit(true);
     }

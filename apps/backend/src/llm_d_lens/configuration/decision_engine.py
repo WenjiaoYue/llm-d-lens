@@ -258,7 +258,7 @@ def aic_pd_preference(predictions, requirements) -> tuple[bool | None, str]:
         )
 
     use_pd = rank(pd) > rank(agg)
-    return use_pd, f"AIC predicts P/D {describe(pd)} vs combined serving {describe(agg)}."
+    return use_pd, f"AIC predicts disaggregated serving {describe(pd)} vs aggregated serving {describe(agg)}."
 
 
 def pd_auto_choice(requirements, available_accelerators: int | None = None) -> tuple[bool, str]:
@@ -286,10 +286,10 @@ def pd_auto_choice(requirements, available_accelerators: int | None = None) -> t
             "Prefill-heavy workload." if workload["prefillHeavy"] else "The workload is marked as not prefill-heavy."
         )
     if workload.get("inputTokens") and workload.get("outputTokens"):
-        return True, "On by default; AIC compares P/D with combined serving for this request shape and SLA."
+        return True, "On by default; AIC compares disaggregated with aggregated serving for this request shape and SLA."
     return True, (
         "On by default with at least two accelerators. Enter mean input and output tokens to let AIC "
-        "compare P/D with combined serving."
+        "compare disaggregated with aggregated serving."
     )
 
 
@@ -321,6 +321,13 @@ def optimization_choices(requirements, available_accelerators: int | None = None
     return choices
 
 
+def applied_optimization_choices(
+    choices: list[OptimizationChoice], decisions: list[OptimizationDecision]
+) -> list[OptimizationChoice]:
+    applied = {item.capability_id for item in decisions if item.status in {"enabled", "dependency"}}
+    return [choice.model_copy(update={"checked": choice.capability_id in applied}) for choice in choices]
+
+
 def candidate_mechanisms(candidate) -> set[str]:
     mechanisms = set(PROVIDER_MECHANISMS.get(candidate.provider_ref, ()))
     if candidate.prefix_routing is True:
@@ -340,8 +347,6 @@ def manual_combinations(candidates, facts, requirements):
     """
     topologies = []
     for candidate in candidates:
-        if candidate.prefill_replicas or candidate.provider_ref == "pd-disaggregation":
-            candidate = candidate.model_copy(update={"native_cpu_cache_gib": None})
         if candidate.provider_ref in {"optimized-baseline", "pd-disaggregation"}:
             for routing in (False, True):
                 topologies.append(
@@ -385,10 +390,14 @@ def manual_combinations(candidates, facts, requirements):
             )
         if (
             not candidate.deployable
-            or candidate.prefill_replicas
             or candidate.native_cpu_cache_gib
             or candidate.provider_ref
-            not in {"optimized-baseline", "precise-prefix-cache-routing", "predicted-latency-routing"}
+            not in {
+                "optimized-baseline",
+                "pd-disaggregation",
+                "precise-prefix-cache-routing",
+                "predicted-latency-routing",
+            }
         ):
             continue
         # Reserve at least 75% of observed free host memory for serving and other
@@ -441,6 +450,7 @@ def rank_manual_candidates(candidates, requirements, facts=None):
             preference = (candidate.required_gpus,)
         return (
             candidate.slo_status == "not_satisfied",
+            not {"external_kv_cache", "prefix_routing"}.issubset(mechanisms),
             int(("pd_disaggregation" in mechanisms) != pd_wanted),
             -len(mechanisms & desired),
             unmet_load(facts, candidate) if facts is not None else 0,
@@ -490,7 +500,7 @@ def candidate_requirement_errors(requirements, candidate) -> list[str]:
         "baseline-vllm",
     }:
         errors.append(
-            "Automatic scaling requires the baseline combined-serving router and cannot be combined with "
+            "Automatic scaling requires the baseline aggregated-serving router and cannot be combined with "
             f"{candidate.provider_ref}."
         )
     if {"prefix_cache", "prefix"} & set(requirements.forbidden_features) and mechanisms & {
@@ -528,10 +538,6 @@ def resolved_plan(run, configuration: dict) -> ConfigurationPlan:
         ]
         if capability in requirements.forbidden_features:
             status, reason = "user_disabled", "Excluded by the user's hard capability constraint."
-        elif capability == "external_kv_cache" and (
-            selected.prefill_replicas or selected.provider_ref == "pd-disaggregation"
-        ):
-            status, reason = "unsupported", "CPU KV offload is automatically disabled for P/D deployments."
         elif capability in mechanisms:
             if capability == "external_kv_cache" and selected.native_cpu_cache_gib:
                 status, reason = (
@@ -549,16 +555,10 @@ def resolved_plan(run, configuration: dict) -> ConfigurationPlan:
         elif manual and capability == "pd_disaggregation" and not pd_wanted:
             status, reason = "excluded", f"Auto: {pd_reason}"
         elif any(capability in candidate_mechanisms(item) for item in run.candidates):
-            if manual:
-                status, reason = (
-                    "unsupported",
-                    (
-                        "Applicable, but Lens has no source-validated adapter to add this capability to the "
-                        "selected architecture. This is an implementation limit, not a proven conflict."
-                    ),
-                )
-            else:
-                status, reason = "alternative", "Available in an alternative; not selected for this recommendation."
+            status, reason = (
+                "alternative",
+                "Available in a candidate alternative; source compatibility is checked during rendering.",
+            )
         elif capability in {"pd_disaggregation", "prefix_routing", "external_kv_cache"}:
             if rejected:
                 status, reason = "resource_limited", "; ".join(dict.fromkeys(rejected))
@@ -603,7 +603,7 @@ def resolved_plan(run, configuration: dict) -> ConfigurationPlan:
         requirements=requirements,
         selected_capabilities=sorted(item.capability_id for item in decisions if item.status == "enabled"),
         decisions=decisions,
-        optimization_choices=optimization_choices(requirements, available),
+        optimization_choices=applied_optimization_choices(optimization_choices(requirements, available), decisions),
         resource_estimate={
             "accelerators": selected.required_gpus,
             "status": "estimated",
