@@ -521,7 +521,7 @@ def cluster_profile(
     claims=None,
     claims_available: bool = False,
 ) -> dict:
-    from llm_d_lens.cluster.service import node_accelerator_inventory
+    from llm_d_lens.cluster.service import _slice_attribute, node_accelerator_inventory
 
     inventory = node_accelerator_inventory(
         nodes.get("items", []),
@@ -552,6 +552,11 @@ def cluster_profile(
         for key, value in allocatable.items():
             if resolve_by_resource(key):
                 totals["accelerators"][key] = totals["accelerators"].get(key, 0) + quantity_number(value)
+    nic_placements = {
+        profile.placement.nic_driver: profile.placement
+        for profile in all_profiles()
+        if profile.placement and profile.placement.nic_driver and profile.placement.nic_mtu_attribute
+    }
     devices, slices = [], []
     for item in (resource_slices or {}).get("items", []):
         spec = item.get("spec", {})
@@ -563,6 +568,14 @@ def cluster_profile(
                 "deviceCount": len(spec.get("devices", [])),
             }
         )
+        if nic := nic_placements.get(spec.get("driver")):
+            slices[-1]["rdmaMtus"] = [
+                mtu
+                for device in spec.get("devices", [])
+                if _slice_attribute(device, nic.nic_rdma_attribute) is True
+                and type(mtu := _slice_attribute(device, nic.nic_mtu_attribute)) is int
+                and mtu > 0
+            ]
         if not resolve_by_device_class(spec.get("driver", "")):
             continue
         for device in spec.get("devices", []):

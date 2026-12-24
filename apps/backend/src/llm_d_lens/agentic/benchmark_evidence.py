@@ -124,6 +124,12 @@ def source_recipe_identity(paths: list[str], *, has_prefill: bool) -> str | None
     return recipe if (recipe == "pd-disaggregation") == has_prefill else None
 
 
+def latency_markers(topology: str, mode: str, headers: dict) -> tuple[str, ...]:
+    if topology != "predicted-latency-routing":
+        return ()
+    return (f"latency-mode:{mode}", *(f"latency-budget:{key}={value}" for key, value in sorted(headers.items())))
+
+
 def composition_markers(
     native_cpu_cache_gib: float | None,
     prefix_routing: bool | None,

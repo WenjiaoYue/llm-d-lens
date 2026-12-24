@@ -110,6 +110,20 @@ test('load generator memory survives preset changes and is validated', () => {
  }
 });
 
+test('ShareGPT counts concurrent requests, checks chat context and preserves duration mode', () => {
+ const dataset = { kind: 'sharegpt', concurrency: 4, duration_seconds: 60, max_input_tokens: 256, max_output_tokens: 128 };
+ const bench = { ...applyBenchmarkPreset('quick'), harness: 'inference-perf', matrix: [], dataset_source: dataset };
+ assert.equal(benchmarkSummary(bench, 1).requests, 32);
+ assert.equal(benchmarkSummary(bench, 1).durationSeconds, null);
+ assert.deepEqual(benchmarkIssues(bench, {}, 384), []);
+ assert.ok(benchmarkIssues(bench, {}, 383).some(issue => issue.includes('context limit')));
+ dataset.num_requests = 11;
+ assert.equal(benchmarkSummary(bench, 2).requests, 22);
+ dataset.concurrency = null;
+ assert.equal(benchmarkSummary(bench, 1).durationSeconds, 60);
+ assert.equal(benchmarkSummary(bench, 1).requests, null);
+});
+
 test('scenario archetypes prefill distributions and SLOs while validating auto-tune and real datasets', () => {
  const coding = applyScenarioArchetype('coding', { harness_memory_gib: 16 }, {});
  assert.equal(coding.workloadMode, 'matrix');

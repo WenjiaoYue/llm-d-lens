@@ -1144,6 +1144,19 @@ async def test_wide_ep_comment_only_gpu_accelerator_router_values_build_and_vali
         "gpu",
     )
     assert any(item["name"] == "router-accelerator.yaml" for item in bundle["helm"]["values"])
+    (router_wide_ep / "wide-ep.values.yaml").write_text(
+        "router:\n  modelServers:\n    targetPorts:\n" + "".join(f"      - number: {8000 + i}\n" for i in range(8)),
+        encoding="utf-8",
+    )
+    resized = await build_guide_deployment_bundle(
+        "wide-ep",
+        {"source": {"commit": commit}, "localRoot": str(tmp_path)},
+        "model",
+        "gpu",
+        router_target_ports=[8000, 8001],
+    )
+    effective = yaml.safe_load(resized["helm"]["values"][-1]["content"])
+    assert effective["router"]["modelServers"]["targetPorts"] == [{"number": 8000}, {"number": 8001}]
     validate_guide_settings(
         {"officialGuide": {"deploymentBundle": bundle}},
         "apiVersion: v1\nkind: Service\nmetadata:\n  name: wide-ep-epp\n",

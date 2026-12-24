@@ -119,7 +119,7 @@ from llm_d_lens.evaluation.ownership import evaluation_lock, owned_control, owne
 from llm_d_lens.evaluation.request_evidence import apply_request_evidence, enable_request_reports
 from llm_d_lens.evaluation.timing import benchmark_timing
 from llm_d_lens.evaluation.workflow_state import TERMINAL_EVALUATION_STATUSES as _TERMINAL_EVALUATE_STATUSES
-from llm_d_lens.hardware.registry import all_profiles
+from llm_d_lens.hardware.registry import all_profiles, get_profile
 from llm_d_lens.hardware.resolver import (
     configuration_resource_request,
     deployment_mode,
@@ -4723,6 +4723,8 @@ def _sharegpt_workload_yaml(
     if eff_conc is not None:
         load_block: dict[str, Any] = {
             "type": "concurrent",
+            # The container sees the host CPU count. Never spawn more workers than clients.
+            "num_workers": min(int(eff_conc), os.cpu_count() or 1),
             "stages": [{"concurrency_level": int(eff_conc), "num_requests": int(eff_reqs or max(20, eff_conc * 8))}],
         }
     else:
@@ -4734,11 +4736,11 @@ def _sharegpt_workload_yaml(
     data_block: dict[str, Any] = {"type": "shareGPT"}
     if dataset.min_input_tokens is not None or dataset.max_input_tokens is not None:
         data_block["input_distribution"] = {
-            **({"min": dataset.min_input_tokens} if dataset.min_input_tokens is not None else {}),
-            **({"max": dataset.max_input_tokens} if dataset.max_input_tokens is not None else {}),
+            "min": dataset.min_input_tokens or 1,
+            "max": dataset.max_input_tokens or 1_000_000,
         }
     if dataset.max_output_tokens is not None:
-        data_block["output_distribution"] = {"max": dataset.max_output_tokens}
+        data_block["output_distribution"] = {"min": 1, "max": dataset.max_output_tokens}
     workload = {
         "load": load_block,
         "api": {"type": "chat", "streaming": True},
@@ -4998,6 +5000,46 @@ async def _kubernetes_resource_snapshot(
     )
     nodes = await _kubectl_json(["get", "nodes"], environment) if environment is not None else None
     profiles: dict[str, Any] = {}
+    # A shared claim may be referenced by multiple pods. Generated claims are
+    # named in pod status, whereas direct references are named in the spec.
+    claim_names = {
+        ref["resourceClaimName"]
+        for pod in (pods or {}).get("items", [])
+        if pod.get("status", {}).get("phase") not in {"Succeeded", "Failed"}
+        for ref in [
+            *(pod.get("spec", {}).get("resourceClaims") or []),
+            *(pod.get("status", {}).get("resourceClaimStatuses") or []),
+        ]
+        if ref.get("resourceClaimName")
+    }
+    allocated = set()
+    if claim_names and namespace and environment is not None:
+        claims = await _kubectl_json(["get", "resourceclaims", "-n", namespace], environment)
+        for claim in (claims or {}).get("items", []):
+            if claim.get("metadata", {}).get("name") not in claim_names:
+                continue
+            devices = (claim.get("status", {}).get("allocation") or {}).get("devices") or {}
+            for result in devices.get("results") or []:
+                driver, pool, device = (result.get(key) for key in ("driver", "pool", "device"))
+                profile = resolve_by_device_class(driver)
+                if profile and pool and device and not result.get("adminAccess"):
+                    profiles[profile.id] = profile
+                    allocated.add((driver, pool, device))
+
+    dra_capacity: dict[str, dict[str, set]] = {}
+    if nodes is not None and environment is not None:
+        slices = await _kubectl_json(["get", "resourceslices"], environment)
+        for item in (slices or {}).get("items", []):
+            spec = item.get("spec") or {}
+            driver = spec.get("driver")
+            profile = resolve_by_device_class(driver)
+            node_name = spec.get("nodeName")
+            if not profile or not node_name:
+                continue
+            profiles[profile.id] = profile
+            pool = (spec.get("pool") or {}).get("name")
+            devices = dra_capacity.setdefault(node_name, {}).setdefault(profile.id, set())
+            devices.update((driver, pool, d["name"]) for d in spec.get("devices") or [] if d.get("name"))
     for node in (nodes or {}).get("items", []):
         for key in node.get("status", {}).get("allocatable") or {}:
             profile = resolve_by_resource(key)
@@ -5034,7 +5076,7 @@ async def _kubernetes_resource_snapshot(
                     snapshots.append(snapshot)
 
     pod_allocations = []
-    requested_gpus = 0
+    requested_gpus = len(allocated)
     for pod in (pods or {}).get("items", []):
         containers = []
         for container in pod.get("spec", {}).get("containers", []):
@@ -5068,6 +5110,14 @@ async def _kubernetes_resource_snapshot(
             if (profile := resolve_by_resource(key))
             and not any(key.endswith(suffix) for suffix in profile.monitor_resource_suffixes)
         }
+        # Device plugins and DRA can expose the same cards on one node.
+        for profile_id, devices in dra_capacity.get(node.get("metadata", {}).get("name"), {}).items():
+            keys = [key for key in gpu_resources if resolve_by_resource(key).id == profile_id]
+            plugin_count = sum(int(gpu_resources[key]) for key in keys if str(gpu_resources[key]).isdigit())
+            if len(devices) > plugin_count:
+                for key in keys:
+                    del gpu_resources[key]
+                gpu_resources[_profile_primary_resource_key(get_profile(profile_id))] = str(len(devices))
         allocatable_gpus += sum(int(value) for value in gpu_resources.values() if str(value).isdigit())
         node_capacity.append(
             {
@@ -5309,12 +5359,25 @@ def _benchmark_ready(root: Path) -> bool:
     if not script.is_file():
         return False
     try:
-        shebang = script.read_text(encoding="utf-8").splitlines()[0]
+        lines = script.read_text(encoding="utf-8").splitlines()
+        shebang = lines[0]
     except (OSError, IndexError):
         return False
     if not shebang.startswith("#!"):
         return False
     interpreter = shebang[2:].strip()
+    if interpreter == "/bin/sh":
+        if len(lines) < 2 or not lines[1].startswith("'''exec' "):
+            return False
+        try:
+            command = shlex.split(lines[1].removeprefix("'''exec' "))
+        except ValueError:
+            return False
+        if len(command) != 3 or command[1:] != ["$0", "$@"]:
+            return False
+        interpreter = command[0]
+        if Path(interpreter) != current_host().venv_executable(root / ".venv", "python"):
+            return False
     if not interpreter or not Path(interpreter).exists():
         return False
     floor = _benchmark_python_floor(root)
@@ -5468,11 +5531,30 @@ def _harness_sharegpt_chat_command() -> str:
         + "                    conversation = json.loads(conversation)\n"
         + role
     )
+    return _sharegpt_generator_patch(original, normalized)
+
+
+def _harness_sharegpt_limits_command() -> str:
+    """Apply the workload bounds to complete conversations in inference-perf's chat generator."""
+    original = "            yield ChatCompletionAPIData(messages=messages)"
+    bounded = """            if self.input_distribution:
+                turns = [{"role": m.role, "content": m.content} for m in messages]
+                tokenizer = self.tokenizer.get_tokenizer()
+                prompt = tokenizer.apply_chat_template(turns, tokenize=False, add_generation_prompt=True)
+                length = len(tokenizer.encode(prompt, add_special_tokens=False, truncation=False))
+                if not self.input_distribution.min <= length <= self.input_distribution.max:
+                    continue
+            max_tokens = self.output_distribution.max if self.output_distribution else 0
+            yield ChatCompletionAPIData(messages=messages, max_tokens=max_tokens)"""
+    return _sharegpt_generator_patch(original, bounded)
+
+
+def _sharegpt_generator_patch(original: str, replacement: str) -> str:
     script = (
         "from importlib.util import find_spec; from pathlib import Path; "
         "path = Path(find_spec('inference_perf').origin).parent / 'datagen/dataset/hf_sharegpt_datagen.py'; "
         "text = path.read_text(encoding='utf-8') if path.is_file() else ''; "
-        f"before = {original!r}; after = {normalized!r}; "
+        f"before = {original!r}; after = {replacement!r}; "
         "path.write_text(text.replace(before, after, 1), encoding='utf-8') if text.count(before) == 1 else None"
     )
     quoted = shlex.quote(script)
@@ -5485,17 +5567,21 @@ def _patch_harness_kubernetes_no_proxy(root: Path) -> None:
     anchor = "{{ harness_command }}"
     marker = "{# Lens: preserve Kubernetes client NO_PROXY in the harness image. #}\n"
     sharegpt_marker = "{# Lens: normalize serialized ShareGPT chat turns in inference-perf. #}\n"
+    limits_marker = "{# Lens: enforce ShareGPT chat token limits in inference-perf. #}\n"
     with template.open("r+", encoding="utf-8") as stream:
         current_host().try_lock(stream)
         text = stream.read()
-        if marker in text and sharegpt_marker in text:
+        if marker in text and sharegpt_marker in text and limits_marker in text:
             return
         if text.count(anchor) != 1:
             raise ValueError("Benchmark harness template has no unique harness_command; cannot install proxy fix")
         patched = text
         if marker not in patched:
             patched = marker + patched.replace(anchor, f"{_harness_kubernetes_no_proxy_command()} {anchor}", 1)
-        patched = sharegpt_marker + patched.replace(anchor, f"{_harness_sharegpt_chat_command()} {anchor}", 1)
+        if sharegpt_marker not in patched:
+            patched = sharegpt_marker + patched.replace(anchor, f"{_harness_sharegpt_chat_command()} {anchor}", 1)
+        if limits_marker not in patched:
+            patched = limits_marker + patched.replace(anchor, f"{_harness_sharegpt_limits_command()} {anchor}", 1)
         stream.seek(0)
         stream.write(patched)
         stream.truncate()
@@ -8100,7 +8186,7 @@ async def _execute_aiperf_run(
 
 
 def _check_measured_requests(run: dict) -> str | None:
-    """Mark points with confirmed failures and no successful measured requests."""
+    """Reject failed measurements and enforce the requested success floor for ShareGPT chat runs."""
     errors = []
     for point in run.get("matrix_results") or [run]:
         stages = point.get("stage_metrics") or point.get("rate_stage_results") or []
@@ -8112,15 +8198,31 @@ def _check_measured_requests(run: dict) -> str | None:
             reports = [stage.get("metrics") or {} for stage in stages]
         else:
             reports = [summary]
-        if not all(report.get("success_count") == 0 and type(report.get("failure_count")) is int for report in reports):
+        if not all(
+            type(report.get("success_count")) is int and type(report.get("failure_count")) is int for report in reports
+        ):
             continue
+        successes = sum(report["success_count"] for report in reports)
         failures = sum(report["failure_count"] for report in reports)
-        if failures > 0:
+        if failures > 0 and not successes:
             message = f"All {failures} measured requests failed (0 successful)."
             if point is not run:
                 message = f"Matrix point ISL={point.get('isl')} OSL={point.get('osl')}: {message}"
                 point.update(status="failed", error=message)
             errors.append(message)
+        elif (
+            (run.get("dataset_source") or {}).get("kind") == "sharegpt"
+            and run.get("harness", "inference-perf") == "inference-perf"
+            and (target := (run.get("sla_targets") or {}).get("success_rate_min_percent")) is not None
+        ):
+            total = successes + failures
+            if not total:
+                errors.append("ShareGPT returned no measured requests.")
+            elif successes * 100 < target * total:
+                errors.append(
+                    f"ShareGPT success rate {100 * successes / total:.2f}% ({successes}/{total}) "
+                    f"is below the configured minimum of {target:g}%."
+                )
     return " ".join(errors) or None
 
 

@@ -624,6 +624,8 @@ class RestrictedKubectlRunner:
             ),
             ("kubectl", "get", "pods", "--namespace", namespace, "-o", "wide"),
             ("kubectl", "get", "pods", "--namespace", namespace, "-o", "json"),
+            ("kubectl", "get", "endpointslices", "--namespace", namespace, "-o", "json"),
+            ("kubectl", "get", "deployments", "--namespace", namespace, "--output", "json"),
             ("kubectl", "get", "serviceaccounts", "--namespace", namespace, "-o", "name"),
             (
                 "kubectl",

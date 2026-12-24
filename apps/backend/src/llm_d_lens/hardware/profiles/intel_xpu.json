@@ -167,6 +167,9 @@
           "CCL_ALLGATHERV_SCALEOUT": "direct",
           "CCL_REDUCE_SCATTER_SCALEOUT": "direct",
           "CCL_ALLREDUCE_SCALEOUT": "direct"
+        },
+        "rdma_env": {
+          "CCL_ENABLE_SYCL_KERNELS": "0"
         }
       }
     ]
@@ -175,7 +178,8 @@
     "root_attribute": "resource.kubernetes.io/pcieRoot",
     "nic_driver": "dra.net",
     "nic_rdma_attribute": "dra.net/rdma",
-    "nic_numa_attribute": "dra.net/numaNode"
+    "nic_numa_attribute": "dra.net/numaNode",
+    "nic_mtu_attribute": "dra.net/mtu"
   },
   "ui": {
     "icon": "Cpu",

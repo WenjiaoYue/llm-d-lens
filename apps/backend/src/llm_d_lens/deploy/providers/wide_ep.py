@@ -1,25 +1,26 @@
 """Structured wide expert-parallelism (wide-ep) deployment adapter (NVIDIA GPU and Intel XPU).
 
-Upstream ``guides/wide-ep`` renders a fixed P/D topology per accelerator: NVIDIA GPU uses a
-``DisaggregatedSet`` (prefill DP16 + decode DP16), Intel XPU uses a ``LeaderWorkerSet`` (prefill
-TP2 + decode TP2 with EP) over a DRA claim. AMD GPU is upstream-``validated`` too, but Lens has no
+Upstream ``guides/wide-ep`` defines a fixed topology per source revision and accelerator.
+Intel XPU sources include separate prefill/decode groups and an aggregated multi-pod
+``LeaderWorkerSet`` with accelerator and RDMA claims. AMD GPU is upstream-``validated`` too, but Lens has no
 registered hardware profile for it yet (see ``llm_d_lens.hardware.profiles``), so only ``gpu`` and
 ``xpu`` are rendered here; ``discover()`` reports the variants actually available.
 
-Unlike ``pd_disaggregation.py`` this adapter does not expose per-role replica/tensor-parallel
-overrides: the guide's DP/TP/EP ranks are load-bearing parts of each accelerator's validated
-topology, so the rendered overlay's own replica and parallelism counts are deployed unchanged.
-Only the model, image, storage mount and environment are patched, matching the model running on
-the cluster.
+Direct adapter rendering preserves source topology. The planner can size a published
+manifest before deployment, including its worker groups, device claims and routing ports.
 """
 
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
+import math
 import os
+import re
 import shutil
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -31,7 +32,13 @@ from llm_d_lens.configuration.manifest_facts import is_model_server_container, w
 from llm_d_lens.configuration.router_compatibility import compatible_router_values
 from llm_d_lens.core.hashing import stable_hash
 from llm_d_lens.deploy.data_plane import _deep_merge, router_data_plane_args, router_data_plane_effective_values
-from llm_d_lens.deploy.guide_runtime import apply_runtime_overrides, configure_model_server, scalar
+from llm_d_lens.deploy.guide_runtime import (
+    apply_runtime_overrides,
+    configure_model_server,
+    remove_runtime_argument,
+    runtime_argument,
+    scalar,
+)
 from llm_d_lens.deploy.providers import deployment_bundle
 from llm_d_lens.deploy.providers.deployment_bundle import (
     install_deployment_bundle,
@@ -61,6 +68,370 @@ _RELEASE_NAME = "wide-ep"
 # registered Lens hardware profile (see llm_d_lens.hardware.profiles) simply has no overlay
 # variants to discover, the same failure mode as any other guide missing an accelerator overlay.
 _VALIDATED_ACCELERATORS = ("gpu", "amd", "xpu")
+
+
+def _release(image: str | None) -> tuple[int, ...] | None:
+    match = re.search(r":v?(\d+)\.(\d+)\.(\d+)(?![\w.])", image or "")
+    return tuple(int(part) for part in match.groups()) if match else None
+
+
+_RANK_PORT = re.compile(r"(?:^|-)rank(\d+)$")
+_WIDE_EP_FIELDS = ("DataParallelSize", "WideEpTensorParallelSize", "WideEpRanksPerPod", "WideEpReplicas")
+
+
+def _trim_rank_ports(target: dict, pointer: str, per_pod: int, replace: Callable, reason: str) -> None:
+    ports = target.get("ports")
+    if not isinstance(ports, list):
+        return
+    kept = [
+        port
+        for port in ports
+        if not ((match := _RANK_PORT.search(str(port.get("name") or ""))) and int(match[1]) >= per_pod)
+    ]
+    replace(target, "ports", kept, pointer + "/ports", reason)
+
+
+def plan_wide_ep_topology(
+    workloads,
+    documents,
+    requested,
+    profile,
+    model,
+    accelerator_model,
+    accelerator_memory,
+    nodes,
+    available,
+    replace,
+    errors,
+    warnings,
+):
+    """Plan the whole group before counting claims, validating capacity or configuring the router."""
+    from llm_d_lens.deploy.guide_planning import estimate_model, quantity_number
+    from llm_d_lens.hardware.resolver import resolve_by_device_class, resolve_by_resource
+
+    objective = requested.get("wideEpObjective")
+    if objective not in (None, "min-accelerators", "kv-headroom"):
+        errors.append("wideEpObjective must be min-accelerators or kv-headroom.")
+        return None
+    overrides = {
+        role: {
+            suffix: requested[role + suffix] for suffix in _WIDE_EP_FIELDS if requested.get(role + suffix) is not None
+        }
+        for role in ("prefill", "decode")
+    }
+    resize = bool(objective or any(overrides.values()))
+    templates = {
+        (document.get("metadata") or {}).get("name"): (index, document)
+        for index, document in enumerate(documents)
+        if document.get("kind") == "ResourceClaimTemplate"
+    }
+    roles = []
+    for workload in workloads:
+        template = workload["spec"].get("leaderWorkerTemplate")
+        found = next(
+            (
+                (index, container)
+                for index, container in enumerate(workload["pod"].get("containers", []))
+                if is_model_server_container(container)
+            ),
+            None,
+        )
+        if not isinstance(template, dict) or found is None:
+            continue
+        environment = {entry.get("name"): str(entry.get("value", "")) for entry in found[1].get("env") or []}
+        if not environment.get("DP_SIZE_LOCAL", "").isdecimal():
+            continue
+        if not int(environment["DP_SIZE_LOCAL"]) or environment.get("TP_SIZE") == "0":
+            errors.append("Wide-EP DP_SIZE_LOCAL and TP_SIZE must be positive.")
+            return None
+        claim_requests = []
+        for reference in workload["pod"].get("resourceClaims") or []:
+            index, document = templates.get(reference.get("resourceClaimTemplateName"), (None, None))
+            if document is None:
+                continue
+            requests = (((document.get("spec") or {}).get("spec") or {}).get("devices") or {}).get("requests") or []
+            claim_requests += [
+                (document, request["exactly"], f"/documents/{index}/spec/spec/devices/requests/{position}/exactly")
+                for position, request in enumerate(requests)
+                if request.get("exactly") and resolve_by_device_class(request["exactly"].get("deviceClassName", ""))
+            ]
+        roles.append(
+            {
+                "workload": workload,
+                "index": found[0],
+                "container": found[1],
+                "environment": environment,
+                "claims": claim_requests,
+                "local": int(environment["DP_SIZE_LOCAL"]),
+                "tp": int(environment["TP_SIZE"]) if environment.get("TP_SIZE", "").isdecimal() else 1,
+                "size": int(template.get("size") or 1),
+                "replicas": int(workload["spec"].get("replicas") or 1),
+            }
+        )
+    names = [item["workload"]["role"] for item in roles]
+    if not roles or len(names) != len(set(names)) or len(roles) != len(workloads):
+        if resize:
+            errors.append("Wide-EP sizing requires one leader-worker group with DP_SIZE_LOCAL per model role.")
+        return None
+    for role, fields in overrides.items():
+        if fields and role not in names:
+            errors.append(f"The selected Wide-EP source has no {role} role.")
+            return None
+        for key, value in fields.items():
+            minimum = 2 if key == "DataParallelSize" else 1
+            if type(value) is not int or value < minimum:
+                errors.append(f"{role}{key} must be an integer of at least {minimum}.")
+                return None
+
+    bins = {node["name"]: node["count"] for node in nodes if node["count"] is not None}
+    fp8 = all(runtime_argument(item["container"], "quantization") == "fp8" for item in roles)
+    weight = estimate_model(model, fp8=fp8)["estimatedWeightMemoryGiB"]
+    can_estimate = bool(weight and accelerator_memory)
+    if resize and not can_estimate:
+        warnings.append("Wide-EP cannot estimate memory. Unspecified rank counts use the Guide values.")
+    if objective and not can_estimate and not all(overrides.get(name, {}).get("DataParallelSize") for name in names):
+        errors.append(
+            "Automatic Wide-EP sizing needs model size and accelerator memory. Specify DP ranks for each role."
+        )
+        return None
+
+    choices = []
+    for item in roles:
+        workload = item["workload"]
+        role = workload["role"]
+        fields = overrides.get(role, {})
+        local, source_tp = item["local"], item["tp"]
+        source_ranks = item["size"] * local
+        auto = bool(objective and can_estimate)
+        ranks = fields.get("DataParallelSize", None if auto else source_ranks)
+        replicas = fields.get("WideEpReplicas", item["replicas"])
+        flexible_tp = local == 1 and "TP_SIZE" in item["environment"]
+        tps = (1, 2, 4, 8, 16) if flexible_tp else (source_tp,)
+        per_pod_choices = range(1, local + 1) if auto or "DataParallelSize" in fields else [local]
+        if "WideEpRanksPerPod" in fields:
+            per_pod_choices = [fields["WideEpRanksPerPod"]]
+        candidates = []
+        for tp in tps:
+            if tp != fields.get("WideEpTensorParallelSize", tp if auto else source_tp):
+                continue
+            for per_pod in per_pod_choices:
+                cards = per_pod * tp
+                if per_pod > local or cards % max(1, len(item["claims"])):
+                    continue
+                if ranks is not None:
+                    if ranks % per_pod:
+                        continue
+                    sizes = [ranks // per_pod]
+                else:
+                    # The estimate includes runtime overhead. Reserve additional space for KV cache.
+                    minimum = max(2, math.ceil(weight / (accelerator_memory * 0.8 * tp)))
+                    first = math.ceil(minimum / per_pod)
+                    cap = max(first, source_ranks * source_tp // cards) if objective == "kv-headroom" else first
+                    sizes = range(first, min(cap, 32) + 1)
+                for pods in sizes:
+                    copies = replicas * workload["slices"]
+                    if not 1 <= pods * copies <= 4096:
+                        continue
+                    candidates.append(
+                        {
+                            "tensorParallelSize": tp,
+                            "ranksPerPod": per_pod,
+                            "replicas": replicas,
+                            "ranks": pods * per_pod,
+                            "pods": pods,
+                            "accelerators": cards * pods * copies,
+                        }
+                    )
+        if not candidates:
+            errors.append(
+                f"No valid Wide-EP {role} layout. DP ranks must be divisible by ranks per pod (at most {local}), "
+                f"and TP must fit the node and claim groups. Supported TP values: {', '.join(map(str, tps))}."
+            )
+            return None
+        choices.append(candidates)
+
+    def cost(combo):
+        cards = sum(plan["accelerators"] for plan in combo)
+        return (-cards if objective == "kv-headroom" else cards, sum(plan["pods"] for plan in combo))
+
+    selected, placement = None, None
+    for combo in sorted(itertools.product(*choices), key=cost):
+        if resize and available and sum(plan["accelerators"] for plan in combo) > available:
+            continue
+        placement = {}
+        if bins:
+            placement = pack_pods(
+                [
+                    (role, plan["tensorParallelSize"] * plan["ranksPerPod"])
+                    for role, plan, item in zip(names, combo, roles, strict=True)
+                    for _ in range(plan["pods"] * plan["replicas"] * item["workload"]["slices"])
+                ],
+                bins,
+            )
+            if placement is None:
+                continue
+        selected = combo
+        break
+    if selected is None:
+        counts = ", ".join(f"{name}={count}" for name, count in bins.items())
+        errors.append(f"Wide-EP cannot place all requested pods. Accelerator budget per node: {counts or available}.")
+        # Keep the requested manifest visible for diagnosis even if it cannot run yet.
+        selected, placement = (
+            min(itertools.product(*choices), key=lambda combo: (sum(p["accelerators"] for p in combo), cost(combo)[1])),
+            None,
+        )
+
+    plans = dict(zip(names, selected, strict=True))
+    claim_sizes = {}
+    for item in roles:
+        role = item["workload"]["role"]
+        plan = plans[role]
+        hosts = (placement or {}).get(role) or []
+        plan.update(placement=hosts or None, crossNode=len(set(hosts)) > 1 if hosts else None)
+        for _, _, location in item["claims"]:
+            count = plan["tensorParallelSize"] * plan["ranksPerPod"] // len(item["claims"])
+            if claim_sizes.setdefault(location, count) != count:
+                errors.append("Wide-EP roles sharing an accelerator claim template must request the same device count.")
+                return None
+
+    patterns = profile.planning.wide_ep_kernel_models if profile else ()
+    unsupported = bool(patterns and accelerator_model) and not all(
+        any(re.search(pattern, name, re.IGNORECASE) for pattern in patterns) for name in accelerator_model.split(", ")
+    )
+    changed_backend = False
+    for item in roles:
+        plan = plans[item["workload"]["role"]]
+        if not resize and not unsupported:
+            continue
+        workload, container = item["workload"], item["container"]
+        pointer = f"{workload['pod_pointer']}/containers/{item['index']}"
+        reason = (
+            f"size Wide-EP {workload['role']} to {plan['ranks']} rank(s) for {model} on "
+            f"{accelerator_model or 'the selected accelerators'}"
+        )
+        replace(
+            workload["spec"]["leaderWorkerTemplate"],
+            "size",
+            plan["pods"],
+            workload["spec_pointer"] + "/leaderWorkerTemplate/size",
+            reason,
+        )
+        if plan["replicas"] != item["replicas"]:
+            replace(workload["spec"], "replicas", plan["replicas"], workload["replicas_pointer"], reason)
+        devices = plan["ranksPerPod"] * plan["tensorParallelSize"]
+        sizes = {"DP_SIZE_LOCAL": plan["ranksPerPod"], "TP_SIZE": plan["tensorParallelSize"], "CCL_LOCAL_SIZE": devices}
+        edited = deepcopy(container)
+        edited["env"] = [
+            {**entry, "value": str(sizes[entry["name"]])} if entry.get("name") in sizes else entry
+            for entry in edited.get("env") or []
+        ]
+        for _, request, location in item["claims"]:
+            count = devices // len(item["claims"])
+            if request.get("count") != count:
+                replace(request, "count", count, location + "/count", reason)
+        ratio = devices / (item["local"] * item["tp"])
+        resources = deepcopy(container.get("resources") or {})
+        for group in ("limits", "requests"):
+            values = resources.get(group) or {}
+            for key, value in list(values.items()):
+                if profile and resolve_by_resource(key) == profile:
+                    values[key] = str(plan["ranksPerPod"] * plan["tensorParallelSize"])
+                elif ratio != 1 and key == "cpu":
+                    values[key] = max(1, math.ceil(quantity_number(value) * ratio))
+                elif (
+                    ratio != 1
+                    and key in {"memory", "ephemeral-storage"}
+                    and re.fullmatch(r"\d+(?:\.\d+)?[KMGT]i", str(value))
+                ):
+                    values[key] = f"{max(1, math.ceil(quantity_number(value) * ratio))}Gi"
+        if resources:
+            replace(container, "resources", resources, pointer + "/resources", reason)
+        _trim_rank_ports(container, pointer, plan["ranksPerPod"], replace, reason)
+        for index, init in enumerate(workload["pod"].get("initContainers", [])):
+            if init.get("name") != "routing-proxy":
+                continue
+            location = f"{workload['pod_pointer']}/initContainers/{index}"
+            _trim_rank_ports(init, location, plan["ranksPerPod"], replace, reason)
+            if isinstance(init.get("args"), list):
+                replace(
+                    init,
+                    "args",
+                    [
+                        f"--data-parallel-size={plan['ranksPerPod']}"
+                        if str(arg).startswith("--data-parallel-size=")
+                        else arg
+                        for arg in init["args"]
+                    ],
+                    location + "/args",
+                    reason,
+                )
+        if unsupported and str(runtime_argument(edited, "all2all-backend") or "").startswith("deepep"):
+            apply_runtime_overrides(
+                edited, [{"kind": "argument", "name": "all2all-backend", "value": "allgather_reducescatter"}]
+            )
+            changed_backend = True
+        if unsupported and runtime_argument(edited, "moe-backend") == "deep_gemm":
+            remove_runtime_argument(edited, "moe-backend")
+            edited["env"] = [entry for entry in edited["env"] if entry.get("name") != "VLLM_USE_DEEP_GEMM"]
+            changed_backend = True
+        if "deepseek" not in model.lower() and str(runtime_argument(edited, "tool-call-parser")).startswith("deepseek"):
+            for name in ("enable-auto-tool-choice", "tool-call-parser", "chat-template"):
+                remove_runtime_argument(edited, name)
+        for key in ("command", "args", "env"):
+            if key in edited:
+                replace(container, key, edited[key], f"{pointer}/{key}", reason)
+    if changed_backend:
+        warnings.append(f"Using compatible MoE kernels on {accelerator_model} without DeepEP or DeepGEMM.")
+    local_size = min(plan["ranksPerPod"] for plan in selected)
+    return {"roles": plans, "objective": objective, "routerTargetPorts": list(range(8000, 8000 + local_size))}
+
+
+def wide_ep_pod_demands(documents: list[dict]) -> list[tuple[str, int]]:
+    """Read per-pod accelerator counts from rendered Wide-EP worker groups."""
+    from llm_d_lens.configuration.disaggregated_set import workload_pods
+    from llm_d_lens.deploy.guide_planning import accelerator_total
+    from llm_d_lens.deploy.source_composition import pod_claim_templates
+    from llm_d_lens.hardware.resolver import resolve_by_device_class
+
+    groups = {
+        workload["document_index"]: workload["document"]
+        for workload in workload_roles(documents)
+        if workload["kind"] in {"LeaderWorkerSet", "DisaggregatedSet"}
+        and any(
+            entry.get("name") == "DP_SIZE_LOCAL"
+            for container in workload["pod"].get("containers", [])
+            if is_model_server_container(container)
+            for entry in container.get("env") or []
+        )
+    }
+    demands = []
+    for member in workload_pods(list(groups.values())):
+        cards = int(accelerator_total(member["requests"]))
+        for template in pod_claim_templates(documents, member["pod"], member["namespace"]):
+            for request in template["spec"]["spec"]["devices"]["requests"]:
+                device = request["exactly"]
+                if resolve_by_device_class(device.get("deviceClassName", "")):
+                    cards += int(device.get("count", 1))
+        if cards:
+            demands.append((member["workload"], cards))
+    return demands
+
+
+def pack_pods(pods: list[tuple[str, int]], free: Mapping[str, int]) -> dict[str, list[str]] | None:
+    """Fit larger pods first, using the smallest available node that can hold each pod."""
+    remaining = dict(free)
+    placement: dict[str, list[str]] = {}
+    for key, size in sorted(pods, key=lambda pod: -pod[1]):
+        node = min(
+            (name for name, count in remaining.items() if count >= size),
+            key=lambda name: (remaining[name], name),
+            default=None,
+        )
+        if node is None:
+            return None
+        remaining[node] -= size
+        placement.setdefault(key, []).append(node)
+    return placement
 
 
 class WideEpAdapter:
@@ -348,13 +719,17 @@ class WideEpAdapter:
         }
 
     @staticmethod
-    def _workload_resources(artifact) -> list[tuple[str, str]]:
+    def _manifest_workloads(artifact) -> list[dict[str, Any]]:
         manifest_ref = getattr(artifact, "manifest_ref", None)
         if not manifest_ref or not Path(manifest_ref).is_file():
             return []
         documents = [item for item in yaml.safe_load_all(Path(manifest_ref).read_text(encoding="utf-8")) if item]
+        return workload_roles(documents)
+
+    @classmethod
+    def _workload_resources(cls, artifact) -> list[tuple[str, str]]:
         resources = []
-        for workload in workload_roles(documents):
+        for workload in cls._manifest_workloads(artifact):
             item = (str(workload["kind"]), str(workload["name"]))
             if item[1] and item not in resources:
                 resources.append(item)
@@ -383,10 +758,13 @@ class WideEpAdapter:
 
     async def readiness(self, execution):
         namespace = execution["namespace"]
+        execution.pop("endpoint_url", None)
         artifact = execution.get("_artifact")
         resources = self._workload_resources(artifact) if artifact is not None else []
         if not resources:
             resources = [("Deployment", name) for name in await self._readiness_deployments(execution)]
+        if not resources:
+            return ValidationResult(False, ["wide-ep has no model workloads"])
         for kind, name in resources:
             if kind == "Deployment":
                 command = [
@@ -411,6 +789,35 @@ class WideEpAdapter:
             status, stdout, stderr = await self._runner(command)
             if status != 0:
                 return ValidationResult(False, [(stderr or stdout).strip()])
+        # Available can be true for a scaled-to-zero LWS or DisaggregatedSet.
+        status, stdout, stderr = await self._runner(["kubectl", "get", "pods", "--namespace", namespace, "-o", "json"])
+        if status != 0:
+            return ValidationResult(False, [(stderr or stdout).strip()])
+        ready_pods = [
+            pod["metadata"]
+            for pod in json.loads(stdout).get("items", [])
+            if not pod["metadata"].get("deletionTimestamp")
+            and any(
+                condition.get("type") == "Ready" and condition.get("status") == "True"
+                for condition in pod.get("status", {}).get("conditions") or []
+            )
+        ]
+        workloads = self._manifest_workloads(artifact) or [{"name": name} for _, name in resources]
+        for workload in workloads:
+            name = workload["name"]
+            role = workload.get("pod_labels", {}).get("llm-d.ai/role")
+            size = workload.get("spec", {}).get("leaderWorkerTemplate", {}).get("size", 1)
+            expected = max(1, int(workload.get("replicas", 1)) * int(workload.get("slices", 1)) * int(size))
+            count = sum(
+                1
+                for pod in ready_pods
+                if pod["name"].startswith(f"{name}-")
+                and (not role or pod.get("labels", {}).get("llm-d.ai/role") == role)
+            )
+            if count < expected:
+                return ValidationResult(
+                    False, [f"wide-ep waiting for {name} {role or 'model'} pods ({count}/{expected} ready)"]
+                )
         status, stdout, stderr = await self._runner(
             ["kubectl", "get", "service", "--namespace", namespace, "--output", "json"]
         )
@@ -420,8 +827,10 @@ class WideEpAdapter:
         service = next(
             (
                 item
-                for item in services
-                if any(token in item["metadata"]["name"] for token in ("epp", "gateway", "inference", "router"))
+                for item in sorted(services, key=lambda svc: svc["metadata"]["name"] != f"{_RELEASE_NAME}-epp")
+                if not item["metadata"]["name"].endswith("-model-servers")
+                and any(token in item["metadata"]["name"] for token in ("epp", "gateway", "inference", "router"))
+                and item.get("spec", {}).get("clusterIP") != "None"
             ),
             None,
         )
@@ -437,7 +846,22 @@ class WideEpAdapter:
         )
         if port is None:
             return ValidationResult(False, ["wide-ep routing service has no HTTP port"])
-        execution["endpoint_url"] = f"http://{service['metadata']['name']}.{namespace}.svc:{port}"
+        name = service["metadata"]["name"]
+        status, stdout, stderr = await self._runner(
+            ["kubectl", "get", "endpointslices", "--namespace", namespace, "-o", "json"]
+        )
+        if status != 0:
+            return ValidationResult(False, [(stderr or stdout).strip()])
+        if not any(
+            endpoint.get("addresses")
+            and endpoint.get("conditions", {}).get("ready") is True
+            and not endpoint.get("conditions", {}).get("terminating")
+            for item in json.loads(stdout).get("items", [])
+            if item["metadata"].get("labels", {}).get("kubernetes.io/service-name") == name
+            for endpoint in item.get("endpoints") or []
+        ):
+            return ValidationResult(False, [f"wide-ep waiting for ready routing endpoints on {name}"])
+        execution["endpoint_url"] = f"http://{name}.{namespace}.svc:{port}"
         return ValidationResult(True)
 
     async def diagnostics(self, execution):
@@ -514,6 +938,7 @@ class WideEpAdapter:
             names = await self._readiness_deployments({**execution, "_artifact": artifact})
             resources = [("Deployment", name) for name in names]
         outputs = []
+        errors = [] if resources else ["wide-ep has no model workloads to stop"]
         for kind, name in resources:
             if kind == "Deployment":
                 command = ["kubectl", "scale", f"deployment/{name}", "--namespace", namespace, "--replicas=0"]
@@ -528,8 +953,11 @@ class WideEpAdapter:
                     None,
                 )
                 roles = (document or {}).get("spec", {}).get("roles") or []
+                if not roles:
+                    errors.append(f"{kind}/{name} has no roles to stop")
+                    continue
                 patch = [
-                    {"op": "replace", "path": f"/spec/roles/{index}/spec/replicas", "value": 0}
+                    {"op": "add", "path": f"/spec/roles/{index}/spec/replicas", "value": 0}
                     for index, _role in enumerate(roles)
                 ]
                 command = [
@@ -546,7 +974,9 @@ class WideEpAdapter:
                 command = ["kubectl", "scale", f"{kind.lower()}/{name}", "--namespace", namespace, "--replicas=0"]
             status, stdout, stderr = await self._runner(command)
             outputs.append(stderr or stdout)
-        return {"stopped": True, "output": "\n".join(outputs), "error": None}
+            if status != 0:
+                errors.append(f"{kind}/{name}: {(stderr or stdout).strip() or f'kubectl exited with {status}'}")
+        return {"stopped": not errors, "output": "\n".join(outputs), "error": "\n".join(errors) or None}
 
     async def rollback(self, execution, artifact):
         return await self.stop(execution, artifact)

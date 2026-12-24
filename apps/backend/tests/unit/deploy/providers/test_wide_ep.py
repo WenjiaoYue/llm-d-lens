@@ -115,11 +115,29 @@ async def test_render_patches_model_image_and_env_for_every_rendered_role(tmp_pa
 
 
 class _ReadinessRunner:
+    roles = ("prefill", "decode")
+    conditions = {"ready": True}
+
     def __init__(self) -> None:
         self.commands: list[list[str]] = []
 
     async def __call__(self, command: list[str]) -> tuple[int, str, str]:
         self.commands.append(command)
+        if command[1:3] == ["get", "pods"]:
+            pods = [
+                {
+                    "metadata": {"name": f"wide-ep-{role}-0"},
+                    "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+                }
+                for role in self.roles
+            ]
+            return 0, json.dumps({"items": pods}), ""
+        if command[1:3] == ["get", "endpointslices"]:
+            item = {
+                "metadata": {"labels": {"kubernetes.io/service-name": "wide-ep-epp"}},
+                "endpoints": [{"addresses": ["10.0.0.1"], "conditions": self.conditions}],
+            }
+            return 0, json.dumps({"items": [item]}), ""
         if command[1:3] == ["get", "service"]:
             return (
                 0,
@@ -149,6 +167,29 @@ async def test_readiness_discovers_the_epp_endpoint():
     result = await adapter.readiness(execution)
     assert result.accepted is True
     assert execution["endpoint_url"] == "http://wide-ep-epp.llmd-test.svc:80"
+    for conditions in ({"ready": False}, {"ready": True, "terminating": True}):
+        adapter._runner.conditions = conditions
+        result = await adapter.readiness(execution)
+        assert not result.accepted and "routing endpoints" in result.reasons[0]
+        assert "endpoint_url" not in execution
+    adapter._runner.conditions = {"ready": True}
+    for roles in ((), ("decode",)):
+        adapter._runner.roles = roles
+        result = await adapter.readiness(execution)
+        assert not result.accepted and "0/1 ready" in result.reasons[0]
+
+
+@pytest.mark.asyncio
+async def test_failed_scale_is_reported_and_remaining_workloads_are_stopped():
+    adapter = _adapter(Path("."))
+    adapter._runner = AsyncMock(side_effect=[(1, "", "Forbidden"), (0, "scaled", "")])
+    artifact = GuideDeploymentArtifact(
+        "wide-ep", "hash", deployment_contract={"readinessDeployments": ["prefill", "decode"]}
+    )
+    result = await adapter.stop({"namespace": "llmd-test"}, artifact)
+    assert not result["stopped"]
+    assert "Deployment/prefill: Forbidden" in result["error"]
+    assert adapter._runner.await_count == 2
 
 
 @pytest.mark.asyncio
@@ -184,6 +225,6 @@ async def test_stop_patches_disaggregatedset_role_replicas(tmp_path):
     patch_command = next(command for command in runner.commands if command[1] == "patch")
     patch = json.loads(patch_command[-1])
     assert patch == [
-        {"op": "replace", "path": "/spec/roles/0/spec/replicas", "value": 0},
-        {"op": "replace", "path": "/spec/roles/1/spec/replicas", "value": 0},
+        {"op": "add", "path": "/spec/roles/0/spec/replicas", "value": 0},
+        {"op": "add", "path": "/spec/roles/1/spec/replicas", "value": 0},
     ]

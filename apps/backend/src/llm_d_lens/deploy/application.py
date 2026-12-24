@@ -179,8 +179,18 @@ async def ensure_wide_ep_placement(cluster_id: str, configurations) -> None:
     except Exception as exc:  # noqa: BLE001 - the deploy still reports scheduling failures
         logger.info("Skipping Wide-EP placement recheck on %s: %s", cluster_id, exc)
         return
+    from llm_d_lens.deploy.guide_planning import _prefer_non_control_plane_healthy_nodes
+
+    blocked = {
+        node["metadata"]["name"]
+        for node in nodes
+        if node.get("status", {}).get("conditions") and not _prefer_non_control_plane_healthy_nodes([node])
+    }
     free = {}
     for name, counts in node_accelerator_inventory(nodes, running, claims, slices, claims_available=True).items():
+        if name in blocked:
+            free[name] = 0
+            continue
         values = [count for profile, count in counts["free"].items() if not profiles or profile in profiles]
         if any(count is None for count in values):
             return

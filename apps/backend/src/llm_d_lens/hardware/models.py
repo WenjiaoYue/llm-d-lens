@@ -506,6 +506,7 @@ class PlacementContribution:
     nic_driver: str | None = None
     nic_rdma_attribute: str | None = None
     nic_numa_attribute: str | None = None
+    nic_mtu_attribute: str | None = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> PlacementContribution:
@@ -514,6 +515,7 @@ class PlacementContribution:
             nic_driver=data.get("nic_driver"),
             nic_rdma_attribute=data.get("nic_rdma_attribute"),
             nic_numa_attribute=data.get("nic_numa_attribute"),
+            nic_mtu_attribute=data.get("nic_mtu_attribute"),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -522,6 +524,7 @@ class PlacementContribution:
             "nic_driver": self.nic_driver,
             "nic_rdma_attribute": self.nic_rdma_attribute,
             "nic_numa_attribute": self.nic_numa_attribute,
+            "nic_mtu_attribute": self.nic_mtu_attribute,
         }
 
 

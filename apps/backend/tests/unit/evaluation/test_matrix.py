@@ -548,6 +548,34 @@ async def test_execute_uses_measured_counts_when_process_exits_zero(monkeypatch,
         assert "All 96 measured requests failed" in run["error"] == point["error"]
 
 
+def test_sharegpt_workload_preserves_bounds_and_concurrent_request_count():
+    dataset = router.DatasetSourceSpec(kind="sharegpt", concurrency=4, max_input_tokens=256, max_output_tokens=128)
+    workload = yaml.safe_load(router._sharegpt_workload_yaml(dataset, "model", "http://model:8000"))
+    assert workload["data"] == {
+        "type": "shareGPT",
+        "input_distribution": {"min": 1, "max": 256},
+        "output_distribution": {"min": 1, "max": 128},
+    }
+    assert workload["api"] == {"type": "chat", "streaming": True}
+    assert workload["load"]["stages"] == [{"concurrency_level": 4, "num_requests": 32}]
+    assert 1 <= workload["load"]["num_workers"] <= 4
+
+
+def test_sharegpt_success_floor_uses_measured_counts_and_preserves_report():
+    run = {
+        "dataset_source": {"kind": "sharegpt"},
+        "harness": "inference-perf",
+        "sla_targets": {"success_rate_min_percent": 99},
+        "metrics": {"success_count": 4, "failure_count": 28},
+    }
+    assert "12.50% (4/32)" in router._check_measured_requests(run)
+    assert run["metrics"]["failure_count"] == 28
+    run["sla_targets"]["success_rate_min_percent"] = 12.5
+    assert router._check_measured_requests(run) is None
+    run["metrics"] = {"success_count": 0, "failure_count": 0}
+    assert "no measured requests" in router._check_measured_requests(run)
+
+
 def test_measured_requests_distinguish_last_stage_from_whole_point():
     failed = {"success_count": 0, "failure_count": 64}
     stages = [{"metrics": {"success_count": 32, "failure_count": 0}}, {"metrics": failed}]

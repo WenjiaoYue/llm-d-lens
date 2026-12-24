@@ -372,6 +372,9 @@ def test_restricted_kubectl_allows_disaggregatedset_readiness_and_stop(tmp_path:
     runner = RestrictedKubectlRunner(tmp_path / "kubectl", "llm-d-bench-")
     namespace = "llm-d-bench-pd-test"
 
+    runner._validate(["kubectl", "get", "endpointslices", "--namespace", namespace, "-o", "json"])
+    with pytest.raises(RuntimeConfigurationError, match="outside the configured allowlist"):
+        runner._validate(["kubectl", "get", "endpointslices", "--namespace", "other", "-o", "json"])
     runner._validate(
         [
             "kubectl",

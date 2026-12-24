@@ -14,7 +14,7 @@ export function validateConfigurationInputs(input) {
     const isFixedTopology = guide === 'wide-ep';
     const supportsDualRoles = isPd || Boolean(input.supportsDualRoles);
     if (runtime.image !== undefined && !runtime.image.trim()) add('image', 'Select a runtime image before generating a configuration.');
-    for (const field of ['cacheCpuGiB', 'rdmaNicCount', 'routerValues']) {
+    for (const field of ['cacheCpuGiB', 'rdmaNicCount', 'rdmaNicMtu', 'routerValues']) {
         try { normalizeGuideSettings(guide, guideVariant, { [field]: guideSettings[field] }); }
         catch (error) { add(field, error.message); }
     }
@@ -87,6 +87,7 @@ export function configurationServerErrors(messages, { customRows = [], sweepEnab
         let field;
         if (/router|EPP|token-producer|precise-prefix-cache plugin/i.test(text)) field = 'routerValues';
         else if (/CPU cache|cacheCpuGiB/i.test(text)) field = 'cacheCpuGiB';
+        else if (/MTU/i.test(text)) field = 'rdmaNicMtu';
         else if (/NIC|rdmaNicCount/i.test(text)) field = 'rdmaNicCount';
         else if (custom >= 0) field = `custom.${custom}.name`;
         else if (Object.values(RUNTIME_CONTROL_FIELDS).some(name => text.includes(name))) field = Object.keys(RUNTIME_CONTROL_FIELDS).find(key => text.includes(RUNTIME_CONTROL_FIELDS[key]));

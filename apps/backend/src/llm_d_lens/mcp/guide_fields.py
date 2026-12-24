@@ -133,14 +133,14 @@ class GuidePlanFields(BaseModel):
     prefill_data_parallel_size: int | None = Field(
         None,
         alias="prefillDataParallelSize",
-        ge=1,
-        description="wide-ep only: prefill DP/EP ranks; omit to size from model, accelerator memory and capacity.",
+        ge=2,
+        description="wide-ep only: prefill DP/EP ranks. Omit to use the source or the selected objective.",
     )
     decode_data_parallel_size: int | None = Field(
         None,
         alias="decodeDataParallelSize",
-        ge=1,
-        description="wide-ep only: decode DP/EP ranks; omit to size from model, accelerator memory and capacity.",
+        ge=2,
+        description="wide-ep only: decode DP/EP ranks. Omit to use the source or the selected objective.",
     )
     prefill_wide_ep_tensor_parallel_size: int | None = Field(
         None,
@@ -169,8 +169,8 @@ class GuidePlanFields(BaseModel):
     wide_ep_objective: Literal["min-accelerators", "kv-headroom"] | None = Field(
         None,
         alias="wideEpObjective",
-        description="wide-ep only: min-accelerators (default, fewest cards then pods) or kv-headroom "
-        "(most ranks whose pods still fit free accelerators).",
+        description="wide-ep only. Omit to keep the source topology. Use min-accelerators for the fewest cards "
+        "then pods, or kv-headroom to use more of the available budget.",
     )
     max_model_len: int | None = Field(None, alias="maxModelLen", ge=1, description="vLLM max-model-len.")
     max_num_seqs: int | None = Field(None, alias="maxNumSeqs", ge=1, description="vLLM max-num-seqs.")
@@ -199,7 +199,8 @@ class GuidePlanFields(BaseModel):
     guide_settings: dict[str, Any] | None = Field(
         None,
         alias="guideSettings",
-        description="Guide-specific overrides: rdmaNicCount (int, P/D RDMA NICs per pod), "
+        description="Guide-specific overrides: rdmaNicCount (int, P/D or Wide-EP RDMA NICs per pod), "
+        "rdmaNicMtu (int, Wide-EP RDMA NIC MTU selector), "
         "cacheCpuGiB (number, tiered-prefix-cache CPU offload GiB), and routerValues (YAML string deep-merged "
         "over the guide's Helm router values — use this, not customPatches, to override EPP config such as "
         "router.epp.pluginsCustomConfig['pd-config.yaml']).",

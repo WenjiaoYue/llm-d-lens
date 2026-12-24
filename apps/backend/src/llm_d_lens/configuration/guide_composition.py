@@ -3,6 +3,7 @@
 import json
 import math
 import re
+import shlex
 from copy import deepcopy
 
 import yaml
@@ -13,10 +14,67 @@ from llm_d_lens.infrastructure import yaml_dumps, yaml_dumps_all
 
 from .manifest_facts import _invocation_tokens, _option, is_model_server_container, workload_roles
 
+_TRANSFER_FLAGS = {"--kv-transfer-config", "--kv_transfer_config"}
+
+
+def wide_ep_composition(documents):
+    """Report composition constraints of the actual worker roles and KV transport."""
+    servers = composition_servers(documents)
+    split = {workload["role"] for workload, _ in servers} == {"prefill", "decode"}
+    blockers = {}
+    if not split:
+        blockers["pd-disaggregation"] = (
+            "This Wide-EP variant has one pool. Choose a source with separate prefill and decode roles."
+        )
+    for workload, server in servers:
+        try:
+            tokens = _invocation_tokens(server, "Wide-EP")
+            events = _option(tokens, {"--kv-events-config", "--kv_events_config"}, "Wide-EP")
+            raw = _option(tokens, _TRANSFER_FLAGS, "Wide-EP")
+        except ValueError:
+            reason = "This Wide-EP startup command cannot be safely edited to add KV settings."
+            blockers.update({"precise-prefix-cache-routing": reason, "tiered-prefix-cache": reason})
+            break
+        if events is not None:
+            blockers["precise-prefix-cache-routing"] = "The source already configures KV events."
+        env = {item["name"]: item.get("value") for item in server.get("env") or []}
+        local_ranks = str(env.get("DP_SIZE_LOCAL", "1"))
+        if local_ranks != "1":
+            blockers["precise-prefix-cache-routing"] = (
+                f"This template has {local_ranks} local DP ranks per pod. Precise routing requires one."
+            )
+        if sum(token.partition("=")[0] in _TRANSFER_FLAGS for token in tokens) > 1:
+            blockers["tiered-prefix-cache"] = "This source declares multiple KV transfer configurations."
+            continue
+        if split or raw:
+            try:
+                connector = json.loads(raw or "{}")
+            except ValueError:
+                connector = {}
+            role = {"prefill": "kv_producer", "decode": "kv_consumer"}.get(workload["role"])
+            if (
+                not split
+                or not isinstance(connector, dict)
+                or connector.get("kv_connector") != "NixlConnector"
+                or connector.get("kv_role") not in {"kv_both", role}
+                or connector.get("kv_connector_module_path")
+            ):
+                blockers["tiered-prefix-cache"] = "This Wide-EP transport cannot be combined with native CPU offload."
+    return {"splitRoles": split, "blocked": blockers}
+
+
+def _set_group_arguments(server, overrides):
+    # Preserve shell setup, rank arithmetic and environment expansion.
+    from llm_d_lens.deploy.guide_runtime import apply_runtime_overrides
+
+    apply_runtime_overrides(
+        server, [{"kind": "argument", "name": name, "value": value} for name, value in overrides.items()]
+    )
+
 
 def compose_native_cpu_cache(base, donor, *, guide, capacity_gib):
     """Return a new manifest; never overwrite a transport connector or import a router."""
-    if guide not in {"optimized-baseline", "precise-prefix-cache-routing", "pd-disaggregation"}:
+    if guide not in {"optimized-baseline", "precise-prefix-cache-routing", "pd-disaggregation", "wide-ep"}:
         raise ValueError("No native CPU cache composition adapter exists for this Guide.")
     if (
         isinstance(capacity_gib, bool)
@@ -24,7 +82,7 @@ def compose_native_cpu_cache(base, donor, *, guide, capacity_gib):
         or not math.isfinite(capacity_gib)
         or not 0 < capacity_gib <= 1024
     ):
-        raise ValueError("CPU cache capacity must be greater than zero and at most 1024 GiB per replica.")
+        raise ValueError("CPU cache capacity must be greater than zero and at most 1024 GiB per model pod.")
     sources = [c for _, c in composition_servers(donor)]
     if not sources:
         raise ValueError("The native CPU cache source has no model server.")
@@ -51,7 +109,8 @@ def compose_native_cpu_cache(base, donor, *, guide, capacity_gib):
         raise ValueError("The source has inconsistent CPU cache connectors.")
     output = deepcopy(base)
     targets = composition_servers(output)
-    if guide == "pd-disaggregation" and {w["role"] for w, _ in targets} != {"prefill", "decode"}:
+    pd = guide == "pd-disaggregation" or (guide == "wide-ep" and any(w["role"] == "prefill" for w, _ in targets))
+    if pd and {w["role"] for w, _ in targets} != {"prefill", "decode"}:
         raise ValueError("P/D composition requires both prefill and decode transport roles.")
     if not targets:
         raise ValueError("The selected Guide has no supported model server.")
@@ -63,7 +122,7 @@ def compose_native_cpu_cache(base, donor, *, guide, capacity_gib):
                 "Composition requires identical source runtime images; choose compatible pinned Guide versions."
             )
         command = server.get("command") or []
-        if command and command[0].rsplit("/", 1)[-1] in {"sh", "bash"}:
+        if guide != "wide-ep" and command and command[0].rsplit("/", 1)[-1] in {"sh", "bash"}:
             raise ValueError("Composition requires a direct model-server invocation.")
         tokens = _invocation_tokens(server, "composition target")
         if any(
@@ -73,12 +132,13 @@ def compose_native_cpu_cache(base, donor, *, guide, capacity_gib):
             for i, t in enumerate(tokens)
         ):
             raise ValueError("CPU cache composition conflicts with explicitly disabled prefix caching.")
-        existing = json.loads(_option(tokens, {"--kv-transfer-config"}, "composition target") or "{}")
+        transfer_flags = _TRANSFER_FLAGS if guide == "wide-ep" else {"--kv-transfer-config"}
+        existing = json.loads(_option(tokens, transfer_flags, "composition target") or "{}")
         if not isinstance(existing, dict):
             raise ValueError("KV transfer configuration must be an object.")
         config = deepcopy(connectors[0])
         config["kv_connector_extra_config"]["cpu_bytes_to_use"] = extra_bytes
-        if guide == "pd-disaggregation":
+        if pd:
             expected_role = {"prefill": "kv_producer", "decode": "kv_consumer"}.get(workload["role"])
             if (
                 existing.get("kv_connector") != "NixlConnector"
@@ -86,10 +146,9 @@ def compose_native_cpu_cache(base, donor, *, guide, capacity_gib):
                 or existing.get("kv_connector_module_path")
             ):
                 raise ValueError(
-                    "Adding CPU KV cache to P/D is not yet supported for this transport. "
-                    "The cache adapter requires the built-in NixlConnector with its role-preserving "
-                    "kv_both, kv_producer, or kv_consumer configuration; use a P/D candidate without "
-                    "CPU KV offload to preserve the original transport."
+                    f"Cannot add CPU KV cache to the {workload['role']} transport. "
+                    f"The planner found {existing.get('kv_connector')!r} with kv_role {existing.get('kv_role')!r} "
+                    f"and expected the built-in NixlConnector with kv_role 'kv_both' or {expected_role!r}."
                 )
             # Keep transport-specific settings in the child; engine identity belongs
             # to the wrapper and is inherited by both children in MultiConnector.
@@ -109,12 +168,15 @@ def compose_native_cpu_cache(base, donor, *, guide, capacity_gib):
             raise ValueError(
                 "The selected Guide already owns a KV connector; no composition adapter exists for this transport."
             )
-        # Normalize only the direct invocation, handling options in command or args.
-        server["command"] = ["vllm", "serve"]
-        server["args"] = set_vllm_argument(tokens, "kv-transfer-config", "")[:-1] + [
-            "--kv-transfer-config",
-            json.dumps(config, separators=(",", ":")),
-        ]
+        if guide == "wide-ep":
+            _set_group_arguments(server, {"kv-transfer-config": json.dumps(config, separators=(",", ":"))})
+        else:
+            # Normalize only the direct invocation, handling options in command or args.
+            server["command"] = ["vllm", "serve"]
+            server["args"] = set_vllm_argument(tokens, "kv-transfer-config", "")[:-1] + [
+                "--kv-transfer-config",
+                json.dumps(config, separators=(",", ":")),
+            ]
 
         resources = server.setdefault("resources", {})
         requests = resources.setdefault("requests", {})
@@ -124,7 +186,7 @@ def compose_native_cpu_cache(base, donor, *, guide, capacity_gib):
         requests["memory"] = str(int(requested) + extra_bytes)
         if "memory" in limits:
             limits["memory"] = str(int(max(requested, limited)) + extra_bytes)
-        if guide == "pd-disaggregation":
+        if pd:
             initializers[-1] = runtime_probe(server, config)
     return output
 
@@ -542,6 +604,38 @@ def compose_precise_routing(
     return output
 
 
+def _align_event_ports(server, tokens, events, donor_env):
+    """vLLM adds the global DP rank to both ports. Discovery uses a fixed port per pod."""
+    from llm_d_lens.deploy.guide_runtime import shell_script
+
+    rank = _option(tokens, {"--data-parallel-start-rank"}, "precise target")
+    if rank in {None, "0"}:
+        return
+    if rank not in {"${START_RANK}", "$START_RANK"}:
+        raise ValueError("Precise routing requires a known start rank for each Wide-EP pod.")
+    parts, index = shell_script(server)
+    env = {entry["name"]: entry.get("value") for entry in [*donor_env, *(server.get("env") or [])]}
+    flag = "--kv-events-config=" + shlex.quote(json.dumps(events, separators=(",", ":")))
+    aligned = flag
+    for key in ("endpoint", "replay_endpoint"):
+        if key not in events:
+            continue
+        address = events[key]
+        if not isinstance(address, str):
+            raise ValueError(f"Invalid Wide-EP KV event address ({key}).")
+        endpoint = env.get(address[2:-1]) if address.startswith("$(") and address.endswith(")") else address
+        match = re.fullmatch(r"tcp://\*:(\d+)", endpoint or "")
+        if not match or not 1 <= int(match[1]) <= 65535:
+            raise ValueError(f"Wide-EP requires a fixed per-pod TCP port for KV events ({key}).")
+        # Only the validated numeric expression is expanded. All other JSON stays shell-quoted.
+        port = int(match[1])
+        target = f"""tcp://*:'"$(({port} - START_RANK))"'"""
+        aligned = aligned.replace(f'"{key}":"{address}"', f'"{key}":"{target}"')
+    if parts[index].count(flag) != 1 or aligned == flag:
+        raise ValueError("Cannot align Wide-EP event subscription ports with the router.")
+    parts[index] = parts[index].replace(flag, aligned)
+
+
 def compose_precise_routing_servers(
     base: list[dict],
     donor: list[dict],
@@ -562,7 +656,7 @@ def compose_precise_routing_servers(
         or events.get("enable_kv_cache_events") is not True
         or events.get("publisher") != "zmq"
         or not isinstance(events.get("topic"), str)
-        or not re.fullmatch(r"kv@[^@]+@.+", events["topic"])
+        or not re.fullmatch(r"kv@(?:[^@]+@)?[^@]+", events["topic"])
     ):
         raise ValueError("The precise prefix-cache routing source has an unsupported --kv-events-config.")
     donor_block_raw = _option(donor_tokens, {"--block-size"}, "precise source")
@@ -591,9 +685,9 @@ def compose_precise_routing_servers(
         raise ValueError("P/D precise routing composition requires both prefill and decode roles.")
 
     declared_sizes: set[int] = set()
-    for _, server in targets:
+    for workload, server in targets:
         command = server.get("command") or []
-        if command and command[0].rsplit("/", 1)[-1] in {"sh", "bash"}:
+        if workload["kind"] == "Deployment" and command and command[0].rsplit("/", 1)[-1] in {"sh", "bash"}:
             raise ValueError("Precise routing composition requires a direct model-server invocation.")
         tokens = _invocation_tokens(server, "precise target")
         if any(
@@ -617,15 +711,25 @@ def compose_precise_routing_servers(
     serialized_events = json.dumps(events_payload, separators=(",", ":"))
     for _, server in targets:
         tokens = _invocation_tokens(server, "precise target")
-        args = set_vllm_argument(tokens, "block-size", str(block_size))
+        overrides = {"block-size": str(block_size)}
         if needs_scale_out and not any(
             arg == "--enable-scale-out" or arg.startswith("--enable-scale-out=") or arg == "--no-enable-scale-out"
-            for arg in args
+            for arg in tokens
         ):
-            args.append("--enable-scale-out")
-        args = set_vllm_argument(args, "kv-events-config", "")[:-1] + ["--kv-events-config", serialized_events]
-        server["command"] = ["vllm", "serve"]
-        server["args"] = args
+            overrides["enable-scale-out"] = ""
+        overrides["kv-events-config"] = serialized_events
+        if server.get("command") and server["command"][0].rsplit("/", 1)[-1] in {"sh", "bash"}:
+            _set_group_arguments(server, overrides)
+            _align_event_ports(server, tokens, events_payload, donor_env)
+        else:
+            args = set_vllm_argument(tokens, "block-size", str(block_size))
+            if "enable-scale-out" in overrides:
+                args.append("--enable-scale-out")
+            server["command"] = ["vllm", "serve"]
+            server["args"] = set_vllm_argument(args, "kv-events-config", "")[:-1] + [
+                "--kv-events-config",
+                serialized_events,
+            ]
 
         ports = server.setdefault("ports", [])
         for donor_port in donor_ports:

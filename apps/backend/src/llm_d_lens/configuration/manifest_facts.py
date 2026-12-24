@@ -442,6 +442,37 @@ def manifest_tensor_parallel_size(container: dict) -> int:
     return int(value)
 
 
+def manifest_data_parallel_size(
+    workload: dict[str, Any], container: dict[str, Any], deployment_name: str = "guide"
+) -> int:
+    tokens = _invocation_tokens(container, deployment_name)
+    value = _argument_value(tokens, {"--data-parallel-size"}, deployment_name)
+    if value is _MISSING:
+        return 1
+    raw = str(value).strip()
+    env = _environment(container, deployment_name)
+    if raw in {"$DP_SIZE", "${DP_SIZE}"}:
+        raw = str(env.get("DP_SIZE") or "").strip()
+    elif re.fullmatch(
+        r"\$\(\(\s*(?:\$\{?LWS_GROUP_SIZE\}?|LWS_GROUP_SIZE)\s*\*\s*(?:\$\{?DP_SIZE_LOCAL\}?|DP_SIZE_LOCAL)\s*\)\)",
+        raw,
+    ):
+        group_size = (workload.get("spec") or {}).get("leaderWorkerTemplate", {}).get("size", 1)
+        dp_local = str(env.get("DP_SIZE_LOCAL") or "").strip()
+        if (
+            not isinstance(group_size, bool)
+            and isinstance(group_size, int)
+            and group_size >= 1
+            and dp_local.isascii()
+            and dp_local.isdecimal()
+            and int(dp_local) >= 1
+        ):
+            return group_size * int(dp_local)
+    if not raw.isascii() or not raw.isdecimal() or int(raw) < 1:
+        raise ValueError(f"model server {deployment_name} data parallel size is invalid: {value!r}")
+    return int(raw)
+
+
 def _environment(container: dict[str, Any], deployment_name: str) -> dict[str, str | None]:
     entries = container.get("env") or []
     if not isinstance(entries, list):
@@ -513,23 +544,53 @@ def _validate_storage(
         raise ValueError(f"model server {deployment_name} {source} storage must be read-only")
     if source == "auto-cache" and mount.get("readOnly") is True:
         raise ValueError(f"model server {deployment_name} auto-cache storage must be writable")
-    if isinstance(pvc_name, str) and pvc_name:
-        actual_claim = (volume.get("persistentVolumeClaim") or {}).get("claimName")
-        if actual_claim != pvc_name:
-            raise ValueError(
-                f"model server {deployment_name} storage PVC is {actual_claim!r}; configuration requires {pvc_name!r}"
-            )
-    elif isinstance(host_path, str) and host_path:
-        actual_path = (volume.get("hostPath") or {}).get("path")
-        if actual_path != host_path:
+    present = [kind for kind in ("hostPath", "nfs", "persistentVolumeClaim") if volume.get(kind) is not None]
+    if len(present) != 1:
+        raise ValueError(f"model server {deployment_name} storage backing is absent or ambiguous")
+    kind = present[0]
+    if kind == "hostPath":
+        host_volume = volume.get("hostPath")
+        actual_path = host_volume.get("path") if isinstance(host_volume, dict) else None
+        if not isinstance(actual_path, str) or not actual_path:
+            raise ValueError(f"model server {deployment_name} storage hostPath path is missing")
+        if (
+            source in {"shared-path", "cached-readonly"}
+            and isinstance(host_path, str)
+            and host_path
+            and actual_path != host_path
+        ):
             raise ValueError(
                 f"model server {deployment_name} storage host path is {actual_path!r}; "
                 f"configuration requires {host_path!r}"
             )
-    elif storage_id and not (
-        isinstance(volume.get("hostPath"), dict) or isinstance(volume.get("persistentVolumeClaim"), dict)
-    ):
-        raise ValueError(f"model server {deployment_name} storage has no hostPath or PVC backing")
+        return
+    if kind == "nfs":
+        nfs = volume.get("nfs")
+        server = nfs.get("server") if isinstance(nfs, dict) else None
+        path = nfs.get("path") if isinstance(nfs, dict) else None
+        if not isinstance(server, str) or not server or not isinstance(path, str) or not path:
+            raise ValueError(f"model server {deployment_name} storage NFS server and path are required")
+        return
+    # Legacy namespace-local PVC carrying a deployment. An inline source
+    # ignores the deprecated claim metadata on the runtime.
+    claim = volume.get("persistentVolumeClaim")
+    actual_claim = claim.get("claimName") if isinstance(claim, dict) else None
+    if not isinstance(actual_claim, str) or not actual_claim:
+        raise ValueError(f"model server {deployment_name} storage PVC claimName is missing")
+    if isinstance(pvc_name, str) and pvc_name:
+        if actual_claim != pvc_name:
+            raise ValueError(
+                f"model server {deployment_name} storage PVC is {actual_claim!r}; configuration requires {pvc_name!r}"
+            )
+        return
+    if isinstance(host_path, str) and host_path:
+        raise ValueError(
+            f"model server {deployment_name} storage host path is absent; configuration requires {host_path!r}"
+        )
+    if storage_id:
+        raise ValueError(
+            f"model server {deployment_name} storage volume {storage_id!r} requires an inline hostPath or NFS backing"
+        )
 
 
 def _validate_kv_topic(tokens: list[str], deployment_name: str, expected_model: str | None, *, required: bool) -> None:
@@ -545,7 +606,7 @@ def _validate_kv_topic(tokens: list[str], deployment_name: str, expected_model: 
     except yaml.YAMLError as error:
         raise ValueError(f"model server {deployment_name} kv-events topic configuration is invalid") from error
     topic = configuration.get("topic") if isinstance(configuration, dict) else None
-    if not isinstance(topic, str) or re.fullmatch(r"kv@[^@]+@.+", topic) is None:
+    if not isinstance(topic, str) or re.fullmatch(r"kv@(?:[^@]+@)?[^@]+", topic) is None:
         raise ValueError(f"model server {deployment_name} kv-events topic is malformed")
     topic_model = topic.rsplit("@", 1)[-1]
     if expected_model and topic_model != expected_model:
@@ -579,10 +640,18 @@ def validate_estimate_configuration(content: dict[str, Any], manifest: str) -> N
         for workload, container in matching:
             name = workload["name"]
             tokens = _invocation_tokens(container, name)
-            for flag, expected in (("pipeline-parallel-size", role.pp), ("data-parallel-size", role.dp)):
-                actual = _argument_value(tokens, {f"--{flag}"}, name)
-                if (1 if actual is _MISSING else int(str(actual))) != expected:
-                    raise ValueError(f"Simulation {flag} differs from the rendered manifest")
+            pp_raw = _argument_value(tokens, {"--pipeline-parallel-size"}, name)
+            actual_pp = (
+                1
+                if pp_raw is _MISSING
+                else int(str(pp_raw))
+                if str(pp_raw).isascii() and str(pp_raw).isdecimal()
+                else -1
+            )
+            if actual_pp != role.pp:
+                raise ValueError("Simulation pipeline-parallel-size differs from the rendered manifest")
+            if manifest_data_parallel_size(workload, container, name) != role.dp:
+                raise ValueError("Simulation data-parallel-size differs from the rendered manifest")
             expert = _argument_value(tokens, {"--enable-expert-parallel"}, name)
             if role.expert_parallel or expert is not _MISSING:
                 _validate_argument(tokens, name, "enable-expert-parallel", str(role.expert_parallel).lower())

@@ -589,10 +589,10 @@ export default function EvaluationTaskWizard({ onNavigate }) {
         setLoading(true);
         setCatalog([]);
         setEditorResources(null);
-        const catalogRequest = loadGuideCatalog({ clusterId: selectedClusterId }).catch((error) => {
+        const catalogRequest = selectedClusterId ? loadGuideCatalog({ clusterId: selectedClusterId }).catch((error) => {
             catalogError = error.message || "Unable to load cluster guides";
             return { guides: [] };
-        });
+        }) : Promise.resolve({ guides: [] });
         Promise.all([catalogRequest, loadConfigurationCapabilities(), loadConfigurationArtifacts(), listModelNames().catch(() => [])])
             .then(([guideCatalog, capabilities, savedArtifacts, services]) => {
                 if (!active) return;
@@ -605,7 +605,10 @@ export default function EvaluationTaskWizard({ onNavigate }) {
                 setModelServices(services || []);
                 setTargetId(services?.[0]?.id || "");
                 setTemplate((current) => guides.some((guide) => guide.id === current) ? current : guides[0]?.id || "");
-                if (startWithConfiguration) {
+                const reuseClone = returningIntent?.cloned_benchmark && savedArtifacts?.some(
+                    (artifact) => returningIntent.selected_artifact_ids?.includes(artifact.artifact_id),
+                );
+                if (startWithConfiguration && !reuseClone) {
                     const initialArtifact = (savedArtifacts || []).find((item) => item.artifact_id === returningIntent?.initial_artifact_id) || null;
                     const guideId = initialArtifact?.deployable_configuration?.provider_ref || returningIntent?.workloads?.[0]?.guide || guides[0]?.id || "";
                     setConfigurationEditor({ guideId, mode: initialArtifact ? "clone" : "defaults", artifact: initialArtifact, key: `model-market-${Date.now()}` });
@@ -756,7 +759,7 @@ export default function EvaluationTaskWizard({ onNavigate }) {
     });
     const runCount = targetMode === "existing" ? tests.length : selectedArtifacts.reduce((sum, artifact) => sum + selectionFor(artifact).length, 0) * tests.length;
     const artifactSummaries = configurationPage.pagedItems.map((item) => configurationSummary(item, providers.get(item.deployable_configuration?.provider_ref)));
-    const preservedCloneRef = useRef(Boolean(returningIntent?.cloned_benchmark));
+    const clonedGuideRef = useRef(returningIntent?.cloned_benchmark ? template : null);
 
     useEffect(() => {
         let active = true;
@@ -765,10 +768,9 @@ export default function EvaluationTaskWizard({ onNavigate }) {
     }, []);
 
     useEffect(() => {
-        if (preservedCloneRef.current) {
-            preservedCloneRef.current = false;
-            return;
-        }
+        // The catalog and providers arrive asynchronously. Keep the cloned workload until the Guide changes.
+        if (clonedGuideRef.current === template) return;
+        clonedGuideRef.current = null;
         setCustomBenchmark(null);
         setWorkloadMode("profile");
         const nextGuide = catalog.find((item) => item.id === template);
@@ -1404,8 +1406,11 @@ export default function EvaluationTaskWizard({ onNavigate }) {
         setWorkloadMode(mode);
         setCustomBenchmark((previous) => {
             const current = baseBenchmark || previous || recommendedBenchmark;
+            const shareGptChat = mode === "dataset" && current.harness !== "aiperf" && !current.dataset_source;
+            const outputLimit = Math.min(128, Math.floor(contextLimit / 4));
             return ({
             ...current,
+            ...(shareGptChat ? { api_type: "chat", ignore_eos: false } : {}),
             workload: ["matrix", "shared-prefix", "dataset"].includes(mode) ? "sanity_random.yaml" : current.workload,
             matrix: mode === "matrix" ? current?.matrix?.length ? current.matrix : baseBenchmark?.matrix?.length ? baseBenchmark.matrix : [{ isl: 1024, osl: 128 }] : [],
             concurrency_stages: mode === "matrix" ? current?.concurrency_stages?.length ? current.concurrency_stages : baseBenchmark?.concurrency_stages?.length ? baseBenchmark.concurrency_stages : [{ concurrency: 1, num_requests: 32 }] : [],
@@ -1416,6 +1421,7 @@ export default function EvaluationTaskWizard({ onNavigate }) {
             } : null,
             dataset_source: mode === "dataset" ? current?.dataset_source || {
                 kind: "sharegpt", dataset_name: "sharegpt", duration_seconds: 60, concurrency: 4,
+                ...(shareGptChat && outputLimit > 0 ? { max_input_tokens: contextLimit - outputLimit, max_output_tokens: outputLimit } : {}),
             } : null,
             workload_yaml: mode === "yaml" ? current?.workload_yaml || "load:\n  type: constant\n  stages:\n    - rate: 1\n      duration: 30\napi:\n  type: completion\n  streaming: true\ndata:\n  type: random\n  input_distribution: {min: 1024, max: 1024, mean: 1024, std_dev: 0}\n  output_distribution: {min: 128, max: 128, mean: 128, std_dev: 0}\n" : null,
         }); });

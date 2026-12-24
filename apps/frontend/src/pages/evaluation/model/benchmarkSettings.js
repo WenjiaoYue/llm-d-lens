@@ -203,12 +203,15 @@ export function benchmarkSummary(benchmark, targets) {
     }
     if (benchmark.dataset_source) {
         const ds = benchmark.dataset_source;
+        const requests = ds.kind === 'sharegpt' && benchmark.harness !== 'aiperf'
+            ? (ds.concurrency ? ds.num_requests ?? Math.max(20, Number(ds.concurrency) * 8) : null)
+            : ds.num_requests;
         return {
             points: 1,
             stages: 1,
             measurements: targets,
-            durationSeconds: ds.num_requests ? null : targets * Number(ds.duration_seconds || 60),
-            requests: ds.num_requests ? targets * instances * Number(ds.num_requests) : null,
+            durationSeconds: requests ? null : targets * Number(ds.duration_seconds || 60),
+            requests: requests ? targets * instances * Number(requests) : null,
         };
     }
     return { points, stages: stages.length, measurements: targets * points * stages.length,
@@ -335,6 +338,13 @@ export function benchmarkIssues(b, slo = {}, context = 0) {
         p.stages?.forEach(s=>{number(s.rate,0.001,10000,'Request rate',false);number(s.duration,1,86400,'Stage duration');});
     } else if (b.dataset_source) {
         const ds = b.dataset_source;
+        if (ds.kind === 'sharegpt' && b.harness !== 'aiperf') {
+            if (ds.max_input_tokens != null) number(ds.max_input_tokens, 1, 1000000, 'Max input tokens');
+            if (ds.max_output_tokens != null) number(ds.max_output_tokens, 1, 1000000, 'Max output tokens');
+            if (context && Number(ds.max_input_tokens || 0) + Number(ds.max_output_tokens || 0) > context) {
+                issues.push(`Input + output exceeds the smallest configured context limit (${context} tokens).`);
+            }
+        }
         if (ds.kind === 'registered_trace') {
             if (!ds.dataset_name) issues.push('Select a registered trace dataset.');
             if (b.harness !== 'aiperf') issues.push('Registered trace datasets require the AIPerf benchmark harness.');
