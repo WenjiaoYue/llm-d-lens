@@ -441,11 +441,15 @@ unchecking a supported switch rebuilds and rechecks the plan. Recipe-controlled 
 as quantization and pipeline parallelism have disabled checkboxes; use their settings button
 to edit the owning source configuration. Enabling or disabling a supported optimization in
 the flow does the same, so the flow and the table stay in sync. Checked optimizations the plan does not apply
-show a status and the reason on their row. The table also lists optimizations that come with the
-Guide recipe (for example the token load scorer, or the KV transport used by Prefill / Decode
-separation) with a short description; they are checked, configured and counted the same way.
-Unchecking the KV transport turns off Prefill / Decode separation; other Guide optimizations are
-toggled in the source flow and applied immediately.
+show a status and the reason on their row. The table also describes optimizations from the Guide recipe.
+
+The panel and table group KV transport under **Prefill / Decode separation** and the offload connector
+under **KV cache offload** when the corresponding optimization is enabled. Each group counts once.
+If the parent is not enabled, the implementation has its own row and counts separately.
+Use the settings button on either implementation to edit its parameters.
+In **Review & deploy**, **Enabled in this YAML** lists and counts each enabled implementation
+separately from its parent.
+
 Agentic plans also show **Plan**, **Alternatives** and **Benchmark tests** tabs. Alternatives compares reviewed source configurations and evidence.
 
 For Agentic plans, **Benchmark tests** is a separate optional view. Prepare a

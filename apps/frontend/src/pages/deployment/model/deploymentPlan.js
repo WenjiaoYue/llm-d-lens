@@ -64,7 +64,7 @@ export function optimizationRows(plan, candidate, mode = 'manual') {
     const standalone = [];
     for (const item of others) {
         const parent = item.parentId && byId.get(item.parentId);
-        if (parent) (parent.children ??= []).push(item);
+        if (parent?.state === 'Enabled') (parent.children ??= []).push(item);
         else standalone.push(item);
     }
     return [...rows, ...standalone];
