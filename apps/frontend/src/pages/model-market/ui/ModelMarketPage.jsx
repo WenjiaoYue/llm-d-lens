@@ -14,6 +14,8 @@ import { listStorageVolumes } from '../../storage';
 import { listModelCacheEntries, modelCacheActionKind, modelCacheCardState, modelCacheStatusTone, modelCacheSyncEntry, orderCachedFirst, resolveModelCacheVolume } from '../../model-cache';
 import { AgenticDeploymentWorkspace, AutoscalingControl, autoscalingRequested, HIGHLIGHT_DEPLOYMENT_KEY, ManualDeploymentWorkspace, OptimizationChecklist, previewOptimizations, requirementsFromRun, servingArguments } from '../../deployment';
 import AgenticPlanningControls, { selectedPlanningProvider, usePlanningProviders } from '../../deployment/ui/AgenticPlanningControls';
+import SimulationLoadField, { handleSimulationLoadTargetChange, simulationLoadError } from '../../deployment/ui/SimulationLoadField';
+import { SIMULATION_WORKLOAD_DEFAULTS, SIMULATION_WORKLOAD_DEFAULTS_HINT, SIMULATION_WORKLOAD_DEFAULTS_SUMMARY } from '../../deployment/model/simulationWorkloadDefaults';
 import { useAuth } from '../../auth';
 import { standardRecommendation } from '../model/standardRecommendation';
 import PodPlacementControl from '../../../shared/ui/PodPlacementControl';
@@ -528,8 +530,7 @@ export default function ModelMarketPage({ onNavigate, isActive = true, initialCl
         setAutoscaling(nextAutoscaling);
         setAllowAdmission(nextAllowAdmission);
         setWorkload(nextWorkload);
-        if (restored.requestRate) setLoadTarget('requestRate');
-        else if (restored.concurrency) setLoadTarget('concurrency');
+        setLoadTarget(restored.requestRate ? 'requestRate' : 'concurrency');
         if (OBJECTIVES.some(item => item.value === restored.objective)) setObjective(restored.objective);
         setForbidden(restored.forbiddenFeatures || []);
         setPlanner(current => ({
@@ -541,8 +542,10 @@ export default function ModelMarketPage({ onNavigate, isActive = true, initialCl
     const begin = event => {
         event.preventDefault(); setFormError('');
         if (!cacheReady) { setFormError('The selected model must be ready in the selected model cache.'); return; }
+        const loadError = simulationLoadError(loadTarget, workload.requestRate);
+        if (loadError) { setFormError(loadError); return; }
         const invalid = Object.entries(workload).find(([key, value]) => {
-            if (value === '' || (key === 'sharedPrefixPercent' && mode !== 'manual')) return false;
+            if (value === '') return false;
             if (key === 'requestRate') return !(Number(value) > 0);
             if (!/^[1-9]\d*$/.test(String(value))) return true;
             return key === 'sharedPrefixPercent' && Number(value) > 99;
@@ -572,7 +575,7 @@ export default function ModelMarketPage({ onNavigate, isActive = true, initialCl
                 ...(!autoscaling && allowAdmission ? { allowStreamingAdmission: true, requestTtftMs, requestTpotMs } : {}),
                 ...(mode === 'agentic' ? { plannerPrompt } : {}),
                 forbiddenFeatures: forbidden,
-                ...(mode === 'manual' ? { sharedPrefixPercent } : {}),
+                sharedPrefixPercent,
             },
         });
     };
@@ -676,11 +679,12 @@ export default function ModelMarketPage({ onNavigate, isActive = true, initialCl
         setDraft(previous.draft);
     };
     const workloadField = (key, label, placeholder, max) => <label key={key} className="block text-xs font-medium text-theme-text">{label}<Input className="mt-1.5" type="number" min={key === 'requestRate' ? '0.01' : '1'} step={key === 'requestRate' ? 'any' : '1'} max={max} value={workload[key]} placeholder={placeholder} onChange={event => setWorkload(current => ({ ...current, [key]: event.target.value }))} /></label>;
-    const customCount = Object.entries(workload).filter(([key, value]) => Boolean(value) && (mode === 'manual' || key !== 'sharedPrefixPercent')).length;
+    const customCount = Object.values(workload).filter(Boolean).length;
     const workloadDetail = [
         autoscaling && 'Automatic scaling on',
         customCount > 0 && `${customCount} custom value${customCount === 1 ? '' : 's'}`,
-    ].filter(Boolean).join(' · ') || 'Using model and cluster defaults';
+        SIMULATION_WORKLOAD_DEFAULTS_SUMMARY,
+    ].filter(Boolean).join(' · ');
     let toolSummary = 'Check model parameters';
     try {
         const effective = new Map(servingArguments(serving).map(item => [item.name, item.value]));
@@ -745,21 +749,18 @@ export default function ModelMarketPage({ onNavigate, isActive = true, initialCl
                                 <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
                                     {workloadField('contextLength', 'Context length (tokens)', `${(selected.contextLength ?? 4096).toLocaleString()} (model max)`)}
                                     {workloadField('maxAccelerators', 'Accelerator limit', hardware?.usableGpuCount != null ? `All ${hardware.usableGpuCount} free` : 'All free')}
-                                    <div className="text-xs font-medium text-theme-text">
-                                        <div className="flex flex-wrap items-center justify-between gap-2"><span>Load target</span><ToggleGroup size="xs" value={loadTarget} options={[{ value: 'concurrency', label: 'Concurrency' }, { value: 'requestRate', label: 'QPS' }]} onChange={target => { setLoadTarget(target); setWorkload(current => ({ ...current, concurrency: '', requestRate: '' })); }} /></div>
-                                        <Input className="mt-1.5" type="number" aria-label={loadTarget === 'concurrency' ? 'Concurrent requests' : 'Request rate (QPS)'} min={loadTarget === 'requestRate' ? '0.01' : '1'} step={loadTarget === 'requestRate' ? 'any' : '1'} value={workload[loadTarget]} placeholder="Not set" onChange={event => setWorkload(current => ({ ...current, [loadTarget]: event.target.value }))} />
-                                    </div>
+                                    <SimulationLoadField loadTarget={loadTarget} value={workload[loadTarget]}
+                                        onTargetChange={target => handleSimulationLoadTargetChange(target, { setLoadTarget, setValues: setWorkload, setError })}
+                                        onChange={event => setWorkload(current => ({ ...current, [loadTarget]: event.target.value }))} />
                                 </div>
                             </WorkloadGroup>
-                            <WorkloadGroup title="Request shape" hint="If omitted, joint search uses synthetic inputs and labels its assumptions.">
+                            <WorkloadGroup title="Request shape" hint={SIMULATION_WORKLOAD_DEFAULTS_HINT}>
                                 <div className="grid gap-4 sm:grid-cols-2">
-                                    {workloadField('inputTokens', 'Mean input tokens', 'Full context')}
-                                    {workloadField('outputTokens', 'Mean output tokens', 'Full context')}
-                                    {mode === 'manual' && <div>
-                                        {workloadField('sharedPrefixPercent', 'Shared input prefix (%)', 'Automatic', 99)}
-                                        <p className="mt-1 text-xs text-theme-muted">Optional: enter 1–99 to set the shared-prefix ratio for joint search. Blank workload fields use synthetic defaults. Simulated latency is not a deployment SLA.</p>
-                                    </div>}
+                                    {workloadField('inputTokens', 'Mean input tokens', `${SIMULATION_WORKLOAD_DEFAULTS.inputTokens} (simulation default)`)}
+                                    {workloadField('outputTokens', 'Mean output tokens', `${SIMULATION_WORKLOAD_DEFAULTS.outputTokens} (simulation default)`)}
+                                    {workloadField('sharedPrefixPercent', 'Shared input prefix (%)', `${SIMULATION_WORKLOAD_DEFAULTS.sharedPrefixPercent} (simulation default)`, 99)}
                                 </div>
+                                <p className="text-xs text-theme-muted">Simulated latency is not a deployment SLA.</p>
                             </WorkloadGroup>
                             <WorkloadGroup title="SLA targets" hint="Requirements, not predicted results. Blank targets stay unspecified.">
                                 <div className="grid gap-4 sm:grid-cols-2">
@@ -773,7 +774,7 @@ export default function ModelMarketPage({ onNavigate, isActive = true, initialCl
                                     {workloadField('requestTpotMs', 'Request TPOT budget (ms)', 'Required')}
                                 </div>}
                             </WorkloadGroup>
-                            {(customCount > 0 || autoscaling || allowAdmission) && <Button type="button" size="xs" variant="ghost" onClick={() => { setWorkload(Object.fromEntries(Object.keys(workload).map(key => [key, '']))); setAutoscaling(false); setAllowAdmission(false); }}>Reset to defaults</Button>}
+                            {(customCount > 0 || autoscaling || allowAdmission || loadTarget === 'requestRate') && <Button type="button" size="xs" variant="ghost" onClick={() => { setFormError(''); setLoadTarget('concurrency'); setWorkload(Object.fromEntries(Object.keys(workload).map(key => [key, '']))); setAutoscaling(false); setAllowAdmission(false); }}>Reset to defaults</Button>}
                         </div>
                     </details>
                     <details id="deployment-optimizations" className="deployment-workload">

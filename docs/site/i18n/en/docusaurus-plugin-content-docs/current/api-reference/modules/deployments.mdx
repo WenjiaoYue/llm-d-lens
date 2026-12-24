@@ -538,7 +538,10 @@ set to its `digest`. Unknown preflight constraints require explicit `acknowledge
 The execution response contains `deployment_run_id`. Generation is not a guarantee of
 admission or readiness. Legacy approval remains compatible.
 
-To change structured requirements, create another plan.
+The legacy `/refine` and `/refine/stream` operations are no longer available.
+Create a new plan with updated requirements or preferences instead.
+Creation requests without `requirements` use non-joint search, without CPU KV
+offload or prefix routing search dimensions.
 Completed new runs/revisions are recoverable from snapshots through the existing
 `GET /api/agentic-deployments/{run_id}` endpoint.
 
@@ -941,9 +944,11 @@ after applying the cluster or hardware profile pin. Split templates can use eith
 The planner preserves the producer and consumer roles in a single `MultiConnector`
 per server. Precise routing requires a single local DP rank per pod.
 
-Agentic plan creation streams use `llm_d_lens.agentic.streaming.planning_stream_response`.
-Streams emit `progress` followed by `complete` or `error`; disconnect cleanup cancels
-and awaits unfinished planning. Gateway operation/log streams remain separate.
+Agentic creation streams use `llm_d_lens.agentic.streaming.planning_stream_response`. The route retains principal resolution and expected-error classification. Streams emit `progress` followed by `complete` or `error`; disconnect cleanup cancels and awaits unfinished planning. Gateway operation/log streams remain separate.
+
+Agentic mode requires an AI proposal. If the submission fails after evidence
+collection, the generator retries once using the same evidence, without rerunning
+search. A second failure stops plan creation; it does not switch to Manual mode.
 
 If the plan changes while approval is in progress, reload it before retrying.
 Selecting an alternative updates the decision's SLO status and
@@ -1016,7 +1021,7 @@ claims of document retrieval capability. The existing private diagnostic adapter
 is unaffected.
 
 Creation validates the registered model-cache storage volume without requiring
-downloaded model files. Refinement likewise skips download-readiness checks.
+downloaded model files.
 Approval requires a ready cached model, resolves its current credential policy,
 refreshes resource validation and requires explicit user approval.
 
@@ -1058,10 +1063,10 @@ Optimized and precise routing capability metadata reuse `shared_prefix_routing_w
 
 Agentic candidate generation requires its first tool batch to contain exactly
 `get_cluster_overview` and `search_candidates`. An invalid first batch is not executed;
-the generator gives the AI one corrective retry before using built-in candidates. If
-the retry also violates the tool contract, the fallback is reported as an invalid
-generator response rather than a provider connectivity failure. A tool-call limit
-failure retains the round, observed call count, and limit in
+the generator gives the AI one corrective retry before failing the run (there is no
+built-in candidate fallback). If the retry also violates the tool contract, the failure is
+reported as an invalid generator response rather than a provider connectivity failure. A
+tool-call limit failure retains the round, observed call count, and limit in
 `generator_fallback_detail` on the run and `generator.fallback_detail` in its
 planning snapshot; `generator_fallback_reason` remains the stable category.
 
@@ -1084,21 +1089,17 @@ private application data. Auditing applies to new requests, not historical recon
 Agentic candidate submissions accept `optimized-baseline`, `pd-disaggregation`,
 `tiered-prefix-cache`, and `precise-prefix-cache-routing`; `baseline-vllm` is rejected
 by the generator schema and excluded from planner ranking. Aggregated AIC recommendations
-map to `optimized-baseline`, including load-target and relaxed-anchor paths.
+map to `optimized-baseline`, including load-target paths.
 
 Agentic planning estimates missing exact AIC predictions separately for each validated
 optimized-baseline and pd-disaggregation candidate using its workload and GPU topology. The
 candidate's estimate is supplied to AI scoring as `aic_estimate`; an unavailable estimate remains
 unknown, not a performance or SLO guarantee. Agentic estimates do not pass the original search
-TTFT/TPOT targets; they verify the fixed topology and workload without an SLO filter. Generator
-fallback also estimates the top three built-in candidates, using the resolved workload when the
-failed generator left no tool trace. Unsupported or unavailable topologies remain unknown. Relaxed AIC
-search accepts complete configurations using no more than the available GPU budget. Its predictions
-do not establish compliance with the original SLO. Agentic preserves the relaxed anchor as a
-validated candidate even when the generator suggests only a smaller topology, then estimates its
-exact topology and workload. Candidates with known estimates that miss the original latency targets
-are marked `not_satisfied`; among comparable misses, smaller relative target violations rank ahead
-of GPU savings. Unknown estimates are not treated as failures.
+TTFT/TPOT targets; they verify the fixed topology and workload without an SLO filter.
+Unsupported or unavailable topologies remain unknown. Candidates with known estimates that miss
+the original latency targets are marked `not_satisfied`; among comparable misses, smaller
+relative target violations rank ahead of GPU savings. Unknown estimates are not treated as
+failures.
 When an external planner scores multiple candidates, its selection rationale explains why each
 lower-scored returned candidate ranks below the top choice using the supplied planning facts. Only
 the returned top three are scored; no reason is inferred for candidates outside that set.

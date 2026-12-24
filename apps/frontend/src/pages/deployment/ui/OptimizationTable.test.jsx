@@ -14,7 +14,7 @@ const plan = {
         choice('prefix_cache'),
         choice('chunked_prefill', { label: 'Chunked prefill', checked: false, intended: false, reason: 'Turned off by you.' }),
         choice('external_kv_cache', { label: 'KV cache offload' }),
-        choice('pd_disaggregation', { auto: true, intended: false, reason: 'AIC predicts combined serving is faster.' }),
+        choice('pd_disaggregation', { auto: true, intended: false, reason: 'AIC predicts aggregated serving is faster.' }),
     ],
     decisions: [
         { capability_id: 'prefix_routing', status: 'enabled', reason: 'Established by final manifest.' },
@@ -65,8 +65,16 @@ test('P/D checkbox reflects whether the plan established the split topology', ()
 test('unchecked plans report pending checks and Agentic reports unselected optimizations neutrally', () => {
     const pending = optimizationRows({ ...plan, validation: { status: 'planning_checked' } }, null);
     assert.equal(pending.find(row => row.id === 'external_kv_cache').state, 'Checks pending');
-    const agentic = optimizationRows({ ...plan, decisions: [] }, null, 'agentic');
-    assert.equal(agentic.find(row => row.id === 'pd_disaggregation').state, 'Not selected');
+    const agenticPlan = { ...plan, decisions: [] };
+    const agentic = optimizationRows(agenticPlan, null, 'agentic');
+    for (const id of ['external_kv_cache', 'pd_disaggregation']) {
+        const row = agentic.find(item => item.id === id);
+        assert.equal(row.state, 'Not selected');
+        assert.equal(row.checked, false);
+    }
+    const html = renderToStaticMarkup(<OptimizationTable plan={agenticPlan} mode="agentic" candidate={null} onOpen={() => {}} onToggle={async () => true} />);
+    assert.match(html, /aria-label="Enable KV cache offload"/);
+    assert.doesNotMatch(html, /aria-label="Disable KV cache offload"/);
 });
 
 test('legacy plans without choices fall back to forbidden features', () => {
@@ -80,6 +88,7 @@ test('P/D CPU offload remains selectable while source validation is pending', ()
     const pending = { ...plan, validation: { status: 'planning_checked' } };
     const row = optimizationRows(pending, candidate).find(item => item.id === 'external_kv_cache');
     assert.equal(row.checked, false);
+    assert.equal(row.state, 'Checks pending');
     assert.equal(row.toggleable, true);
     assert.notEqual(row.configurable, false);
     assert.deepEqual(row.parameters, [['CPU cache', '8 GiB per replica']]);
@@ -103,7 +112,7 @@ test('the table lists every optimization with a checkbox and explains the ones n
     const cacheCheckbox = table.match(/<input[^>]*aria-label="Enable KV cache offload"[^>]*>/)?.[0];
     assert.ok(cacheCheckbox);
     assert.doesNotMatch(cacheCheckbox, /checked=""/);
-    assert.match(table, /Not needed[\s\S]*AIC predicts combined serving is faster\./);
+    assert.match(table, /Not needed[\s\S]*AIC predicts aggregated serving is faster\./);
     assert.doesNotMatch(table, />Status<|>Why<|Turn on/);
     assert.doesNotMatch(html, /is not used in this plan|role="dialog"/);
 });
