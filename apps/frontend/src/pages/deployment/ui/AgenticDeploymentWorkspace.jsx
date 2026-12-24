@@ -562,6 +562,10 @@ export function DeploymentWorkflow({ draft, mode: initialMode = 'manual', embedd
         sessionStorage.setItem(key, value.id);
     };
     const active = run?.status === 'optimizing' || run?.status === 'deploying';
+    // Keep polling a restored plan until its matching execution has also loaded.
+    const executionSettled = Boolean(run?.deployment_run_id && run.deployment_run_id === deploymentRun?.id
+        && ['succeeded', 'partially_succeeded', 'failed', 'cancelled', 'cleaned'].includes(run.status)
+        && deploymentRun.status === run.status);
     usePolling(async () => {
         if (!run) return;
         const version = requestVersion.current;
@@ -573,7 +577,7 @@ export function DeploymentWorkflow({ draft, mode: initialMode = 'manual', embedd
                 if (mounted.current && version === requestVersion.current) setDeploymentRun(execution);
             }
         } catch (failure) { if (mounted.current && version === requestVersion.current) setError(failure.message); }
-    }, { enabled: Boolean(run) && !busy, intervalMs: active ? 5000 : 15000, immediate: true });
+    }, { enabled: Boolean(run) && !busy && !executionSettled, intervalMs: active ? 5000 : 15000, immediate: true });
     const generate = async (value, planningMode = mode, aiProvider = provider) => {
         const version = ++requestVersion.current;
         if (!run) { setRequirements(value); setAttempt({ mode: planningMode, provider: aiProvider }); }
