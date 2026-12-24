@@ -191,7 +191,7 @@ are no longer supported.
 
 ### Shared Manual / Agentic planning
 
-`GET /api/agentic-deployments` and `GET /api/agentic-deployments/{run_id}` restore saved workflows and reflect the linked deployment batch. The status stays `deploying` during queueing, execution and cancellation. Terminal states are `succeeded`, `partially_succeeded`, `failed`, `cancelled` and `cleaned`.
+`GET /api/agentic-deployments` and `GET /api/agentic-deployments/{run_id}` restore saved workflows and reflect the linked deployment batch. The status stays `deploying` during queueing, execution and cancellation. When the batch reports `succeeded`, `partially_succeeded`, `failed`, `cancelled` or `cleaned`, the plan reflects that status. Later reads can show a change, for example from `failed` to `succeeded` after recovery or from `succeeded` to `cleaned` after cleanup.
 
 New snapshots default to `LENS_DATA_DIR/metadata/agentic-planning`. An explicit `AGENTIC_PLANNING_SNAPSHOT_DIR` still takes precedence. With the default location, Lens can also read previously submitted plans from `apps/backend/src/session-artifacts/agentic-planning` when the plan and batch IDs match this instance's database. To retain older drafts, copy only this instance's draft directories into its new snapshot directory while the backend is stopped.
 
