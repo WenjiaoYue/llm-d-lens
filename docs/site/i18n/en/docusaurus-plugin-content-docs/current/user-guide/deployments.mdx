@@ -484,11 +484,16 @@ unchecking a supported switch rebuilds and rechecks the plan. Recipe-controlled 
 as quantization and pipeline parallelism have disabled checkboxes; use their settings button
 to edit the owning source configuration. Enabling or disabling a supported optimization in
 the flow does the same, so the flow and the table stay in sync. Only applied optimizations
-are checked. Unapplied optimizations show their status and reason on the row. The table also lists optimizations that come with the
-Guide recipe (for example the token load scorer, or the KV transport used by Prefill / Decode
-separation) with a short description; they are checked, configured and counted the same way.
-Unchecking the KV transport turns off Prefill / Decode separation; other Guide optimizations are
-toggled in the source flow and applied immediately.
+are checked. Unapplied optimizations show their status and reason on the row. The table also
+describes optimizations from the Guide recipe.
+
+The panel and table group KV transport under **Disaggregated (prefill/decode split)** and the
+offload connector under **KV cache offload** when the corresponding optimization is enabled.
+Each group counts once. If the parent is not enabled, the implementation has its own row and
+counts separately. Use the settings button on either implementation to edit its parameters.
+In **Review & deploy**, **Enabled in this YAML** lists and counts each enabled implementation
+separately from its parent.
+
 The deployment plan provides **Alternatives** when multiple candidates are retained, and **Benchmark tests**. Alternatives compares reviewed source configurations and evidence.
 If source checks replace the original recommendation with a validated alternative,
 the decision explains the source-check selection instead of carrying over the original AI rationale or its evidence.
