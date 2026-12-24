@@ -1,5 +1,6 @@
 import { Fragment, useState } from 'react';
 import { Maximize2, Settings2, Sparkles } from 'lucide-react';
+import { cn } from '../../../shared/lib/cn';
 import { Badge, Button, Spinner } from '../../../shared/ui';
 import { optimizationRows } from '../model/deploymentPlan';
 
@@ -21,9 +22,10 @@ export function OptimizationTable({ plan, candidate, mode = 'manual', disabled =
         : <input type="checkbox" className="h-4 w-4 cursor-pointer accent-[var(--brand-accent)] disabled:cursor-not-allowed" checked={row.checked} aria-label={`${row.checked ? 'Disable' : 'Enable'} ${row.label}`}
             title={row.configurable === false ? row.reason : row.toggleable ? undefined : 'Controlled by source settings; use the settings button.'}
             disabled={disabled || !onToggle || !row.toggleable || Boolean(pending)} onChange={event => toggle(row, event.target.checked)} />;
-    // Only top-level, user-selectable optimizations count toward the total; nested details are part of their parent.
+    // Count each top-level row once, including implementations without an enabled parent.
     const enabledCount = rows.filter(row => row.state === 'Enabled').length;
-    const dot = row => <span aria-hidden="true" className="h-2 w-2 shrink-0 rounded-full" style={{ background: row.state === 'Enabled' ? '#10b981' : NOT_APPLIED[row.state] ? '#f59e0b' : 'var(--text-muted)' }} />;
+    const dot = row => <span aria-hidden="true" className={cn('h-2 w-2 shrink-0 rounded-full bg-[var(--tone)]',
+        row.state === 'Enabled' ? 'deployment-tone-success' : NOT_APPLIED[row.state] ? 'deployment-tone-warning' : 'deployment-tone-neutral')} />;
     if (compact) return <section aria-label="Plan optimizations" className="flex max-h-full w-full flex-col self-start overflow-hidden rounded-xl border border-theme-border bg-theme-card shadow-lg ring-1 ring-[color-mix(in_srgb,var(--brand-accent)_25%,transparent)]">
         <div className="flex shrink-0 items-center gap-2 border-b border-theme-border bg-[color-mix(in_srgb,var(--brand-accent)_10%,transparent)] px-3 py-1.5">
             <Sparkles size={14} className="text-[var(--brand-accent)]" aria-hidden="true" />
