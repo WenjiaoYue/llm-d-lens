@@ -8039,3 +8039,53 @@ def test_put_plan_rejects_gateway_namespace_change_with_malformed_stored_plan_af
         )
         assert put.status_code == 409, put.text
         assert put.json()["code"] == "gateway_namespace_immutable"
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+def test_component_detection_lost_configuration_returns_actionable_problem(monkeypatch, deleted):
+    from kubernetes.aio.config.config_exception import ConfigException
+
+    from llm_d_lens.cluster import component_detection
+    from llm_d_lens.infrastructure import kubernetes as kubernetes_module
+
+    cluster = _cluster("detection-lost-config")
+
+    async def lose_configuration(*_args, **_kwargs):
+        if deleted:
+            assert registry.delete_cluster(cluster.id)
+        raise ConfigException("private configuration detail")
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        _store_plan(client, cluster)
+        monkeypatch.setattr(kubernetes_module, "scoped_runner", lambda _cluster_id: object())
+        monkeypatch.setattr(component_detection, "detect_components", lose_configuration)
+        response = client.get(f"/api/cluster/clusters/{cluster.id}/component-detection")
+
+    assert response.status_code == (404 if deleted else 503)
+    assert response.json()["code"] == ("cluster_not_found" if deleted else "cluster_configuration_unavailable")
+    assert "private configuration detail" not in response.text
+
+
+def test_component_detection_does_not_return_success_for_discarded_draft(monkeypatch):
+    from llm_d_lens.cluster import component_detection
+    from llm_d_lens.deploy import namespace_pool
+    from llm_d_lens.infrastructure import kubernetes as kubernetes_module
+
+    cluster = _cluster("detection-discard-during-pool")
+
+    async def no_results(*_args, **_kwargs):
+        return {}
+
+    async def discard_during_pool(*_args, **_kwargs):
+        assert registry.delete_cluster(cluster.id)
+        return
+
+    with TestClient(app) as client:
+        _store_plan(client, cluster)
+        monkeypatch.setattr(kubernetes_module, "scoped_runner", lambda _cluster_id: object())
+        monkeypatch.setattr(component_detection, "detect_components_with_admin_record", no_results)
+        monkeypatch.setattr(namespace_pool, "pool_status", discard_during_pool)
+        response = client.get(f"/api/cluster/clusters/{cluster.id}/component-detection")
+
+    assert response.status_code == 404
+    assert response.json()["code"] == "cluster_not_found"
