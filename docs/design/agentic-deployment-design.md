@@ -211,8 +211,8 @@ configuration contract, or approval, and cannot directly trigger deployment.
         │                                       │                     │
         ▼                                       ▼                     │
 ┌─────────────────────────────┐  ┌───────────────────────────────┐    │
-│ User selects validated      │  │ Recalculate: new preference   │    │
-│ candidate                   │  │ replaces old; refresh facts   ├────┘
+│ User selects validated      │  │ Start a new plan with updated │    │
+│ candidate                   │  │ requirements or preferences   ├────┘
 └───────┬─────────────────────┘  └───────────────────────────────┘
         │
         ▼
@@ -237,26 +237,21 @@ configuration contract, or approval, and cannot directly trigger deployment.
    SLO, workload profile, and preference are optional inputs.
 2. When creating a plan, the backend validates the active cluster session, and verifies that the
    selected storage is ready for the current cluster, has purpose `model-cache`, is not a
-   dynamic-PVC volume. Planning and refinement do not require downloaded model files;
+   dynamic-PVC volume. Planning does not require downloaded model files;
    approval checks model-cache readiness and resolves the current credential policy.
-3. When external AI is configured, AI Generator starts from deployment intent and uses native tool
-   calling to query cluster and AIC in parallel first; only after that may it query allowlisted
-   historical evidence. Before submission it must obtain cluster overview and attempt at least one
-   AIC search. The server normalizes facts from this MCP round, filters out invalid AIC
-   predictions or those violating explicit SLOs, and then lets the validator independently filter
-   candidates.
-4. When AI is not configured, provider/MCP is unavailable, or output is invalid,
-   `resolve_planning_facts()` refreshes facts through internal domain services and then runs the
-   Deterministic Generator; when all AI candidates are invalid, it reuses already normalized MCP
-   facts to generate deterministic candidates.
-5. The server keeps two internal views for each validated candidate: candidate-level benchmark
-   aggregates for the Deterministic scorer, and raw historical samples for the external scorer.
-   If external scoring fails, use the Deterministic scorer with aggregate evidence.
+3. Agentic mode requires an AI provider. The generator must read the bound cluster overview and
+   invoke the request-scoped deployment search before submitting proposals. Requests without
+   structured requirements use non-joint search, without CPU KV offload or prefix routing search
+   dimensions. The model cannot override the server-bound search inputs.
+4. Once evidence is collected, the generator retries a failed proposal submission once using
+   the same evidence. A second failure stops plan creation. Manual mode runs the same
+   deployment search directly, without calling an AI provider.
+5. Only validated search or historical candidates can support an Agentic recommendation. AI
+   proposals may corroborate those candidates but cannot add deployable options. An explicit
+   operator preference can trigger AI reranking of the eligible candidates.
 6. The recommendation remains in `awaiting_approval`. The user may select a different validated
-   candidate or click Recalculate. The new preference in Recalculate **replaces** the old
-   preference and reloads live facts and candidates; it does not retain the previous round's
-   preference. Refinement commits only after access revalidation and snapshot persistence;
-   failures preserve the previous plan, and concurrent plan changes reject a stale refinement.
+   candidate or start a new plan with different requirements or preferences. A new plan
+   reloads live facts and does not modify the previous plan.
    Selecting an alternative updates decision SLO/evidence metadata without rewriting the
    earlier planning audit snapshot.
 7. Deployment starts only after explicit user approval. Before approval, resources and candidate
@@ -299,7 +294,11 @@ both modes; `ManualDeploymentWorkspace.jsx` selects deterministic mode.
   ranking is the default; ties favor more compatible optimizations, then fewer
   accelerators. Agentic requires the corresponding MCP search tool and can
   change the ranking for an explicit operator preference without breaking hard
-  constraints. If search produces no usable ranking, consider validated
+  constraints. Placeable capacity adaptations proposed by the Agentic generator
+  are simulated as fixed joint variants with the original workload and objective.
+  Only exact simulator results that satisfy the same performance constraints enter
+  the ranking; planning evidence records adaptation attempts and failures.
+  If search produces no usable ranking, consider validated
   historical configurations. Only Manual can offer a minimum aggregated draft
   when no recommendation is supported, and the draft is labelled as such.
   Agentic selectively recommends among compatible combinations. Cache capacity is
@@ -352,9 +351,8 @@ both modes; `ManualDeploymentWorkspace.jsx` selects deterministic mode.
   A measured ranking entry is not labelled the winner unless it is the recorded
   best candidate of a completed comparison.
 
-The existing planner/scorer details below still describe legacy API behavior.
-Structured shared workflows reject prompt-only refinement; changed requirements
-produce a new plan. The currently supported provider combinations are not an
+The legacy prompt-only refinement operation has been removed. Changed requirements
+or preferences produce a new plan. The currently supported provider combinations are not an
 exhaustive optimization catalog. Unknown mechanisms, dependency-install policy,
 and unrestricted YAML round-trip editing must not be presented as implemented.
 
@@ -368,7 +366,7 @@ and unrestricted YAML round-trip editing must not be presented as implemented.
 
 1. Validates and reads the active cluster session;
 2. Calls cluster overview to obtain per-GPU VRAM, free GPU count, and available CPU buffer;
-3. Uses `resolve_workload_signals()` to normalize measured workload shape or Use case fallback;
+3. Normalizes explicit workload inputs (and simulation defaults when omitted, without use-case fallback);
 4. Collects AIC support/search, total Deploy history count, and historical performance
    measurements plus persisted deployment topologies from completed Simulation runs of the same
    model;
@@ -458,14 +456,16 @@ prefill and decode resources.
 
 **Current implementation**
 
-Use case and workload shape affect only candidate priority; they are not hard thresholds for
+Workload shape affects only candidate priority; it is not a hard threshold for
 candidate generation or resource validation. Explicit preference provider mapping takes precedence
 over general workload heuristics; otherwise, when shared-prefix ratio is at least $0.5$, or the
 user preference explicitly requests cache/routing, tiered cache/routing is preferred; when the
-workload is prefill-heavy, PD is preferred; otherwise optimized baseline is preferred. When
-workload shape is not measured, `code-generation` defaults to `shared_prefix_ratio=0.6`, and
-`long-inputs` plus `summarization` default to `prefill_heavy=true`; old fields explicitly provided
-by existing requests remain valid.
+workload is prefill-heavy, PD is preferred; otherwise optimized baseline is preferred.
+Structured requests supply workload through `requirements.workload`. The planner preserves an
+unspecified shared-prefix ratio as unknown and does not infer it from a use-case label.
+Prefill heaviness comes from the structured hint or token counts, or from measured prefill/decode
+P95 timings when available. Joint AIC search can use a synthetic prefix ratio when none was
+specified; that assumption is not used as workload evidence for ranking.
 
 AIC integration is controlled and exact:
 
@@ -657,7 +657,7 @@ User                 Agentic Service           Cluster Overview             Depl
 | Phase | Current status | Behavior on failure |
 | --- | --- | --- |
 | UI/API request | Implemented | Rejects plan creation on parameter validation failure |
-| workload profile | First version implemented | Falls back to Use case hard thresholds when shape measurements are missing |
+| workload profile | First version implemented | Uses explicit workload inputs or simulation defaults; does not fall back to use-case hard thresholds |
 | live Cluster facts | Implemented | Fails when valid VRAM/GPU data cannot be obtained; does not trust old resource values |
 | bounded candidates and hard constraints | Implemented | Returns `cannot_satisfy`; does not call provider/deploy |
 | AIC exact-prediction ranking | First version implemented | Restores heuristic ranking when unsupported, failed, or unmatched |
@@ -677,10 +677,11 @@ User                 Agentic Service           Cluster Overview             Depl
 
 ### Goal
 
-Agentic Deployment maintains two candidate generators. When external AI is configured,
-prefer AI Generator, whose model autonomously selects MCP tools through native tool calling
-to gather evidence. Fall back to the existing Deterministic Generator when no provider is
-configured, provider/MCP is unavailable, the result is empty, or all proposals fail validation.
+When external AI is configured, AI Generator autonomously selects allowlisted MCP tools
+through native tool calling to gather evidence and perform bounded structured search.
+Invalid first-round tool batches receive one corrective retry; there is no Deterministic
+Generator or built-in candidate fallback when AI is unconfigured, provider/MCP is
+unavailable, the result is empty, or all proposals fail validation.
 Generation and scoring are separate stages; scoring failure does not regenerate candidates.
 
 ### Architecture
@@ -693,14 +694,11 @@ flowchart TD
     T -->|yes, bounded| MT[Model requests allowlisted MCP tools]
     MT --> G
     T -->|submit candidates| F[Normalize authoritative facts from MCP results]
-    F --> V
-    V[Deterministic validator]
+    F --> V[Deterministic validator]
     V -->|at least one valid| C[Validated candidate set]
-    V -->|empty or all invalid| D[Deterministic generator]
-    A -->|no| IF[Resolve planning facts internally]
-    G -->|provider or MCP unavailable| IF
-    IF --> D
-    D --> C
+    V -->|empty or all invalid| FAIL[Fail planning run with reason]
+    A -->|no| FAIL
+    G -->|provider or MCP unavailable| FAIL
     C --> S{External AI available}
     S -->|yes| L[AI scorer]
     S -->|no or scoring failure| DS[Deterministic scorer]
@@ -713,11 +711,11 @@ flowchart TD
 
 ### Boundaries and trust model
 
-- The normal AI path does not call `resolve_planning_facts` before generation. The model must
+- The AI path does not call `resolve_planning_facts` before generation. The model must
   call `get_cluster_overview`; the server normalizes hardware facts from this MCP round and
   validates candidates against the same snapshot.
-- Without AI, or on AI/MCP failure, Deterministic Generator gets facts directly through internal
-  `resolve_planning_facts`. Approval still refreshes hardware facts internally and revalidates.
+- There is no Deterministic Generator fallback for candidate generation. Approval still
+  refreshes hardware facts internally and revalidates.
 - AI Generator outputs only `CandidateProposalSet`; it cannot score, select, render, approve, or deploy.
 - AI sees only the explicitly reviewed planning-tool allowlist. Other MCP catalog tools are
   rejected before execution, even if the model guesses their names.
@@ -752,29 +750,14 @@ messages. After collecting evidence, the model must call the local terminal tool
 Schema with unknown fields forbidden.
 
 The backend no longer calls `get_cluster_overview` in advance. The first actual tool batch
-must call only `get_cluster_overview` and `search_candidates(sourceIds=["aic"])` in parallel.
-Only when ordinary search returns no AIC candidates should it call
-`search_aic_with_relaxation(clusterId, workload, searchConfig)` (if available). This tool
-extracts the available GPU budget from cluster overview, then calls
-`POST /api/candidate-search/relaxed`. With the same model, ISL/OSL, hardware, and GPU budget,
-the API tries original TTFT/TPOT limits, 1.25x limits, 1.5x limits, then no latency limits,
-stopping at a complete, resource-feasible result. It returns `attempts`, `candidates`, an
-`anchor` selected by relative violation of the original targets, `sloSatisfied`, and the
-reason no anchor exists. It never fabricates performance predictions.
+must call `get_cluster_overview` and `search_candidates` in parallel. An invalid first
+batch is not executed; the generator gives the model one corrective retry before failing
+the run (no relaxed AIC search or built-in candidate fallback). After the first round,
+the model may autonomously use the reviewed planning tools below before submitting via
+`submit_candidate_proposals`.
 
-Results missing required metrics or complete topology cannot be anchors; if all searches
-are empty, `anchor` is null. AI may propose scaling from a noncompliant anchor, keeping the
-same mode and treating the anchor as a lower bound: first increase replicas for the relevant
-role (DP in the current schema); if insufficient or infeasible, consider TP supported by the
-current hardware/provider. In PD mode, prioritize prefill replicas for TTFT pressure and
-decode replicas for TPOT pressure; never reduce either role's replicas or GPU allocation.
-Neither increased replicas nor TP proves single-request TTFT/TPOT compliance; explicit AIC
-estimates or benchmarks are still required. The server currently validates GPU/VRAM/CPU
-resource constraints but does not enforce the direction of topology changes relative to
-the scaling anchor. Prompt constraints are not performance guarantees.
-
-Cluster overview must succeed before submission; otherwise reject the round and fall back.
-After the first round, AI may autonomously use the reviewed planning tools below.
+Cluster overview must succeed before submission; otherwise reject the round and fail the
+planning run.
 
 AIC applicability has three explicit states: a complete SLO-compliant prediction is
 `applicable + valid`; supported aggregated/disaggregated topology without a valid prediction
@@ -799,16 +782,16 @@ checks. No create/update/delete/deploy/approve/port-forward tools are exposed. A
 
 | Condition | Generator behavior |
 | --- | --- |
-| External AI not configured | Use deterministic directly; do not record a fault |
+| External AI not configured | Fail the planning request; no built-in candidate fallback |
 | Some AI candidates valid | Retain valid candidates; no fallback |
 | One AI candidate valid | Accept; diversity is not required |
-| AIC unavailable, empty, incomplete, or failing explicit SLOs | Retry fixed relaxation steps; return nearest complete anchor or `no_complete_anchor`. Candidates passing cluster hard constraints may still be accepted without proven SLO compliance, but extrapolation is not prediction |
-| Provider unavailable or timed out | Fall back to deterministic; record `provider_unavailable` |
-| Required cluster MCP call fails | Resolve facts internally; fall back; record `mcp_unavailable` |
-| Empty response, invalid structure, or empty candidates | Fall back; record `invalid_response` |
-| Validator rejects every proposal | Fall back; record `all_ai_candidates_invalid` |
-| AI does not obtain valid cluster overview | Treat as invalid response; resolve facts internally and fall back |
-| Neither AI nor internal fallback obtains authoritative cluster facts | Fail the request; do not produce deployable candidates without trusted facts |
+| AIC unavailable, empty, incomplete, or failing explicit SLOs | Candidates passing cluster hard constraints may still be accepted without proven SLO compliance, but extrapolation is not prediction |
+| Invalid first tool batch | Give one corrective retry; if the retry also violates the contract, fail the run |
+| Provider unavailable or timed out | Fail the run; record `provider_unavailable` |
+| Required cluster MCP call fails | Fail the run; record `mcp_unavailable` |
+| Empty response, invalid structure, or empty candidates | Fail the run; record `invalid_response` |
+| Validator rejects every proposal | Fail the run; record `all_ai_candidates_invalid` |
+| AI does not obtain valid cluster overview | Treat as invalid response and fail the run |
 
 Generator and Scorer record their sources and fallbacks separately. AI scoring failure switches
 to deterministic scoring without triggering generation again.
@@ -855,7 +838,7 @@ Live cluster overview is also structured evidence, with the highest authority: i
 
 #### Multi-source experiment planning
 
-Creation and refinement share server-resolved evidence from authorized internal
+Plan creation uses server-resolved evidence from authorized internal
 experiments and approved public Prism experiments. Public experiments remain in
 PostgreSQL `public_benchmark_records`; they are not document search results.
 The actual authenticated principal needs global `benchmark-rag:query:read` to
@@ -878,9 +861,9 @@ Live hardware determines the public query's exact accelerator model; unknown or
 mixed models are reported rather than replaced with a cross-hardware fallback.
 Model aliases aid retrieval but do not prove unique identity or compatibility.
 
-Each creation or refinement uses one request-local hardware discovery snapshot
-for planning facts and public evidence retrieval. A new refinement discovers
-hardware again; deployment approval performs its own fresh resource validation.
+Each plan creation uses one request-local hardware discovery snapshot
+for planning facts and public evidence retrieval. Deployment approval performs
+its own fresh resource validation.
 Historical matching receives the serving backend from the deployment runtime
 configuration, while unverified runtime versions remain unknown.
 TPOT requirements accept per-token units such as `20 ms/token` and `0.02 s/token`;
@@ -976,7 +959,7 @@ The server first applies coarse database filters for accelerator, backend, quant
 
 `match_similarity` expresses only the relevance of a historical record to the current target. It is not deployment success probability or a promise of current performance. Aggregate `confidence` and effective sample size belong only to the deterministic path.
 
-The current request does not require direct workload input. Versioned `resolve_workload_signals()` maps use case to query profile $q$, including token lengths, concurrency, request rate, shared-prefix and prefill signals. Explicit workload overrides only corresponding fields and records provenance. If the mapping is unknown or cannot provide comparison fields, do not fabricate workload; related history cannot become high-similarity performance evidence.
+The current request does not require direct workload input. Query profile $q$ uses explicit workload fields when provided (or simulation defaults when omitted) and records provenance. If comparison fields are missing, do not fabricate workload; related history cannot become high-similarity performance evidence.
 
 For historical record $r$ passing database hard filters and current candidate query $q$, the retriever computes configuration/workload and performance-target similarity $S$:
 
@@ -1081,7 +1064,7 @@ AI cannot generate new candidates or interpret unstructured features as performa
 
 Generation is a tool-calling stage, not a directly deployable configuration catalog. The first server-built user message contains only `cluster_id`, `model`, `operator_preference`, and `deployment_intent` stripped of live-resource/AIC/evidence fields. The system prompt fixes the provider allowlist/semantics, minimum-resource topology principle, PD field contract, and read-only MCP allowlist. It forbids inventing providers, hardware, AIC results, or benchmark facts, and forbids writes, deployment, approval, deletion, and port-forward operations.
 
-The first round exposes only `get_cluster_overview` and `search_candidates`, requiring parallel calls; `sourceIds` must include `aic`. The server normalizes arguments using `cluster_id` and `sourceIds` and returns bounded results. Later calls remain restricted to allowlisted read-only tools. The model submits one to ten proposals only through `submit_candidate_proposals`; `CandidateValidator` independently recomputes memory, GPU, CPU buffer, PD completeness, and deduplication. The current implementation injects no historical benchmark prior. Future priors must be a separate bounded field containing validated candidates/provenance, without aggregate metrics, confidence, $N_{eff}$, SLO conclusions, or unauthorized data.
+The first round exposes only `get_cluster_overview` and `search_candidates`, requiring parallel calls (with one corrective retry if the first batch violates the contract, and no built-in candidate fallback). The server normalizes arguments using `cluster_id` and returns bounded results. Later calls remain restricted to allowlisted read-only tools. The model submits one to ten proposals only through `submit_candidate_proposals`; `CandidateValidator` independently recomputes memory, GPU, CPU buffer, PD completeness, and deduplication. The current implementation injects no historical benchmark prior. Future priors must be a separate bounded field containing validated candidates/provenance, without aggregate metrics, confidence, $N_{eff}$, SLO conclusions, or unauthorized data.
 
 Illustrative first user message, without real credentials, tool results, or full internal facts:
 
@@ -1097,8 +1080,7 @@ Illustrative first user message, without real credentials, tool results, or full
       "tpot_slo_ms": 35,
       "workload": {
          "mean_input_tokens": 2048,
-         "mean_output_tokens": 256,
-         "prefill_heavy": true
+         "mean_output_tokens": 256
       }
    }
 }
@@ -1220,8 +1202,8 @@ Logs, traces, artifacts, and snapshots remain diagnostic. All unstructured evide
   Generator tool traces retain complete arguments/results, not only hashes.
 - Stage audits are written before sending and after response/failure to
   `LENS_DATA_DIR/metadata/agentic-planning/<run_id>/requests/<timestamp>-<stage>-<uuid>.json`.
-  They survive cancellation, fallback, or failure before a run is created. Create and refinement
-  use separate audit files; final snapshots remain append-only. Files are atomically replaced
+  They survive cancellation, fallback, or failure before a run is created. Final snapshots
+  remain append-only. Files are atomically replaced
   with mode `0600`. Prompt content is not redacted; authentication headers and API keys are not
   recorded. Treat audits as restricted application data, not shareable logs. Existing snapshots
   cannot reconstruct exchanges that were not recorded.
@@ -1231,7 +1213,7 @@ Logs, traces, artifacts, and snapshots remain diagnostic. All unstructured evide
 
 #### Incomplete work and next steps
 
-1. Apply the same rule to plan creation and refinement: AI reads only raw history for its hard-valid shortlist; aggregation, failure blocking, and ranking remain in deterministic fallback.
+1. Keep historical context scoped to the hard-valid shortlist used during plan creation.
 2. Integrate complete actual workload into benchmark retrieval. Missing workload means unavailable historical evidence, not invented performance.
 3. Add controlled Guide/GitHub/paper summaries to AI scoring with fixed versions, access scope, and length. Query failure omits those features without affecting other decisions.
 4. Complete default-off historical priors with validated configuration/provenance only, no aggregate conclusions; record whether each plan used a prior.

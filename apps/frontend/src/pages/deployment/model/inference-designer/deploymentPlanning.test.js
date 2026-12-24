@@ -120,10 +120,13 @@ test('seed routing cannot override a user exclusion or disable manual compatible
 test('unset candidate routing does not become a non-boolean capability selection', () => {
     for (const planning_mode of ['manual', 'agentic']) {
         const planningRun = { ...run, request: { ...run.request, planning_mode } };
-        for (const prefix_routing of [null, undefined]) {
-            const draft = candidateCompositionDraft(planningRun, { ...candidate, prefix_routing }, catalog, profile, entry, volume);
-            assert.ok(Object.values(draft.capabilityOverrides).every(value => typeof value === 'boolean'));
-            assert.ok(!draft.candidateCapabilities.includes('affinity'));
+        for (const evidence_ids of [[], ['aic:dynamo-joint-search']]) {
+            for (const prefix_routing of [null, undefined]) {
+                const draft = candidateCompositionDraft(planningRun, { ...candidate, prefix_routing, evidence_ids }, catalog, profile, entry, volume);
+                assert.ok(Object.values(draft.capabilityOverrides).every(value => typeof value === 'boolean'));
+                assert.ok(!draft.candidateCapabilities.includes('affinity'));
+                assert.ok(!draft.candidateCapabilities.includes('index'));
+            }
         }
     }
     const agentic = { ...run, request: { ...run.request, planning_mode: 'agentic' } };

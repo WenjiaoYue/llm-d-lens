@@ -23,6 +23,8 @@ export const requirementCapability = id => ({
     prefix: 'prefix_cache', chunked: 'chunked_prefill', transfer: 'pd_disaggregation', affinity: 'prefix_routing', cache: 'external_kv_cache',
     // The P/D KV transport exists only with Prefill / Decode separation.
     'kv-transport': 'pd_disaggregation',
+    // The offload connector is a detail of KV cache offload, not an independent choice.
+    'cache-implementation': 'external_kv_cache',
 }[id]);
 
 // Bump the version whenever the backend composition adapter starts accepting new transports.
@@ -68,7 +70,7 @@ export function candidateCompositionDraft(run, candidate, catalog, profile, entr
         overrides.affinity = candidate.prefix_routing;
     }
     if (joint) {
-        overrides.index ??= candidate.prefix_routing;
+        if (candidate.prefix_routing != null) overrides.index ??= candidate.prefix_routing;
         if (!candidate.native_cpu_cache_gib) overrides.cache ??= false;
         strictTopology = true;
     }
@@ -141,7 +143,6 @@ export async function renderDeploymentPlan(run, { compare = false, editedDraft, 
     const volume = volumes.find(item => item.id === entry?.storageVolumeId && item.status === 'ready');
     if (!entry || !volume) throw new Error('The selected cached model is no longer ready and synchronized.');
     const candidates = compare ? run.candidates : run.candidates.filter(item => item.id === run.selected_candidate.id);
-    let generated = false;
     let retriableGenerated = false;
     const known = knownUnsupported();
     const proposalsFor = strictTopology => Promise.all(candidates.map(async candidate => {
@@ -150,11 +151,8 @@ export async function renderDeploymentPlan(run, { compare = false, editedDraft, 
                 || (candidate.id === run.selected_candidate.id ? run.configuration_plan?.source_draft : null);
             const skipped = !savedDraft && known[combinationKey(catalog.commit, profile.upstream_variant, candidate)];
             if (skipped) return { candidate_id: candidate.id, error: skipped };
-            if (!savedDraft) {
-                generated = true;
-                if (!(run.request.planning_mode === 'manual' && candidate.evidence_ids?.includes(JOINT_SEARCH_EVIDENCE_ID))) {
-                    retriableGenerated = true;
-                }
+            if (!savedDraft && !(run.request.planning_mode === 'manual' && candidate.evidence_ids?.includes(JOINT_SEARCH_EVIDENCE_ID))) {
+                retriableGenerated = true;
             }
             let draft = savedDraft ? resolveCompositionDraft(catalog, savedDraft)
                 : candidateCompositionDraft(run, candidate, catalog, profile, entry, volume, { strictTopology });
@@ -180,7 +178,7 @@ export async function renderDeploymentPlan(run, { compare = false, editedDraft, 
         return await submit(false);
     } catch (error) {
         // A replaced serving recipe may fail source checks; retry once with the sized recipe kept.
-        if (!generated || !retriableGenerated) throw error;
+        if (!retriableGenerated) throw error;
         onProgress?.('A Guide recipe failed its checks; retrying with the sized serving recipe kept.');
         return submit(true);
     }
